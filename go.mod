@@ -8,7 +8,7 @@ require (
 	github.com/danielgtaylor/huma/v2 v2.32.0
 	github.com/gin-gonic/gin v1.10.0
 	github.com/google/uuid v1.6.0
-	github.com/plate/plate-auth v0.0.0-00010101000000-000000000000
+	github.com/plate-platform/plate-auth-common v0.0.0-00010101000000-000000000000
 	github.com/spf13/cobra v1.8.1
 	gopkg.in/yaml.v3 v3.0.1
 )
