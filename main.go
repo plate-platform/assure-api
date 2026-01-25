@@ -1,7 +1,7 @@
 package main
 
 import (
-	"github.com/plate/assure/cmd"
+	"github.com/plate-platform/assure-api/cmd"
 )
 
 func main() {

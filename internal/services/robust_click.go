@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"github.com/chromedp/chromedp"
-	"github.com/plate/assure/internal/models"
+	"github.com/plate-platform/assure-api/internal/models"
 )
 
 // RobustClickService implements the 4-tier fallback strategy for clicks

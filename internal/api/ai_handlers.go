@@ -6,7 +6,7 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/plate/assure/internal/models"
+	"github.com/plate-platform/assure-api/internal/models"
 )
 
 // generateScenarioTitle creates a clean title from description

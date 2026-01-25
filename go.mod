@@ -1,4 +1,4 @@
-module github.com/plate/assure
+module github.com/plate-platform/assure-api
 
 go 1.23.0
 
@@ -51,4 +51,4 @@ require (
 	google.golang.org/protobuf v1.35.1 // indirect
 )
 
-replace github.com/plate/plate-auth => ../plate-auth
+replace github.com/plate-platform/plate-auth-common => ../plate-auth

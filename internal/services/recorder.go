@@ -8,8 +8,8 @@ import (
 
 	"github.com/chromedp/cdproto/page"
 	"github.com/chromedp/chromedp"
-	"github.com/plate/assure/internal/database"
-	"github.com/plate/assure/internal/models"
+	"github.com/plate-platform/assure-api/internal/database"
+	"github.com/plate-platform/assure-api/internal/models"
 )
 
 // RecorderService handles browser action recording

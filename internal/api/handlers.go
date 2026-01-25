@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/plate/assure/internal/models"
+	"github.com/plate-platform/assure-api/internal/models"
 )
 
 // === Test Project Handlers ===

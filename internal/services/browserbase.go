@@ -15,9 +15,9 @@ import (
 	"time"
 
 	"github.com/chromedp/chromedp"
-	"github.com/plate/assure/internal/config"
-	"github.com/plate/assure/internal/database"
-	"github.com/plate/assure/internal/models"
+	"github.com/plate-platform/assure-api/internal/config"
+	"github.com/plate-platform/assure-api/internal/database"
+	"github.com/plate-platform/assure-api/internal/models"
 )
 
 // BrowserbaseService handles cloud browser automation

@@ -7,10 +7,10 @@ import (
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/danielgtaylor/huma/v2/adapters/humagin"
 	"github.com/gin-gonic/gin"
-	"github.com/plate/assure/internal/config"
-	"github.com/plate/assure/internal/services"
-	"github.com/plate/plate-auth/auth"
-	"github.com/plate/plate-auth/permissions"
+	"github.com/plate-platform/assure-api/internal/config"
+	"github.com/plate-platform/assure-api/internal/services"
+	"github.com/plate-platform/plate-auth-common/auth"
+	"github.com/plate-platform/plate-auth-common/permissions"
 )
 
 type Server struct {

@@ -8,7 +8,7 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/plate/assure/internal/models"
+	"github.com/plate-platform/assure-api/internal/models"
 )
 
 // SupabaseClient handles all database operations via Supabase REST API

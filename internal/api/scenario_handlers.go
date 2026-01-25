@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/plate/assure/internal/models"
+	"github.com/plate-platform/assure-api/internal/models"
 )
 
 // === Health Check ===

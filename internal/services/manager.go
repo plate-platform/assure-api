@@ -1,8 +1,8 @@
 package services
 
 import (
-	"github.com/plate/assure/internal/config"
-	"github.com/plate/assure/internal/database"
+	"github.com/plate-platform/assure-api/internal/config"
+	"github.com/plate-platform/assure-api/internal/database"
 )
 
 // Manager holds all service instances

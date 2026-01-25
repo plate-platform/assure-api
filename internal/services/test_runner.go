@@ -6,8 +6,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/plate/assure/internal/database"
-	"github.com/plate/assure/internal/models"
+	"github.com/plate-platform/assure-api/internal/database"
+	"github.com/plate-platform/assure-api/internal/models"
 )
 
 // TestRunnerService handles execution of test runs

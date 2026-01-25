@@ -12,8 +12,8 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
-	"github.com/plate/assure/internal/config"
-	"github.com/plate/assure/internal/models"
+	"github.com/plate-platform/assure-api/internal/config"
+	"github.com/plate-platform/assure-api/internal/models"
 )
 
 // AIService handles AI-powered test generation and analysis
