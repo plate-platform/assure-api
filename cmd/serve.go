@@ -1,0 +1,84 @@
+package cmd
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/plate/assure/internal/api"
+	"github.com/plate/assure/internal/config"
+	"github.com/plate/assure/internal/services"
+	"github.com/spf13/cobra"
+)
+
+var (
+	configFile string
+	port       int
+)
+
+var serveCmd = &cobra.Command{
+	Use:   "serve",
+	Short: "Start the Assure API server",
+	Long:  `Start the Assure API server with AI-powered test generation and execution.`,
+	Run: func(cmd *cobra.Command, args []string) {
+		runServer()
+	},
+}
+
+func init() {
+	serveCmd.Flags().StringVarP(&configFile, "config", "c", "config.yaml", "Config file path")
+	serveCmd.Flags().IntVarP(&port, "port", "p", 8081, "Server port")
+}
+
+func runServer() {
+	// Load configuration
+	cfg, err := config.LoadConfig(configFile)
+	if err != nil {
+		fmt.Printf("Warning: Could not load config file %s: %v\n", configFile, err)
+		cfg = config.DefaultConfig()
+	}
+
+	// Override port from flag if provided
+	if port != 8081 {
+		cfg.Server.Port = port
+	}
+
+	// Initialize services
+	serviceManager := services.NewManager(cfg)
+
+	// Create and configure server
+	server := api.NewServer(cfg, serviceManager)
+
+	// Create HTTP server
+	addr := fmt.Sprintf(":%d", cfg.Server.Port)
+	httpServer := &http.Server{
+		Addr:    addr,
+		Handler: server.Router(),
+	}
+
+	// Graceful shutdown
+	go func() {
+		sigChan := make(chan os.Signal, 1)
+		signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
+		<-sigChan
+
+		fmt.Println("\nShutting down server...")
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		httpServer.Shutdown(ctx)
+	}()
+
+	fmt.Printf("Assure Service started on port %d\n", cfg.Server.Port)
+	fmt.Printf("API Documentation: http://localhost:%d/docs\n", cfg.Server.Port)
+	
+	if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		fmt.Printf("Server error: %v\n", err)
+		os.Exit(1)
+	}
+
+	fmt.Println("Server exited")
+}

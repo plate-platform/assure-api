@@ -1,0 +1,43 @@
+server:
+  port: 8085
+  host: "0.0.0.0"
+
+auth:
+  # enabled: true
+  # provider: "authentik"
+  # # Authentik OAuth2 Configuration for plate-local (shared with shell)
+  # # Update audience with your Client ID from Authentik Provider settings
+  # jwks_url: "http://localhost:9000/application/o/plate-local/jwks/"
+  # issuer: "http://localhost:9000/application/o/plate-local/"
+  # audience: "t0RJ9rFMpcSIij8FXjz9GaRa4SujhBkzl7X5A5eY"
+  # skip_verify: false  # Set to false for production, true only for testing
+
+  enabled: true
+  provider: "authentik"
+  jwks_url: "https://authentik.konsolit.org/application/o/plate-local/jwks/"
+  issuer: "https://authentik.konsolit.org/application/o/plate-local/"
+  audience: "LL5SrnhX42gRML23o1DWpn9d09IWUIMKcPZXhtmt"
+  skip_verify: false
+  
+database:
+  supabase_url: "https://yppegjoodcblrewmpxoo.supabase.co"
+  supabase_key: "sb_secret_w-CGa6iCLEbCVU35-sx4gg_Ca9LQ4MB"
+
+browserbase:
+  api_key: "bb_live_rGctRWgvBGarVO6PWd4o1enPl9Q"
+  project_id: "724907a6-d2b9-4018-b4c8-fab7474dbd1c"
+  base_url: "https://www.browserbase.com/v1"
+  use_local: true
+  remote_cdp_url: ""  # Set to ws://browserless:3000 for K8s headless Chrome
+
+ai:
+  provider: "gemini"
+  openai:
+    api_key: "${OPENAI_API_KEY}"
+    model: "gpt-4o"
+  anthropic:
+    api_key: "${ANTHROPIC_API_KEY}"
+    model: "claude-3-5-sonnet-20241022"
+  gemini:
+    api_key: "AIzaSyDC9ox26B734z9nYoDdUx1J1bXgGUkfc4c"
+    model: "gemini-2.0-flash"
