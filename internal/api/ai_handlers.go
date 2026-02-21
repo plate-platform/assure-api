@@ -4,8 +4,10 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 	"unicode"
 
+	"github.com/chromedp/chromedp"
 	"github.com/plate-platform/assure-api/internal/models"
 )
 
@@ -84,7 +86,14 @@ func (s *Server) GenerateTest(ctx context.Context, input *GenerateTestInput) (*G
 
 	fmt.Printf("GenerateTest called with prompt: %s, baseURL: %s\n", input.Body.Prompt, input.Body.BaseURL)
 
-	steps, err := s.services.AI.GenerateTestSteps(ctx, input.Body.Prompt, input.Body.BaseURL, nil)
+	// Try to get visual context for better step generation
+	var screenshot []byte
+	if s.services.Browserbase != nil {
+		fmt.Printf("Capturing visual context for GenerateTest: %s\n", input.Body.BaseURL)
+		screenshot, _, _ = s.capturePageData(ctx, input.Body.BaseURL)
+	}
+
+	steps, err := s.services.AI.GenerateTestSteps(ctx, input.Body.Prompt, input.Body.BaseURL, screenshot)
 	if err != nil {
 		fmt.Printf("ERROR generating test steps: %v\n", err)
 		return nil, err
@@ -138,8 +147,16 @@ func (s *Server) AnalyzeApp(ctx context.Context, input *AnalyzeAppInput) (*Analy
 		return nil, fmt.Errorf("no URL provided for analysis")
 	}
 
+	// Try to get visual context for better app analysis
+	var screenshot []byte
+	var htmlContent string
+	if s.services.Browserbase != nil {
+		fmt.Printf("Capturing visual context for AnalyzeApp: %s\n", urlToAnalyze)
+		screenshot, htmlContent, _ = s.capturePageData(ctx, urlToAnalyze)
+	}
+
 	// Use AI service to analyze app and get suggestions (strings)
-	suggestionStrings, err := s.services.AI.AnalyzeApp(ctx, urlToAnalyze, nil, "")
+	suggestionStrings, err := s.services.AI.AnalyzeApp(ctx, urlToAnalyze, screenshot, htmlContent)
 	if err != nil {
 		return nil, err
 	}
@@ -158,7 +175,7 @@ func (s *Server) AnalyzeApp(ctx context.Context, input *AnalyzeAppInput) (*Analy
 
 		// Generate test steps using AI
 		fmt.Printf("Generating test steps for scenario: %s\n", suggestionDesc)
-		steps, err := s.services.AI.GenerateTestSteps(ctx, suggestionDesc, urlToAnalyze, nil)
+		steps, err := s.services.AI.GenerateTestSteps(ctx, suggestionDesc, urlToAnalyze, screenshot)
 		if err != nil {
 			fmt.Printf("Failed to generate steps for scenario %d: %v, using basic step\n", idx+1, err)
 			steps = []models.TestStep{
@@ -227,6 +244,39 @@ func (s *Server) AIChat(ctx context.Context, input *AIChatInput) (*AIChatOutput,
 	return output, nil
 }
 
+// capturePageData is a helper to get screenshot and HTML for a URL using a headless browser
+func (s *Server) capturePageData(ctx context.Context, url string) ([]byte, string, error) {
+	if s.services.Browserbase == nil {
+		return nil, "", fmt.Errorf("browser service not configured")
+	}
+
+	// Use a short timeout for visual context capture to avoid blocking too long
+	captureCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	session, err := s.services.Browserbase.CreateSessionWithType(captureCtx, "headless")
+	if err != nil {
+		return nil, "", err
+	}
+	defer s.services.Browserbase.StopSession(session.ID)
+
+	if err := s.services.Browserbase.ConnectToSession(captureCtx, session); err != nil {
+		return nil, "", err
+	}
+
+	var screenshot []byte
+	var html string
+
+	err = chromedp.Run(session.ChromeCtx,
+		chromedp.Navigate(url),
+		chromedp.WaitReady("body"),
+		chromedp.CaptureScreenshot(&screenshot),
+		chromedp.InnerHTML("html", &html),
+	)
+
+	return screenshot, html, err
+}
+
 type ExecuteAutonomousInput struct {
 	Body struct {
 		URL         string `json:"url,omitempty" doc:"Starting URL (optional if project_id provided)"`
@@ -272,8 +322,13 @@ func (s *Server) ExecuteAutonomous(ctx context.Context, input *ExecuteAutonomous
 	}
 
 	maxSteps := input.Body.MaxSteps
-	if maxSteps == 0 {
+	if maxSteps <= 0 {
 		maxSteps = 20
+	}
+	const AbsoluteMaxSteps = 50
+	if maxSteps > AbsoluteMaxSteps {
+		fmt.Printf("Warning: capping maxSteps from %d to %d\n", maxSteps, AbsoluteMaxSteps)
+		maxSteps = AbsoluteMaxSteps
 	}
 
 	fmt.Printf("Starting AUTONOMOUS execution for goal: %s at URL: %s\n", input.Body.Goal, urlToExecute)
@@ -281,7 +336,7 @@ func (s *Server) ExecuteAutonomous(ctx context.Context, input *ExecuteAutonomous
 	// Create test run early so UI can show it's running
 	var testRunID string
 	var suiteID string
-	if input.Body.ProjectID != "" && s.services.DB != nil {
+	if s.services.DB != nil {
 		// Get suite ID if test case provided
 		if input.Body.TestCaseID != "" {
 			tc, err := s.services.DB.GetTestCase(input.Body.TestCaseID)
@@ -296,6 +351,7 @@ func (s *Server) ExecuteAutonomous(ctx context.Context, input *ExecuteAutonomous
 			Environment:   "autonomous",
 			ExecutionMode: "autonomous",
 			SuiteID:       suiteID,
+			TestCaseID:    input.Body.TestCaseID,
 			Results: map[string]interface{}{
 				"goal":         input.Body.Goal,
 				"steps":        []map[string]interface{}{},
@@ -313,170 +369,239 @@ func (s *Server) ExecuteAutonomous(ctx context.Context, input *ExecuteAutonomous
 		}
 	}
 
-	// Create callback to update test run as steps complete
-	onStepComplete := func(action *models.AgentAction) {
-		if testRunID != "" && s.services.DB != nil {
-			// Get current test run
-			run, err := s.services.DB.GetTestRun(testRunID)
-			if err == nil && run != nil {
+	// Capture values needed by the goroutine before returning
+	browserType := input.Body.BrowserType
+	goal := input.Body.Goal
+	projectID := input.Body.ProjectID
+	testCaseID := input.Body.TestCaseID
+	capturedTestRunID := testRunID // Fix: Snapshot to avoid capturing mutable variable
+
+	// Launch autonomous execution in background goroutine
+	go func() {
+		// Use a cancellable context (not the HTTP request context which will be cancelled on response)
+		bgCtx, cancelFn := context.WithCancel(context.Background())
+		defer cancelFn() // Fix: ensuring cancelFn is ALWAYS called regardless of early returns or testRunID presence
+
+		// Register the cancel function so the stop API can cancel this test run
+		if capturedTestRunID != "" {
+			s.runMu.Lock()
+			s.runningTests[capturedTestRunID] = cancelFn
+			s.runMu.Unlock()
+
+			// Cleanup: remove from map when goroutine finishes
+			defer func() {
+				s.runMu.Lock()
+				delete(s.runningTests, capturedTestRunID)
+				s.runMu.Unlock()
+			}()
+		}
+
+		// Create callback to update test run as steps complete
+		onStepComplete := func(action *models.AgentAction) {
+			if capturedTestRunID != "" && s.services.DB != nil {
+				// Fix: using a mutex to prevent race conditions during read-append-write
+				s.runMu.Lock()
+				defer s.runMu.Unlock()
+
+				// Get current test run
+				run, err := s.services.DB.GetTestRun(capturedTestRunID)
+				if err != nil || run == nil {
+					fmt.Printf("ERROR in onStepComplete: Failed to get test run %s: %v\n", capturedTestRunID, err)
+					return
+				}
+
 				// Update results with new step
 				if run.Results == nil {
 					run.Results = make(map[string]interface{})
 				}
-				
-				// Type assertion with safety check
+
+				// Safe Type Assertion for steps
 				var steps []map[string]interface{}
 				if existingSteps, ok := run.Results["steps"].([]map[string]interface{}); ok {
 					steps = existingSteps
-				} else if existingSteps, ok := run.Results["steps"].([]interface{}); ok {
-					// Convert []interface{} to []map[string]interface{}
-					for _, s := range existingSteps {
-						if stepMap, ok := s.(map[string]interface{}); ok {
-							steps = append(steps, stepMap)
+				} else if existingRaw, ok := run.Results["steps"].([]interface{}); ok {
+					for _, item := range existingRaw {
+						if m, ok := item.(map[string]interface{}); ok {
+							steps = append(steps, m)
 						}
 					}
 				}
-				
+
 				stepResult := map[string]interface{}{
 					"step_number": action.StepNumber,
 					"action":      action.Action,
 					"target":      action.Target,
 					"value":       action.Value,
 					"reasoning":   action.Reasoning,
+					"description": action.Description,
 					"status":      "passed",
 				}
 				if !action.Success {
 					stepResult["status"] = "failed"
 					stepResult["error"] = action.Error
 				}
-				
+
 				steps = append(steps, stepResult)
 				run.Results["steps"] = steps
 				run.Results["total_steps"] = len(steps)
-				
-				// Count passed/failed steps
+
+				// Count statuses correctly
 				passed := 0
 				failed := 0
 				for _, step := range steps {
 					if status, ok := step["status"].(string); ok {
-						if status == "passed" || status == "healed" {
+						switch status {
+						case "passed", "healed":
 							passed++
-						} else if status == "failed" {
+						case "failed":
 							failed++
 						}
 					}
 				}
 				run.Results["passed_steps"] = passed
 				run.Results["failed_steps"] = failed
-				
+
 				// Update test run in DB
-				s.services.DB.UpdateTestRun(testRunID, run)
-				fmt.Printf("Updated test run %s with step %d (status: %s)\n", testRunID, action.StepNumber, stepResult["status"])
+				s.services.DB.UpdateTestRun(capturedTestRunID, run)
+				fmt.Printf("Updated test run %s with step %d (status: %s)\n", capturedTestRunID, action.StepNumber, stepResult["status"])
 			}
 		}
-	}
 
-	browserType := input.Body.BrowserType
-	testRun, steps, err := s.services.Browserbase.ExecuteAutonomously(ctx, urlToExecute, input.Body.Goal, maxSteps, browserType, onStepComplete)
-	if err != nil {
-		// Update test run to failed if we created one
-		if testRunID != "" && s.services.DB != nil {
-			failedRun := &models.TestRun{
-				Status:       "failed",
-				ErrorMessage: err.Error(),
+		testRun, steps, err := s.services.Browserbase.ExecuteAutonomously(bgCtx, urlToExecute, goal, maxSteps, browserType, onStepComplete)
+		if err != nil {
+			fmt.Printf("Autonomous execution error: %v\n", err)
+			// Update test run to failed
+			if capturedTestRunID != "" && s.services.DB != nil {
+				failedRun := &models.TestRun{
+					Status:       "failed",
+					ErrorMessage: err.Error(),
+				}
+				s.services.DB.UpdateTestRun(capturedTestRunID, failedRun)
 			}
-			s.services.DB.UpdateTestRun(testRunID, failedRun)
+			return
 		}
-		return nil, err
-	}
-	
-	// Use the ID we created earlier if available
-	if testRunID != "" {
-		testRun.ID = testRunID
-	}
 
-	fmt.Printf("ExecuteAutonomous completed with %d steps\n", len(steps))
-	for i, step := range steps {
-		fmt.Printf("  Step %d: action=%s, desc=%s, selector=%s, status=%s\n",
-			i+1, step.Action, step.Description, step.Selector, step.Status)
-	}
+		// IMMEDIATELY update DB status so the UI stops showing "running"
+		// This must happen before any slow operations (scenario creation, summary generation)
+		// Use retry logic to handle transient network/DNS failures
+		if capturedTestRunID != "" && s.services.DB != nil {
+			immediateUpdate := &models.TestRun{
+				Status:  testRun.Status,
+				Results: testRun.Results,
+			}
+			var updateErr error
+			for attempt := 1; attempt <= 3; attempt++ {
+				updateErr = s.services.DB.UpdateTestRun(capturedTestRunID, immediateUpdate)
+				if updateErr == nil {
+					fmt.Printf("✓ Test run %s status updated to '%s' immediately\n", capturedTestRunID, testRun.Status)
+					break
+				}
+				fmt.Printf("⚠️  Attempt %d/3: failed to update test run status: %v\n", attempt, updateErr)
+				if attempt < 3 {
+					retryDelay := time.Duration(attempt*2+1) * time.Second
+					fmt.Printf("   Retrying in %v...\n", retryDelay)
+					// Fix: Non-blocking sleep with context support
+					select {
+					case <-bgCtx.Done():
+						fmt.Printf("   Abort retry: context cancelled\n")
+						return
+					case <-time.After(retryDelay):
+						// Continue to next attempt
+					}
+				}
+			}
+			if updateErr != nil {
+				fmt.Printf("❌ CRITICAL: Could not update test run %s status to '%s' after 3 attempts. Run will remain as 'running' until server restart cleanup.\n", capturedTestRunID, testRun.Status)
+			}
+		}
 
+		// Use the ID we created earlier
+		if capturedTestRunID != "" {
+			testRun.ID = capturedTestRunID
+		}
+
+		fmt.Printf("ExecuteAutonomous completed with %d steps\n", len(steps))
+		for i, step := range steps {
+			fmt.Printf("  Step %d: action=%s, desc=%s, selector=%s, status=%s\n",
+				i+1, step.Action, step.Description, step.Selector, step.Status)
+		}
+
+		// Save scenario and test run to database
+		if s.services.DB != nil {
+			if projectID != "" {
+				// Create a new scenario with the generated steps
+				newScenario := &models.TestScenario{
+					ProjectID:      projectID,
+					Name:           generateScenarioTitle(goal),
+					Description:    goal,
+					Status:         testRun.Status,
+					GeneratedSteps: steps,
+					TestSteps:      steps,
+					TestData:       models.TestData{"priority": "medium"},
+				}
+
+				if err := s.services.DB.CreateTestScenario(newScenario); err != nil {
+					fmt.Printf("Warning: failed to save generated scenario: %v\n", err)
+				} else {
+					testRun.ScenarioID = newScenario.ID
+					fmt.Printf("Created scenario %s with %d autonomous steps\n", newScenario.ID, len(steps))
+				}
+
+				// Link to SuiteID if executing a specific Test Case
+				if testCaseID != "" {
+					tc, err := s.services.DB.GetTestCase(testCaseID)
+					if err == nil && tc != nil {
+						testRun.SuiteID = tc.SuiteID
+						fmt.Printf("Linked TestRun to SuiteID: %s\n", tc.SuiteID)
+					} else {
+						fmt.Printf("Warning: failed to get test case for suite linkage: %v\n", err)
+					}
+				}
+
+				// Update test case with generated steps if test_case_id provided
+				if testCaseID != "" {
+					updateTC := &models.TestCase{
+						Steps:  steps,
+						Status: testRun.Status,
+					}
+					if err := s.services.DB.UpdateTestCase(testCaseID, updateTC); err != nil {
+						fmt.Printf("Warning: failed to update test case with steps: %v\n", err)
+					} else {
+						fmt.Printf("Updated test case %s with %d steps\n", testCaseID, len(steps))
+					}
+				}
+			}
+
+			// Update the test run with final data (whether we created a scenario or not)
+			if capturedTestRunID != "" {
+				if err := s.services.DB.UpdateTestRun(capturedTestRunID, testRun); err != nil {
+					fmt.Printf("Warning: failed to update test run: %v\n", err)
+				} else {
+					fmt.Printf("Updated test run %s with final results (Status: %s)\n", capturedTestRunID, testRun.Status)
+				}
+			}
+		}
+	}()
+
+	// Return immediately with test run ID so frontend can start polling
 	output := &ExecuteAutonomousOutput{}
-	output.Body.TestRun = *testRun
-	output.Body.GeneratedSteps = steps
-
-	// Save scenario and test run to database if project_id is provided
-	if input.Body.ProjectID != "" && s.services.DB != nil {
-		// Create a new scenario with the generated steps
-		newScenario := &models.TestScenario{
-			ProjectID:      input.Body.ProjectID,
-			Name:           generateScenarioTitle(input.Body.Goal),
-			Description:    input.Body.Goal,
-			Status:         testRun.Status,
-			GeneratedSteps: steps,
-			TestSteps:      steps,
-			TestData:       models.TestData{"priority": "medium"},
-		}
-
-		if err := s.services.DB.CreateTestScenario(newScenario); err != nil {
-			fmt.Printf("Warning: failed to save generated scenario: %v\n", err)
-		} else {
-			testRun.ScenarioID = newScenario.ID
-			output.Body.Scenario = newScenario
-			fmt.Printf("Created scenario %s with %d autonomous steps\n", newScenario.ID, len(steps))
-		}
-
-		// Link to SuiteID if executing a specific Test Case
-		if input.Body.TestCaseID != "" {
-			tc, err := s.services.DB.GetTestCase(input.Body.TestCaseID)
-			if err == nil && tc != nil {
-				testRun.SuiteID = tc.SuiteID
-				fmt.Printf("Linked TestRun to SuiteID: %s\n", tc.SuiteID)
-			} else {
-				fmt.Printf("Warning: failed to get test case for suite linkage: %v\n", err)
-			}
-		}
-
-		// Update the test run we created earlier, or create new one if not created
-		if testRunID != "" {
-			// Update existing test run with final data
-			if err := s.services.DB.UpdateTestRun(testRunID, testRun); err != nil {
-				fmt.Printf("Warning: failed to update test run: %v\n", err)
-			} else {
-				fmt.Printf("Updated test run %s with final results\n", testRunID)
-			}
-		} else {
-			// Create new test run (fallback)
-			if err := s.services.DB.CreateTestRun(testRun); err != nil {
-				fmt.Printf("Warning: failed to save test run: %v\n", err)
-			}
-		}
-
-		// Update test case with generated steps if test_case_id provided
-		if input.Body.TestCaseID != "" {
-			updateTC := &models.TestCase{
-				Steps:  steps,
-				Status: testRun.Status,
-			}
-			if err := s.services.DB.UpdateTestCase(input.Body.TestCaseID, updateTC); err != nil {
-				fmt.Printf("Warning: failed to update test case with steps: %v\n", err)
-			} else {
-				fmt.Printf("Updated test case %s with %d steps\n", input.Body.TestCaseID, len(steps))
-			}
-		}
+	output.Body.TestRun = models.TestRun{
+		ID:            testRunID,
+		Status:        "running",
+		Environment:   "autonomous",
+		ExecutionMode: "autonomous",
+		Results: map[string]interface{}{
+			"goal":         input.Body.Goal,
+			"steps":        []map[string]interface{}{},
+			"passed_steps": 0,
+			"failed_steps": 0,
+			"total_steps":  0,
+		},
 	}
-
-	// Get session info if available
-	if testRun.SessionID != "" {
-		output.Body.BrowserSession.ID = testRun.SessionID
-		output.Body.BrowserSession.Status = testRun.Status
-		// Stream URL would come from the session itself during execution
-		output.Body.BrowserSession.StreamURL = testRun.SessionReplay
-	}
-
-	// Set IsLocal flag based on browser type
 	output.Body.BrowserSession.IsLocal = browserType == "local" || browserType == ""
+	output.Body.BrowserSession.Status = "running"
 
+	fmt.Printf("Returning test run %s immediately, execution continues in background\n", testRunID)
 	return output, nil
 }
 
@@ -615,6 +740,48 @@ func (s *Server) StopBrowserSessionByID(ctx context.Context, input *StopBrowserS
 
 	output := &StopBrowserSessionByIDOutput{}
 	output.Body.Success = true
+	return output, nil
+}
+
+// === Stop Test Run Handler ===
+
+type StopTestRunInput struct {
+	ID string `path:"id" doc:"Test run ID to stop"`
+}
+
+type StopTestRunOutput struct {
+	Body struct {
+		Success bool   `json:"success"`
+		Message string `json:"message"`
+	}
+}
+
+func (s *Server) StopTestRun(ctx context.Context, input *StopTestRunInput) (*StopTestRunOutput, error) {
+	s.runMu.Lock()
+	cancelFn, exists := s.runningTests[input.ID]
+	if exists {
+		cancelFn()
+		delete(s.runningTests, input.ID)
+	}
+	s.runMu.Unlock()
+
+	// Update test run status in DB regardless
+	if s.services.DB != nil {
+		run, err := s.services.DB.GetTestRun(input.ID)
+		if err == nil && run != nil && run.Status == "running" {
+			run.Status = "cancelled"
+			s.services.DB.UpdateTestRun(input.ID, run)
+			fmt.Printf("🛑 Test run %s cancelled via stop API\n", input.ID)
+		}
+	}
+
+	output := &StopTestRunOutput{}
+	output.Body.Success = true
+	if exists {
+		output.Body.Message = "Test run cancelled successfully"
+	} else {
+		output.Body.Message = "Test run not found in active runs (may have already completed)"
+	}
 	return output, nil
 }
 

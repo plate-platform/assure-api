@@ -2,10 +2,12 @@ package services
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
 
+	"github.com/chromedp/cdproto/input"
 	"github.com/chromedp/chromedp"
 	"github.com/plate-platform/assure-api/internal/models"
 )
@@ -18,10 +20,11 @@ type RobustClickService struct {
 // NewRobustClickService creates a new robust click service
 func NewRobustClickService() *RobustClickService {
 	strategies := []models.ClickStrategy{
-		{Type: "standard", Priority: 1, Enabled: true, Name: "Standard Click", Description: "Standard ChromeDP click action"},
-		{Type: "search", Priority: 2, Enabled: true, Name: "Fuzzy Search Click", Description: "Find element by fuzzy text matching and click"},
-		{Type: "javascript", Priority: 3, Enabled: true, Name: "JavaScript Injection", Description: "Bypass overlays using JavaScript to trigger click events"},
-		{Type: "text_spatial", Priority: 4, Enabled: true, Name: "Text-Based Spatial Search", Description: "Find element by visible text and spatial position"},
+		{Type: "sandwich", Priority: 1, Enabled: true, Name: "Sandwich Strategy", Description: "Robust sandwich strategy: JS Interaction + Hardware Click"},
+		{Type: "standard", Priority: 2, Enabled: true, Name: "Standard Click", Description: "Standard ChromeDP click action"},
+		{Type: "search", Priority: 3, Enabled: true, Name: "Fuzzy Search Click", Description: "Find element by fuzzy text matching and click"},
+		{Type: "javascript", Priority: 4, Enabled: true, Name: "JavaScript Injection", Description: "Bypass overlays using JavaScript to trigger click events"},
+		{Type: "text_spatial", Priority: 5, Enabled: true, Name: "Text-Based Spatial Search", Description: "Find element by visible text and spatial position"},
 	}
 
 	return &RobustClickService{
@@ -30,7 +33,7 @@ func NewRobustClickService() *RobustClickService {
 }
 
 // AttemptClick tries to click an element using the 4-tier fallback strategy
-func (r *RobustClickService) AttemptClick(ctx context.Context, target, selector string, config *models.FeatureToggleConfig) (models.ClickResult, error) {
+func (r *RobustClickService) AttemptClick(ctx context.Context, target, selector, clickType string, config *models.FeatureToggleConfig) (models.ClickResult, error) {
 	var results []models.ClickResult
 	var lastError error
 
@@ -43,7 +46,7 @@ func (r *RobustClickService) AttemptClick(ctx context.Context, target, selector 
 	// First, get debug statistics about the element
 	debugStats, err := r.GetElementDebugStats(ctx, selector)
 	if err == nil && debugStats != nil {
-		fmt.Printf("🔍 Element Debug Stats: Found=%d, Visible=%d, Interactable=%d\n", 
+		fmt.Printf("🔍 Element Debug Stats: Found=%d, Visible=%d, Interactable=%d\n",
 			debugStats.TotalFound, debugStats.VisibleCount, debugStats.InteractableCount)
 	} else {
 		fmt.Printf("⚠️  Could not get element debug stats: %v\n", err)
@@ -55,23 +58,30 @@ func (r *RobustClickService) AttemptClick(ctx context.Context, target, selector 
 		}
 
 		fmt.Printf("Attempting click with strategy: %s for target: %s\n", strategy.Name, target)
-		
+
 		result := models.ClickResult{
 			Strategy:    strategy,
 			AttemptTime: time.Now(),
 		}
 
+		// Wrap each strategy in a short timeout so missing elements don't starve the fallback chain
+		strategyCtx, strategyCancel := context.WithTimeout(ctx, 3*time.Second)
+
 		var err error
 		switch strategy.Type {
+		case "sandwich":
+			err = r.sandwichClick(strategyCtx, selector, target, clickType, &result)
 		case "standard":
-			err = r.standardClick(ctx, selector, &result)
+			err = r.standardClick(strategyCtx, selector, &result)
 		case "search":
-			err = r.fuzzySearchClick(ctx, target, selector, &result)
+			err = r.fuzzySearchClick(strategyCtx, target, selector, &result)
 		case "javascript":
-			err = r.javascriptClick(ctx, selector, target, &result)
+			err = r.javascriptClick(strategyCtx, selector, target, &result)
 		case "text_spatial":
-			err = r.textSpatialClick(ctx, target, &result)
+			err = r.textSpatialClick(strategyCtx, target, &result)
 		}
+
+		strategyCancel()
 
 		result.Success = (err == nil)
 		if err != nil {
@@ -96,35 +106,36 @@ func (r *RobustClickService) AttemptClick(ctx context.Context, target, selector 
 
 // ElementDebugStats contains debug information about elements
 type ElementDebugStats struct {
-	TotalFound        int                       `json:"total_found"`
-	VisibleCount      int                       `json:"visible_count"`
-	InteractableCount int                       `json:"interactable_count"`
-	Elements          []ElementDebugInfo        `json:"elements"`
-	Selector          string                    `json:"selector"`
-	Timestamp         time.Time                 `json:"timestamp"`
+	TotalFound        int                `json:"total_found"`
+	VisibleCount      int                `json:"visible_count"`
+	InteractableCount int                `json:"interactable_count"`
+	Elements          []ElementDebugInfo `json:"elements"`
+	Selector          string             `json:"selector"`
+	Timestamp         time.Time          `json:"timestamp"`
 }
 
 // ElementDebugInfo contains debug info for a single element
 type ElementDebugInfo struct {
-	Index          int     `json:"index"`
-	Visible        bool    `json:"visible"`
-	Interactable   bool    `json:"interactable"`
-	Width          float64 `json:"width"`
-	Height         float64 `json:"height"`
-	Display        string  `json:"display"`
-	Visibility     string  `json:"visibility"`
-	PointerEvents  string  `json:"pointer_events"`
-	Disabled       bool    `json:"disabled"`
-	AriaDisabled   bool    `json:"aria_disabled"`
-	TagName        string  `json:"tag_name"`
-	Text           string  `json:"text"`
+	Index         int     `json:"index"`
+	Visible       bool    `json:"visible"`
+	Interactable  bool    `json:"interactable"`
+	Width         float64 `json:"width"`
+	Height        float64 `json:"height"`
+	Display       string  `json:"display"`
+	Visibility    string  `json:"visibility"`
+	PointerEvents string  `json:"pointer_events"`
+	Disabled      bool    `json:"disabled"`
+	AriaDisabled  bool    `json:"aria_disabled"`
+	TagName       string  `json:"tag_name"`
+	Text          string  `json:"text"`
 }
 
 // GetElementDebugStats returns comprehensive debug information about elements
 func (r *RobustClickService) GetElementDebugStats(ctx context.Context, selector string) (*ElementDebugStats, error) {
+	selectorJSON, _ := json.Marshal(selector)
 	jsScript := fmt.Sprintf(`
 		(function() {
-			const selector = '%s';
+			const selector = %s;
 			let elements = [];
 			
 			// Find all matching elements
@@ -194,22 +205,22 @@ func (r *RobustClickService) GetElementDebugStats(ctx context.Context, selector 
 				timestamp: Date.now()
 			};
 		})();
-	`, selector)
-	
+	`, string(selectorJSON))
+
 	var result map[string]interface{}
 	if err := chromedp.Run(ctx, chromedp.Evaluate(jsScript, &result)); err != nil {
 		return nil, fmt.Errorf("debug stats script failed: %w", err)
 	}
-	
+
 	if errMsg, ok := result["error"].(string); ok && errMsg != "" {
 		return nil, fmt.Errorf("%s", errMsg)
 	}
-	
+
 	stats := &ElementDebugStats{
 		Selector:  selector,
 		Timestamp: time.Now(),
 	}
-	
+
 	if totalFound, ok := result["total_found"].(float64); ok {
 		stats.TotalFound = int(totalFound)
 	}
@@ -219,7 +230,7 @@ func (r *RobustClickService) GetElementDebugStats(ctx context.Context, selector 
 	if interactableCount, ok := result["interactable_count"].(float64); ok {
 		stats.InteractableCount = int(interactableCount)
 	}
-	
+
 	// Parse elements array
 	if elementsData, ok := result["elements"].([]interface{}); ok {
 		for _, elemData := range elementsData {
@@ -265,36 +276,69 @@ func (r *RobustClickService) GetElementDebugStats(ctx context.Context, selector 
 			}
 		}
 	}
-	
+
 	return stats, nil
 }
 
 // standardClick performs a standard ChromeDP click with comprehensive validation
 func (r *RobustClickService) standardClick(ctx context.Context, selector string, result *models.ClickResult) error {
 	result.Selector = selector
-	
+
 	// First, validate element with comprehensive checks
 	validationResult, err := r.validateElementInteractability(ctx, selector)
 	if err != nil {
 		return fmt.Errorf("element validation failed: %w", err)
 	}
-	
+
 	// Store validation details in result
 	result.Element = models.ElementInfo{
 		Visible:   validationResult.Visible,
 		Clickable: validationResult.Interactable,
 	}
-	
+
 	if !validationResult.Visible {
-		return fmt.Errorf("element is not visible (width: %v, height: %v, display: %s, visibility: %s)", 
+		return fmt.Errorf("element is not visible (width: %v, height: %v, display: %s, visibility: %s)",
 			validationResult.Width, validationResult.Height, validationResult.Display, validationResult.Visibility)
 	}
-	
+
 	if !validationResult.Interactable {
 		return fmt.Errorf("element is not interactable (pointer-events: %s, disabled: %v, aria-disabled: %v)",
 			validationResult.PointerEvents, validationResult.Disabled, validationResult.AriaDisabled)
 	}
-	
+
+	// For SPAs (React/Vue/Angular), synthetic JS clicks are often the most reliable way
+	// to trigger the exact event listener attached to the element directly, bypassing any overlay issues.
+	selectorJSON, _ := json.Marshal(selector)
+	jsScript := fmt.Sprintf(`
+		(function() {
+			try {
+				let el = null;
+				const sel = %[1]s;
+				if (sel.startsWith('//')) {
+					el = document.evaluate(sel, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
+				} else {
+					el = document.querySelector(sel);
+				}
+				if (el) {
+					el.click();
+					return "success";
+				}
+				return "element not found";
+			} catch(e) {
+				return e.message;
+			}
+		})();
+	`, string(selectorJSON))
+
+	var jsResult string
+	err = chromedp.Run(ctx, chromedp.Evaluate(jsScript, &jsResult))
+	if err == nil && jsResult == "success" {
+		fmt.Printf("✅ Standard click (JS .click()) succeeded for: %s\n", selector)
+		return nil
+	}
+
+	fmt.Printf("⚠️ JS click failed (%v, %v), falling back to CDP click...\n", err, jsResult)
+
 	// Try CSS selector first
 	if !strings.HasPrefix(selector, "//") {
 		err := chromedp.Run(ctx, chromedp.Click(selector))
@@ -316,26 +360,27 @@ func (r *RobustClickService) standardClick(ctx context.Context, selector string,
 
 // ElementValidationResult contains comprehensive element validation data
 type ElementValidationResult struct {
-	Found          int     `json:"found"`
-	Visible        bool    `json:"visible"`
-	Interactable   bool    `json:"interactable"`
-	Width          float64 `json:"width"`
-	Height         float64 `json:"height"`
-	Display        string  `json:"display"`
-	Visibility     string  `json:"visibility"`
-	PointerEvents  string  `json:"pointer_events"`
-	Disabled       bool    `json:"disabled"`
-	AriaDisabled   bool    `json:"aria_disabled"`
-	VisibleCount   int     `json:"visible_count"`
-	InteractableCount int  `json:"interactable_count"`
+	Found             int     `json:"found"`
+	Visible           bool    `json:"visible"`
+	Interactable      bool    `json:"interactable"`
+	Width             float64 `json:"width"`
+	Height            float64 `json:"height"`
+	Display           string  `json:"display"`
+	Visibility        string  `json:"visibility"`
+	PointerEvents     string  `json:"pointer_events"`
+	Disabled          bool    `json:"disabled"`
+	AriaDisabled      bool    `json:"aria_disabled"`
+	VisibleCount      int     `json:"visible_count"`
+	InteractableCount int     `json:"interactable_count"`
 }
 
 // validateElementInteractability performs comprehensive element validation
 func (r *RobustClickService) validateElementInteractability(ctx context.Context, selector string) (*ElementValidationResult, error) {
 	// JavaScript to comprehensively validate element
+	selectorJSON, _ := json.Marshal(selector)
 	jsScript := fmt.Sprintf(`
 		(function() {
-			const selector = '%s';
+			const selector = %s;
 			let elements = [];
 			
 			// Find all matching elements
@@ -425,18 +470,18 @@ func (r *RobustClickService) validateElementInteractability(ctx context.Context,
 				error: 'No visible and interactable elements found'
 			};
 		})();
-	`, selector)
-	
+	`, string(selectorJSON))
+
 	var result map[string]interface{}
 	if err := chromedp.Run(ctx, chromedp.Evaluate(jsScript, &result)); err != nil {
 		return nil, fmt.Errorf("validation script failed: %w", err)
 	}
-	
+
 	// Check for error in result
 	if errMsg, ok := result["error"].(string); ok && errMsg != "" {
 		return nil, fmt.Errorf("%s", errMsg)
 	}
-	
+
 	// Parse result
 	validation := &ElementValidationResult{
 		Found:             int(result["found"].(float64)),
@@ -445,7 +490,7 @@ func (r *RobustClickService) validateElementInteractability(ctx context.Context,
 		VisibleCount:      int(result["visible_count"].(float64)),
 		InteractableCount: int(result["interactable_count"].(float64)),
 	}
-	
+
 	if width, ok := result["width"].(float64); ok {
 		validation.Width = width
 	}
@@ -467,7 +512,7 @@ func (r *RobustClickService) validateElementInteractability(ctx context.Context,
 	if ariaDisabled, ok := result["aria_disabled"].(bool); ok {
 		validation.AriaDisabled = ariaDisabled
 	}
-	
+
 	return validation, nil
 }
 
@@ -493,7 +538,7 @@ func (r *RobustClickService) fuzzySearchClick(ctx context.Context, target, origi
 	if len(words) > 1 {
 		for _, word := range words {
 			if len(word) > 3 { // Only use words longer than 3 characters
-				fuzzySelectors = append(fuzzySelectors, 
+				fuzzySelectors = append(fuzzySelectors,
 					fmt.Sprintf("//*[contains(text(),'%s')]", word))
 			}
 		}
@@ -606,7 +651,7 @@ func (r *RobustClickService) javascriptClick(ctx context.Context, selector, targ
 				events_dispatched: 5
 			};
 		})();
-	`, 
+	`,
 		selector, "\""+selector+"\"", selector, // CSS selector logic
 		selector, "\""+selector+"\"", selector, // XPath logic
 		r.extractTargetText(target)) // Fallback text
@@ -648,13 +693,16 @@ func (r *RobustClickService) textSpatialClick(ctx context.Context, target string
 			
 			let node;
 			while (node = walker.nextNode()) {
-				const text = node.innerText || node.textContent || '';
-				if (text.toLowerCase().includes(targetText.toLowerCase())) {
+				const rawText = node.innerText || node.textContent || '';
+				const text = rawText.replace(/\s+/g, ' ').trim(); // Normalize whitespace
+				const normalizedTarget = targetText.replace(/\s+/g, ' ').trim(); // Normalize target
+
+				if (text.toLowerCase().includes(normalizedTarget.toLowerCase())) {
 					const rect = node.getBoundingClientRect();
 					if (rect.width > 0 && rect.height > 0) {
 						elements.push({
 							element: node,
-							text: text.trim(),
+							text: text,
 							rect: rect,
 							visible: rect.top >= 0 && rect.left >= 0 && 
 									rect.bottom <= window.innerHeight && 
@@ -664,11 +712,21 @@ func (r *RobustClickService) textSpatialClick(ctx context.Context, target string
 				}
 			}
 			
-			// Sort by visibility and size (prefer visible, larger elements)
+			// Sort by visibility, semantic tag, and size
 			elements.sort((a, b) => {
 				if (a.visible && !b.visible) return -1;
 				if (!a.visible && b.visible) return 1;
-				return (b.rect.width * b.rect.height) - (a.rect.width * a.rect.height);
+				
+				// Prefer semantic elements (buttons, links) over generic containers
+				const semanticTags = ['BUTTON', 'A', 'INPUT', 'SELECT', 'TEXTAREA', 'LABEL'];
+				const isSemanticA = semanticTags.includes(a.element.tagName);
+				const isSemanticB = semanticTags.includes(b.element.tagName);
+				
+				if (isSemanticA && !isSemanticB) return -1;
+				if (!isSemanticA && isSemanticB) return 1;
+
+				// Prefer smaller elements (ascending area) to target the specific node, not its container
+				return (a.rect.width * a.rect.height) - (b.rect.width * b.rect.height);
 			});
 			
 			// Try to click the best candidate
@@ -708,17 +766,148 @@ func (r *RobustClickService) textSpatialClick(ctx context.Context, target string
 	return fmt.Errorf("text spatial click failed: no suitable element found")
 }
 
+// sandwichClick implements the robust Sandwich Strategy
+func (r *RobustClickService) sandwichClick(ctx context.Context, selector, target, clickType string, result *models.ClickResult) error {
+	result.Selector = selector
+
+	// 1. JS Interaction (Scroll, Sanitize, Dispatch, Get Coords)
+	// We pass the selector and try to extract a Comet ID if present in the selector
+	var cometID string
+	if strings.Contains(selector, "data-comet-id") {
+		parts := strings.Split(selector, "=")
+		if len(parts) > 1 {
+			cometID = strings.Trim(parts[1], "\"' ]")
+		}
+	}
+
+	// Fix: The JS_ROBUST_CLICK is an IIFE definition (function(selector, cometID, clickType) { ... })
+	// So we can just call it:
+	jsScript := fmt.Sprintf("%s('%s', '%s', '%s')", JS_ROBUST_CLICK, selector, cometID, clickType)
+
+	var jsResult map[string]interface{}
+	err := chromedp.Run(ctx, chromedp.Evaluate(jsScript, &jsResult))
+	if err != nil {
+		return fmt.Errorf("sandwich JS injection failed: %v", err)
+	}
+
+	if success, ok := jsResult["success"].(bool); !ok || !success {
+		errMsg := "unknown error"
+		if msg, ok := jsResult["error"].(string); ok {
+			errMsg = msg
+		}
+		return fmt.Errorf("sandwich JS failed: %s", errMsg)
+	}
+
+	fmt.Printf("✓ Sandwich JS success: %v\n", jsResult["message"])
+
+	// 2. Hardware Click using CDP
+	if x, ok := jsResult["x"].(float64); ok {
+		if y, ok := jsResult["y"].(float64); ok {
+			fmt.Printf("✓ Performing hardware click at (%f, %f) type: %s\n", x, y, clickType)
+
+			// For standard left click, use helper
+			if clickType == "" || clickType == "click" || clickType == "left" {
+				err := chromedp.Run(ctx, chromedp.MouseClickXY(x, y))
+				if err != nil {
+					return fmt.Errorf("hardware click failed: %v", err)
+				}
+			} else if clickType == "right" {
+				// Right click sequence
+				err := chromedp.Run(ctx,
+					chromedp.ActionFunc(func(c context.Context) error {
+						p := input.DispatchMouseEvent("mousePressed", x, y).WithButton(input.Right).WithClickCount(1)
+						if err := p.Do(c); err != nil {
+							return err
+						}
+						p2 := input.DispatchMouseEvent("mouseReleased", x, y).WithButton(input.Right).WithClickCount(1)
+						return p2.Do(c)
+					}),
+				)
+				if err != nil {
+					return fmt.Errorf("hardware right click failed: %v", err)
+				}
+			} else if clickType == "double" {
+				// Double click sequence
+				err := chromedp.Run(ctx,
+					chromedp.ActionFunc(func(c context.Context) error {
+						// Click 1
+						p1 := input.DispatchMouseEvent("mousePressed", x, y).WithButton(input.Left).WithClickCount(1)
+						if err := p1.Do(c); err != nil {
+							return err
+						}
+						p2 := input.DispatchMouseEvent("mouseReleased", x, y).WithButton(input.Left).WithClickCount(1)
+						if err := p2.Do(c); err != nil {
+							return err
+						}
+
+						// Click 2
+						p3 := input.DispatchMouseEvent("mousePressed", x, y).WithButton(input.Left).WithClickCount(2)
+						if err := p3.Do(c); err != nil {
+							return err
+						}
+						p4 := input.DispatchMouseEvent("mouseReleased", x, y).WithButton(input.Left).WithClickCount(2)
+						return p4.Do(c)
+					}),
+				)
+				if err != nil {
+					return fmt.Errorf("hardware double click failed: %v", err)
+				}
+			} else if clickType == "triple" {
+				// Triple click sequence
+				err := chromedp.Run(ctx,
+					chromedp.ActionFunc(func(c context.Context) error {
+						// Click 1
+						p1 := input.DispatchMouseEvent("mousePressed", x, y).WithButton(input.Left).WithClickCount(1)
+						if err := p1.Do(c); err != nil {
+							return err
+						}
+						p2 := input.DispatchMouseEvent("mouseReleased", x, y).WithButton(input.Left).WithClickCount(1)
+						if err := p2.Do(c); err != nil {
+							return err
+						}
+
+						// Click 2
+						p3 := input.DispatchMouseEvent("mousePressed", x, y).WithButton(input.Left).WithClickCount(2)
+						if err := p3.Do(c); err != nil {
+							return err
+						}
+						p4 := input.DispatchMouseEvent("mouseReleased", x, y).WithButton(input.Left).WithClickCount(2)
+						if err := p4.Do(c); err != nil {
+							return err
+						}
+
+						// Click 3
+						p5 := input.DispatchMouseEvent("mousePressed", x, y).WithButton(input.Left).WithClickCount(3)
+						if err := p5.Do(c); err != nil {
+							return err
+						}
+						p6 := input.DispatchMouseEvent("mouseReleased", x, y).WithButton(input.Left).WithClickCount(3)
+						return p6.Do(c)
+					}),
+				)
+				if err != nil {
+					return fmt.Errorf("hardware triple click failed: %v", err)
+				}
+			}
+
+			return nil
+		}
+	}
+
+	return fmt.Errorf("sandwich strategy failed to get coordinates")
+}
+
 // extractTargetText extracts meaningful text from target description
 func (r *RobustClickService) extractTargetText(target string) string {
 	// Remove common prefixes and clean up
 	cleaned := strings.ToLower(target)
 	cleaned = strings.TrimSpace(cleaned)
-	
+
 	// Remove action words
 	actionWords := []string{"click", "button", "link", "element", "on", "the", "a", "an"}
 	words := strings.Fields(cleaned)
 	var filteredWords []string
-	
+
 	for _, word := range words {
 		isAction := false
 		for _, action := range actionWords {
@@ -731,11 +920,11 @@ func (r *RobustClickService) extractTargetText(target string) string {
 			filteredWords = append(filteredWords, word)
 		}
 	}
-	
+
 	if len(filteredWords) > 0 {
 		return strings.Join(filteredWords, " ")
 	}
-	
+
 	return target
 }
 

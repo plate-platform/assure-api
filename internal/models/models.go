@@ -8,62 +8,62 @@ type TestProject struct {
 	Name        string     `json:"name"`
 	Description string     `json:"description,omitempty"`
 	BaseURL     string     `json:"base_url"`
-	Framework   string     `json:"framework,omitempty"`  // playwright, cypress, selenium
-	Language    string     `json:"language,omitempty"`   // typescript, javascript, python
-	Status      string     `json:"status,omitempty"`     // active, archived
+	Framework   string     `json:"framework,omitempty"` // playwright, cypress, selenium
+	Language    string     `json:"language,omitempty"`  // typescript, javascript, python
+	Status      string     `json:"status,omitempty"`    // active, archived
 	CreatedAt   *time.Time `json:"created_at,omitempty"`
 	UpdatedAt   *time.Time `json:"updated_at,omitempty"`
 }
 
 // TestSuite represents a collection of test cases within a project
 type TestSuite struct {
-	ID          string     `json:"id,omitempty"`
-	ProjectID   string     `json:"project_id"`
-	Name        string     `json:"name"`
-	Description string     `json:"description,omitempty"`
-	Status      string     `json:"status,omitempty"` // draft, active, archived
-	CreatedAt   *time.Time `json:"created_at,omitempty"`
-	UpdatedAt   *time.Time `json:"updated_at,omitempty"`
+	ID          string       `json:"id,omitempty"`
+	ProjectID   string       `json:"project_id"`
+	Name        string       `json:"name"`
+	Description string       `json:"description,omitempty"`
+	Status      string       `json:"status,omitempty"` // draft, active, archived
+	CreatedAt   *time.Time   `json:"created_at,omitempty"`
+	UpdatedAt   *time.Time   `json:"updated_at,omitempty"`
 	Project     *TestProject `json:"project,omitempty"`
 	TestCases   []TestCase   `json:"test_cases,omitempty"`
 }
 
 // TestCase represents an individual test case within a suite
 type TestCase struct {
-	ID                     string               `json:"id,omitempty"`
-	SuiteID                string               `json:"suite_id"`
-	Name                   string               `json:"name"`
-	Description            string               `json:"description,omitempty"`
-	Status                 string               `json:"status,omitempty"`  // draft, active, archived
-	Priority               string               `json:"priority,omitempty"` // low, medium, high, critical
-	GeneratedCode          string               `json:"generated_code,omitempty"`
-	Steps                  []TestStep           `json:"steps,omitempty"`
-	SelfHealingEnabled     bool                 `json:"self_healing_enabled"`
+	ID                      string               `json:"id,omitempty"`
+	SuiteID                 string               `json:"suite_id"`
+	Name                    string               `json:"name"`
+	Description             string               `json:"description,omitempty"`
+	Status                  string               `json:"status,omitempty"`   // draft, active, archived
+	Priority                string               `json:"priority,omitempty"` // low, medium, high, critical
+	GeneratedCode           string               `json:"generated_code,omitempty"`
+	Steps                   []TestStep           `json:"steps,omitempty"`
+	SelfHealingEnabled      bool                 `json:"self_healing_enabled"`
 	VisualValidationEnabled bool                 `json:"visual_validation_enabled"`
-	RobustClickEnabled     bool                 `json:"robust_click_enabled"`
-	FeatureToggles         *FeatureToggleConfig `json:"feature_toggles,omitempty"`
-	CreatedAt              *time.Time           `json:"created_at,omitempty"`
-	UpdatedAt              *time.Time           `json:"updated_at,omitempty"`
-	Suite                  *TestSuite           `json:"suite,omitempty"`
+	RobustClickEnabled      bool                 `json:"robust_click_enabled"`
+	FeatureToggles          *FeatureToggleConfig `json:"feature_toggles,omitempty"`
+	CreatedAt               *time.Time           `json:"created_at,omitempty"`
+	UpdatedAt               *time.Time           `json:"updated_at,omitempty"`
+	Suite                   *TestSuite           `json:"suite,omitempty"`
 }
 
 // TestScenario represents a test scenario with AI-generated steps
 type TestScenario struct {
-	ID                 string               `json:"id,omitempty"`
-	ProjectID          string               `json:"project_id"`
-	Name               string               `json:"name"`
-	Description        string               `json:"description,omitempty"`
-	Status             string               `json:"status,omitempty"` // draft, active, archived
-	GeneratedSteps     []TestStep           `json:"generated_steps,omitempty"`
-	TestSteps          []TestStep           `json:"test_steps,omitempty"` // Alias for GeneratedSteps
-	TestData           TestData             `json:"test_data,omitempty"`
-	SelfHealingEnabled bool                 `json:"self_healing_enabled,omitempty"`
+	ID                      string               `json:"id,omitempty"`
+	ProjectID               string               `json:"project_id"`
+	Name                    string               `json:"name"`
+	Description             string               `json:"description,omitempty"`
+	Status                  string               `json:"status,omitempty"` // draft, active, archived
+	GeneratedSteps          []TestStep           `json:"generated_steps,omitempty"`
+	TestSteps               []TestStep           `json:"test_steps,omitempty"` // Alias for GeneratedSteps
+	TestData                TestData             `json:"test_data,omitempty"`
+	SelfHealingEnabled      bool                 `json:"self_healing_enabled,omitempty"`
 	VisualValidationEnabled bool                 `json:"visual_validation_enabled,omitempty"`
-	RobustClickEnabled bool                 `json:"robust_click_enabled,omitempty"`
-	FeatureToggles     *FeatureToggleConfig `json:"feature_toggles,omitempty"`
-	CreatedAt          *time.Time           `json:"created_at,omitempty"`
-	UpdatedAt          *time.Time           `json:"updated_at,omitempty"`
-	Project            *TestProject         `json:"project,omitempty"`
+	RobustClickEnabled      bool                 `json:"robust_click_enabled,omitempty"`
+	FeatureToggles          *FeatureToggleConfig `json:"feature_toggles,omitempty"`
+	CreatedAt               *time.Time           `json:"created_at,omitempty"`
+	UpdatedAt               *time.Time           `json:"updated_at,omitempty"`
+	Project                 *TestProject         `json:"project,omitempty"`
 }
 
 // TestStep represents a single step in a test scenario
@@ -89,6 +89,7 @@ type TestStep struct {
 	SelectorCandidates   []SelectorCandidate    `json:"selector_candidates,omitempty"`   // Robust selector options
 	FeatureToggles       *FeatureToggleConfig   `json:"feature_toggles,omitempty"`       // Feature toggle configuration
 	ClickResults         []ClickResult          `json:"click_results,omitempty"`         // Results from robust click attempts
+	Coordinate           []int                  `json:"coordinate,omitempty"`            // [x, y] for coordinate-based actions
 	Metadata             map[string]interface{} `json:"metadata,omitempty"`
 }
 
@@ -137,7 +138,8 @@ type TestRun struct {
 	ID            string                 `json:"id,omitempty"`
 	ScenarioID    string                 `json:"scenario_id,omitempty"`
 	SuiteID       string                 `json:"suite_id,omitempty"`
-	Status        string                 `json:"status,omitempty"` // pending, running, passed, failed, cancelled
+	TestCaseID    string                 `json:"test_case_id,omitempty"` // Derived from suite/test case relationship
+	Status        string                 `json:"status,omitempty"`       // pending, running, passed, failed, cancelled
 	ErrorMessage  string                 `json:"error_message,omitempty"`
 	DurationMs    int                    `json:"duration_ms,omitempty"`
 	Duration      int                    `json:"duration,omitempty"` // in seconds
@@ -161,24 +163,24 @@ type TestRun struct {
 
 // TestStepChange represents a change made during self-healing
 type TestStepChange struct {
-	StepIndex    int    `json:"step_index"`
-	ChangeType   string `json:"change_type"`   // selector_healed, step_added, step_removed
-	OldValue     string `json:"old_value,omitempty"`
-	NewValue     string `json:"new_value,omitempty"`
-	Reason       string `json:"reason,omitempty"`
-	Confidence   float64 `json:"confidence,omitempty"`
+	StepIndex  int     `json:"step_index"`
+	ChangeType string  `json:"change_type"` // selector_healed, step_added, step_removed
+	OldValue   string  `json:"old_value,omitempty"`
+	NewValue   string  `json:"new_value,omitempty"`
+	Reason     string  `json:"reason,omitempty"`
+	Confidence float64 `json:"confidence,omitempty"`
 }
 
 // RAGSource represents a knowledge source for AI context
 type RAGSource struct {
 	ID           string     `json:"id,omitempty"`
 	ProjectID    string     `json:"project_id"`
-	Type         string     `json:"type"`          // url, file, text
+	Type         string     `json:"type"` // url, file, text
 	Name         string     `json:"name"`
 	URL          string     `json:"url,omitempty"`
 	FilePath     string     `json:"file_path,omitempty"`
 	Content      string     `json:"content,omitempty"`
-	Status       string     `json:"status,omitempty"`        // pending, processed, error
+	Status       string     `json:"status,omitempty"` // pending, processed, error
 	ErrorMessage string     `json:"error_message,omitempty"`
 	CreatedAt    *time.Time `json:"created_at,omitempty"`
 	UpdatedAt    *time.Time `json:"updated_at,omitempty"`
@@ -186,34 +188,40 @@ type RAGSource struct {
 
 // AgentAction represents a single action taken by the autonomous agent
 type AgentAction struct {
-	StepNumber  int    `json:"step_number"`
-	Action      string `json:"action"`       // click, type, navigate, wait, assert
-	Target      string `json:"target"`       // Element description or URL
-	Value       string `json:"value,omitempty"`
-	Reasoning   string `json:"reasoning"`    // Why the agent chose this action
-	Screenshot  []byte `json:"screenshot,omitempty"`
-	Success     bool   `json:"success"`
-	Error       string `json:"error,omitempty"`
+	StepNumber       int    `json:"step_number"`
+	Action           string `json:"action"` // click, type, navigate, wait, assert
+	Target           string `json:"target"` // Element description or URL
+	Value            string `json:"value,omitempty"`
+	Reasoning        string `json:"reasoning"` // Why the agent chose this action
+	AnalysisTask     string `json:"analysis_task,omitempty"`
+	AnalysisVisual   string `json:"analysis_visual,omitempty"`
+	AnalysisPriority string `json:"analysis_priority,omitempty"`
+	Description      string `json:"description,omitempty"` // User-friendly description
+	Selector         string `json:"selector,omitempty"`    // Technical selector (e.g., data-comet-id)
+	Screenshot       []byte `json:"screenshot,omitempty"`
+	Coordinate       []int  `json:"coordinate,omitempty"` // [x, y] for coordinate-based actions
+	Success          bool   `json:"success"`
+	Error            string `json:"error,omitempty"`
 }
 
 // ClickStrategy represents the 4-tier fallback strategy for click actions
 type ClickStrategy struct {
-	Type       string  `json:"type"`       // standard, search, javascript, text_spatial
-	Priority   int     `json:"priority"`   // 1 (highest) to 4 (lowest)
-	Enabled    bool    `json:"enabled"`
-	Name       string  `json:"name"`
+	Type        string `json:"type"`     // standard, search, javascript, text_spatial
+	Priority    int    `json:"priority"` // 1 (highest) to 4 (lowest)
+	Enabled     bool   `json:"enabled"`
+	Name        string `json:"name"`
 	Description string `json:"description"`
 }
 
 // ClickResult represents the result of a click attempt
 type ClickResult struct {
-	Success       bool          `json:"success"`
-	Strategy      ClickStrategy `json:"strategy"`
-	Selector      string        `json:"selector,omitempty"`
-	Error         string        `json:"error,omitempty"`
-	AttemptTime   time.Time     `json:"attempt_time"`
-	FallbackUsed  bool          `json:"fallback_used"`
-	Element       ElementInfo   `json:"element,omitempty"`
+	Success      bool          `json:"success"`
+	Strategy     ClickStrategy `json:"strategy"`
+	Selector     string        `json:"selector,omitempty"`
+	Error        string        `json:"error,omitempty"`
+	AttemptTime  time.Time     `json:"attempt_time"`
+	FallbackUsed bool          `json:"fallback_used"`
+	Element      ElementInfo   `json:"element,omitempty"`
 }
 
 // ElementInfo provides details about an element found during click strategy
@@ -237,8 +245,8 @@ type BoundingBox struct {
 
 // FeatureToggleConfig represents the state of feature toggles for a test
 type FeatureToggleConfig struct {
-	SelfHealingEnabled     bool `json:"self_healing_enabled"`
+	SelfHealingEnabled      bool `json:"self_healing_enabled"`
 	VisualValidationEnabled bool `json:"visual_validation_enabled"`
-	RobustClickEnabled     bool `json:"robust_click_enabled"`
-	DebugMode             bool `json:"debug_mode,omitempty"`
+	RobustClickEnabled      bool `json:"robust_click_enabled"`
+	DebugMode               bool `json:"debug_mode,omitempty"`
 }

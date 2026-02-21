@@ -1,48 +1,93 @@
 package services
 
 // JS_INJECT_MARKERS finds interactive elements and assigns unique IDs
-// Supports Shadow DOM and Re-scanning (handling dynamic content)
+// Uses a two-pass strategy: form elements FIRST, then other interactive elements
+// This ensures search bars, inputs, textareas always get Comet IDs even on heavy pages
 const JS_INJECT_MARKERS = `
 (function() {
-	// Initialize global counter if not exists to ensure stable IDs across re-scans
-	if (!window.COMET_COUNTER) window.COMET_COUNTER = 1;
+	// Always reset counter for clean IDs each injection cycle
+	window.COMET_COUNTER = 0;
+	// Remove old markers and force same-tab navigation
+	document.querySelectorAll('[data-comet-id]').forEach(function(el) { el.removeAttribute('data-comet-id'); });
+	document.querySelectorAll('a[target="_blank"]').forEach(function(el) { el.setAttribute('target', '_self'); });
 
-	const interactiveQuery = "a, button, input, textarea, select, [role='button'], [role='link'], [tabindex]:not([tabindex='-1'])";
+	var MAX_ELEMENTS = 1000;
+	var markedCount = 0;
 
 	function isVisible(el) {
-		const rect = el.getBoundingClientRect();
-		return rect.width > 0 && rect.height > 0 && 
-			   window.getComputedStyle(el).visibility !== 'hidden' &&
-			   window.getComputedStyle(el).display !== 'none';
+		var rect = el.getBoundingClientRect();
+		if (rect.width <= 0 || rect.height <= 0) return false;
+		// Check if element is in or near viewport (skip off-screen hidden menu items)
+		var viewH = window.innerHeight || document.documentElement.clientHeight;
+		var viewW = window.innerWidth || document.documentElement.clientWidth;
+		// Allow elements within 1 viewport height above/below and within viewport width
+		if (rect.bottom < -viewH || rect.top > viewH * 2) return false;
+		if (rect.right < 0 || rect.left > viewW) return false;
+		return true;
 	}
 
-	function processNode(root) {
-		// 1. Identify interactive elements in this root
-		const elements = root.querySelectorAll(interactiveQuery);
-		
-		elements.forEach(el => {
-			if (!isVisible(el)) return;
-			// Skip if already marked (preserve existing IDs)
-			if (el.hasAttribute('data-comet-id')) return;
+	function markElement(el) {
+		if (markedCount >= MAX_ELEMENTS) return;
+		if (el.hasAttribute('data-comet-id')) return;
+		if (!isVisible(el)) return;
+		var id = window.COMET_COUNTER++;
+		el.setAttribute('data-comet-id', id.toString());
+		el.setAttribute('data-comet-marker', id.toString());
+		markedCount++;
+	}
 
-			const id = window.COMET_COUNTER++;
-			el.setAttribute('data-comet-id', id.toString());
-			el.setAttribute('data-comet-marker', id.toString()); 
-		});
+	// PASS 1: Form elements FIRST (highest priority — search bars, inputs, selects)
+	var formElements = document.querySelectorAll('input, textarea, select');
+	for (var i = 0; i < formElements.length && markedCount < MAX_ELEMENTS; i++) {
+		markElement(formElements[i]);
+	}
 
-		// 2. Deep recursion into Shadow Roots
-		const allNodes = root.querySelectorAll('*');
-		allNodes.forEach(node => {
-			if (node.shadowRoot) {
-				processNode(node.shadowRoot);
+	// PASS 1.5: Class-based high-priority buttons (pdp-button, btn, add-to-bag, add-to-cart, etc.)
+	// E-commerce critical path elements must be prioritized over generic buttons
+	var classButtons = document.querySelectorAll("[class*='button' i], [class*='btn' i], [class*='action' i], [class*='add-to-bag' i], [class*='add-to-cart' i], [class*='addtobag' i], [class*='addtocart' i], [class*='buy-now' i], [class*='buynow' i], [class*='wishlist' i], [class*='cart' i]");
+	for (var i = 0; i < classButtons.length && markedCount < MAX_ELEMENTS; i++) {
+		markElement(classButtons[i]);
+	}
+
+	// PASS 2: Semantic Buttons and role-based interactive elements
+	var buttonElements = document.querySelectorAll("button, [role='button']");
+	for (var i = 0; i < buttonElements.length && markedCount < MAX_ELEMENTS; i++) {
+		markElement(buttonElements[i]);
+	}
+
+	// PASS 4: Style-based detection (cursor: pointer)
+	var allNodes = document.querySelectorAll('div, span, section, main');
+	for (var i = 0; i < allNodes.length && markedCount < MAX_ELEMENTS; i++) {
+		var style = window.getComputedStyle(allNodes[i]);
+		if (style.cursor === 'pointer' && allNodes[i].innerText.trim().length > 0) {
+			markElement(allNodes[i]);
+		}
+	}
+
+	// PASS 5: Links, product headers, and images
+	var linkElements = document.querySelectorAll("a, [role='link'], [tabindex]:not([tabindex='-1']), h3, h4, img");
+	for (var i = 0; i < linkElements.length && markedCount < MAX_ELEMENTS; i++) {
+		markElement(linkElements[i]);
+	}
+
+	// PASS 6: Shadow DOM recursion (limited)
+	if (markedCount < MAX_ELEMENTS) {
+		var shadowCandidates = document.querySelectorAll('*');
+		for (var j = 0; j < shadowCandidates.length && markedCount < MAX_ELEMENTS; j++) {
+			if (shadowCandidates[j].shadowRoot) {
+				var shadowElements = shadowCandidates[j].shadowRoot.querySelectorAll('input, textarea, select, button, a, [role="button"], [role="link"], h3, h4, img, [class*="button" i]');
+				for (var k = 0; k < shadowElements.length && markedCount < MAX_ELEMENTS; k++) {
+					if (shadowElements[k].tagName === 'A' && shadowElements[k].getAttribute('target') === '_blank') {
+						shadowElements[k].setAttribute('target', '_self');
+					}
+					markElement(shadowElements[k]);
+				}
 			}
-		});
+		}
 	}
 
-	processNode(document);
-	
-	console.log("Comet markers total:", window.COMET_COUNTER - 1);
-	return window.COMET_COUNTER - 1;
+	console.log("Comet markers total:", markedCount);
+	return markedCount;
 })()
 `
 
@@ -88,14 +133,26 @@ function getRobustSelector(el) {
 		}
 	}
 
-	// 6. Text Content (XPath) - for buttons/links/headers
+	// 5.5 Placeholder-based selector (for inputs)
+	if (el.placeholder) {
+		return '[placeholder="' + el.placeholder.replace(/"/g, '\\"') + '"]';
+	}
+
+	// 6. Text Content (XPath) - for buttons/links/headers/inputs
 	const tag = el.tagName.toLowerCase();
-	if (['button', 'a', 'span', 'div', 'p', 'label', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6'].includes(tag)) {
-		const text = el.innerText.trim();
-		if (text && text.length < 150) {
-			// Check if text is unique
-			const safeText = text.replace(/'/g, "\\'");
-			return "//" + tag + "[contains(text(), '" + safeText + "')]";
+	if (['button', 'a', 'span', 'div', 'p', 'label', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'input', 'textarea'].includes(tag)) {
+		let text = el.innerText || el.textContent || "";
+		// Squash newlines to spaces, trim, and cap at 50 chars to avoid giant selectors
+		text = text.replace(/\s+/g, ' ').trim().substring(0, 50);
+		if (text.length > 2) {
+			// XPath 1.0 strings can't escape quotes easily. Use opposite quote.
+			let quoteChar = "'";
+			let safeText = text;
+			if (text.includes("'")) {
+				quoteChar = '"';
+				safeText = text.replace(/"/g, ''); // strip any double quotes just in case
+			}
+			return "//" + tag + "[contains(normalize-space(.), " + quoteChar + safeText + quoteChar + ")]";
 		}
 	}
 
@@ -125,12 +182,15 @@ const JS_EXTRACT_TREE = `
 			const role = el.getAttribute('role') || el.tagName.toLowerCase();
 			const ariaLabel = el.getAttribute('aria-label') || "";
 			const name = el.getAttribute('name') || "";
+			const placeholder = el.getAttribute('placeholder') || "";
+			const inputType = el.getAttribute('type') || "";
 			
-			// Filter noise (empty non-inputs)
-			if (!text && !ariaLabel && !name && role !== 'input' && role !== 'select') return;
+			// Filter noise (empty non-inputs) — include elements with placeholder
+			if (!text && !ariaLabel && !name && !placeholder && role !== 'input' && role !== 'select') return;
 
 			// Generate robust selector UP FRONT
 			const robustSelector = getRobustSelector(el);
+			const rect = el.getBoundingClientRect();
 
 			tree.push({
 				id: id,
@@ -138,7 +198,15 @@ const JS_EXTRACT_TREE = `
 				role: role,
 				text: text,
 				label: ariaLabel || name,
-				selector: robustSelector // Add selector to tree
+				placeholder: placeholder,
+				type: inputType,
+				selector: robustSelector,
+				rect: {
+					x: rect.x,
+					y: rect.y,
+					width: rect.width,
+					height: rect.height
+				}
 			});
 		});
 

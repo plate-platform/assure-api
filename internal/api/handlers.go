@@ -373,12 +373,12 @@ func (s *Server) RunTestSuite(ctx context.Context, input *RunTestSuiteInput) (*R
 
 	// Create a test run record
 	testRun := &models.TestRun{
-		SuiteID:      input.ID,
-		Status:       "running",
-		Environment:  env,
-		TotalTests:   len(testCases),
-		PassedTests:  0,
-		FailedTests:  0,
+		SuiteID:     input.ID,
+		Status:      "running",
+		Environment: env,
+		TotalTests:  len(testCases),
+		PassedTests: 0,
+		FailedTests: 0,
 	}
 
 	if err := s.services.DB.CreateTestRun(testRun); err != nil {
@@ -391,7 +391,7 @@ func (s *Server) RunTestSuite(ctx context.Context, input *RunTestSuiteInput) (*R
 		passed := 0
 		failed := 0
 		browserType := input.Body.BrowserType
-		
+
 		for _, tc := range testCases {
 			result, err := s.services.Browserbase.ExecuteTestCase(ctx, &tc, browserType, nil)
 			if err != nil {
@@ -459,12 +459,12 @@ func (s *Server) ListTestCases(ctx context.Context, input *ListTestCasesInput) (
 
 type CreateTestCaseInput struct {
 	Body struct {
-		SuiteID     string             `json:"suite_id" required:"true"`
-		Name        string             `json:"name" required:"true"`
-		Description string             `json:"description,omitempty"`
-		Steps       []models.TestStep  `json:"steps,omitempty"`
-		Status      string             `json:"status,omitempty"`
-		Priority    string             `json:"priority,omitempty"`
+		SuiteID     string            `json:"suite_id" required:"true"`
+		Name        string            `json:"name" required:"true"`
+		Description string            `json:"description,omitempty"`
+		Steps       []models.TestStep `json:"steps,omitempty"`
+		Status      string            `json:"status,omitempty"`
+		Priority    string            `json:"priority,omitempty"`
 	}
 }
 
@@ -564,7 +564,7 @@ func (s *Server) UpdateTestCase(ctx context.Context, input *UpdateTestCaseInput)
 		Status:      input.Body.Status,
 		Priority:    input.Body.Priority,
 	}
-	
+
 	// Handle optional boolean fields
 	if input.Body.SelfHealingEnabled != nil {
 		testCase.SelfHealingEnabled = *input.Body.SelfHealingEnabled
@@ -660,6 +660,7 @@ func (s *Server) ExecuteTestCase(ctx context.Context, input *ExecuteTestCaseInpu
 	startTime := time.Now()
 	testRun := &models.TestRun{
 		SuiteID:       testCase.SuiteID,
+		TestCaseID:    testCase.ID,
 		Status:        "running",
 		ExecutionMode: "manual",
 		StartedAt:     &startTime,
@@ -670,7 +671,7 @@ func (s *Server) ExecuteTestCase(ctx context.Context, input *ExecuteTestCaseInpu
 			"steps":      []map[string]interface{}{},
 		},
 	}
-	
+
 	if err := s.services.DB.CreateTestRun(testRun); err != nil {
 		fmt.Printf("Failed to create test run: %v\n", err)
 		return nil, fmt.Errorf("failed to create test run: %w", err)
@@ -690,13 +691,13 @@ func (s *Server) ExecuteTestCase(ctx context.Context, input *ExecuteTestCaseInpu
 		if testRun.Results == nil {
 			testRun.Results = make(map[string]interface{})
 		}
-		
+
 		// Get existing steps or initialize
 		steps, _ := testRun.Results["steps"].([]map[string]interface{})
 		steps = append(steps, stepResult)
 		testRun.Results["steps"] = steps
 		testRun.Results["total_steps"] = len(steps)
-		
+
 		// Update the test run in database
 		if updateErr := s.services.DB.UpdateTestRun(testRunID, testRun); updateErr != nil {
 			fmt.Printf("Failed to update test run with step: %v\n", updateErr)
@@ -765,6 +766,8 @@ func (s *Server) ExecuteTestCase(ctx context.Context, input *ExecuteTestCaseInpu
 type ListTestRunsInput struct {
 	SuiteID   string `query:"suite_id" doc:"Suite ID to filter runs"`
 	ProjectID string `query:"project_id" doc:"Project ID to filter runs"`
+	Page      int    `query:"page" default:"1" doc:"Page number (default 1)"`
+	Limit     int    `query:"limit" default:"5" doc:"Items per page (default 5)"`
 }
 
 type ListTestRunsOutput struct {
@@ -781,10 +784,22 @@ func (s *Server) ListTestRuns(ctx context.Context, input *ListTestRunsInput) (*L
 	var runs []models.TestRun
 	var err error
 
+	// Default pagination
+	page := input.Page
+	if page < 1 {
+		page = 1
+	}
+	limit := input.Limit
+	if limit < 1 {
+		limit = 5
+	}
+
 	if input.ProjectID != "" {
-		runs, err = s.services.DB.ListTestRunsByProject(input.ProjectID)
+		runs, err = s.services.DB.ListTestRunsByProject(input.ProjectID, page, limit)
+	} else if input.SuiteID != "" {
+		runs, err = s.services.DB.ListTestRuns(input.SuiteID, page, limit)
 	} else {
-		runs, err = s.services.DB.ListTestRuns(input.SuiteID)
+		runs, err = s.services.DB.ListAllTestRuns(page, limit)
 	}
 	if err != nil {
 		fmt.Printf("ERROR ListTestRuns: %v\n", err)

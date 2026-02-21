@@ -1,8 +1,11 @@
 package api
 
 import (
+	"context"
+	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/danielgtaylor/huma/v2/adapters/humagin"
@@ -14,10 +17,12 @@ import (
 )
 
 type Server struct {
-	config   *config.Config
-	services *services.Manager
-	router   *gin.Engine
-	api      huma.API
+	config       *config.Config
+	services     *services.Manager
+	router       *gin.Engine
+	api          huma.API
+	runningTests map[string]context.CancelFunc // test run ID -> cancel function
+	runMu        sync.Mutex                    // protects runningTests
 }
 
 func NewServer(cfg *config.Config, serviceManager *services.Manager) *Server {
@@ -112,13 +117,18 @@ func NewServer(cfg *config.Config, serviceManager *services.Manager) *Server {
 	})
 
 	server := &Server{
-		config:   cfg,
-		services: serviceManager,
-		router:   router,
-		api:      api,
+		config:       cfg,
+		services:     serviceManager,
+		router:       router,
+		api:          api,
+		runningTests: make(map[string]context.CancelFunc),
 	}
 
 	server.setupRoutes()
+
+	// Clean up orphaned "running" test runs from previous server instances
+	go server.cleanupOrphanedRuns()
+
 	return server
 }
 
@@ -128,6 +138,20 @@ func (s *Server) Router() *gin.Engine {
 
 func (s *Server) API() huma.API {
 	return s.api
+}
+
+// cleanupOrphanedRuns marks any test runs stuck in "running" status as "cancelled".
+// This handles orphaned runs from server crashes/restarts.
+func (s *Server) cleanupOrphanedRuns() {
+	if s.services.DB == nil {
+		return
+	}
+	count, err := s.services.DB.MarkRunningTestRunsAsCancelled()
+	if err != nil {
+		fmt.Printf("⚠️  Failed to clean up orphaned test runs: %v\n", err)
+	} else if count > 0 {
+		fmt.Printf("🧹 Cleaned up %d orphaned test runs (marked as cancelled)\n", count)
+	}
 }
 
 func (s *Server) setupRoutes() {
@@ -494,6 +518,15 @@ func (s *Server) setupRoutes() {
 		Description: "Stop a cloud browser session by ID in path",
 		Tags:        []string{"Browser"},
 	}, s.StopBrowserSessionByID)
+
+	huma.Register(s.api, huma.Operation{
+		OperationID: "stop-test-run",
+		Method:      "POST",
+		Path:        "/api/v1/test-runs/{id}/stop",
+		Summary:     "Stop Test Run",
+		Description: "Stop a running autonomous test execution by cancelling its context",
+		Tags:        []string{"Test Runs"},
+	}, s.StopTestRun)
 
 	// === RAG Sources ===
 	huma.Register(s.api, huma.Operation{

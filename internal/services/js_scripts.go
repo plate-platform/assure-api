@@ -96,6 +96,105 @@ const JS_GENERATE_ROBUST_SELECTOR = `
         return path.join(" > ");
     }
 
-    return getCssPath(el);
+    	return getCssPath(el);
+})
+`
+
+// JS_ROBUST_CLICK handles the JS side of the Sandwich Strategy
+const JS_ROBUST_CLICK = `
+(function(selector, cometID, clickType) {
+    function findElement() {
+        // 1. Try Comet ID if provided
+        if (cometID) {
+             const el = document.querySelector('[data-comet-id="' + cometID + '"]');
+             if (el) return el;
+        }
+
+        // 2. Try Selector
+        try {
+            if (selector.startsWith('//')) {
+                 const result = document.evaluate(selector, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null);
+                 return result.singleNodeValue;
+            } else {
+                 return document.querySelector(selector);
+            }
+        } catch (e) { return null; }
+    }
+
+    const element = findElement();
+    if (!element) return { success: false, error: 'Element not found' };
+
+    // 3. Sanitize: Remove target="_blank"
+    if (element.tagName === 'A' && element.getAttribute('target') === '_blank') {
+        element.removeAttribute('target');
+    }
+
+    // 4. Scroll to center
+    element.scrollIntoView({block: 'center', inline: 'center'});
+
+    // 5. Get Coordinates
+    const rect = element.getBoundingClientRect();
+    const x = rect.left + rect.width / 2;
+    const y = rect.top + rect.height / 2;
+
+    if (rect.width === 0 || rect.height === 0) {
+         return { success: false, error: 'Element is not visible (zero size)' };
+    }
+
+    // 6. Dispatch Events (Bubbling)
+    let button = 0; // Left
+    let buttons = 1; // Left
+    let eventTypeClick = 'click';
+    
+    if (clickType === 'right') {
+        button = 2;
+        buttons = 2;
+        eventTypeClick = 'contextmenu';
+    }
+
+    const eventOptions = {
+        view: window,
+        bubbles: true,
+        cancelable: true,
+        clientX: x,
+        clientY: y,
+        screenX: window.screenX + x,
+        screenY: window.screenY + y,
+        button: button,
+        buttons: buttons
+    };
+
+    const events = ['pointerdown', 'mousedown', 'pointerup', 'mouseup', eventTypeClick];
+    
+    if (clickType === 'double' || clickType === 'triple') {
+        events.push('dblclick');
+    }
+
+    const clickCycles = (clickType === 'triple') ? 3 : (clickType === 'double' ? 2 : 1);
+    
+    for (let i = 1; i <= clickCycles; i++) {
+        events.forEach(eventType => {
+            let event;
+            const cycleOptions = { ...eventOptions, detail: i };
+            if (eventType.startsWith('pointer')) {
+                event = new PointerEvent(eventType, { ...cycleOptions, pointerId: 1, pointerType: 'mouse', isPrimary: true });
+            } else {
+                event = new MouseEvent(eventType, cycleOptions);
+            }
+            element.dispatchEvent(event);
+        });
+    }
+
+    // 7. Force Click (only for standard left click to be safe, standard click handles navigation)
+    if (clickType !== 'right' && element.click) {
+        element.click();
+    }
+
+    return {
+        success: true,
+        x: x,
+        y: y,
+        message: 'Dispatched events for ' + (clickType || 'left') + ' click'
+    };
 })
 `

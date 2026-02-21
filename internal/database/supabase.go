@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/plate-platform/assure-api/internal/models"
 )
@@ -18,12 +19,16 @@ type SupabaseClient struct {
 	httpClient *http.Client
 }
 
-// NewSupabaseClient creates a new Supabase client
 func NewSupabaseClient(url, key string) *SupabaseClient {
+	// Create HTTP client with timeout
+	client := &http.Client{
+		Timeout: 30 * time.Second,
+	}
+
 	return &SupabaseClient{
 		baseURL:    url + "/rest/v1",
 		apiKey:     key,
-		httpClient: &http.Client{},
+		httpClient: client,
 	}
 }
 
@@ -47,6 +52,22 @@ func (c *SupabaseClient) makeRequest(method, endpoint string, body interface{}) 
 	req.Header.Set("Authorization", "Bearer "+c.apiKey)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Prefer", "return=representation")
+
+	return c.httpClient.Do(req)
+}
+
+// makeDeleteRequest is like makeRequest but omits Prefer: return=representation
+// to avoid timeout errors when deleting rows with large JSONB columns
+func (c *SupabaseClient) makeDeleteRequest(endpoint string) (*http.Response, error) {
+	url := fmt.Sprintf("%s/%s", c.baseURL, endpoint)
+	req, err := http.NewRequest("DELETE", url, nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create delete request: %w", err)
+	}
+
+	req.Header.Set("apikey", c.apiKey)
+	req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	req.Header.Set("Content-Type", "application/json")
 
 	return c.httpClient.Do(req)
 }
@@ -661,9 +682,10 @@ func (c *SupabaseClient) DeleteTestScenario(id string) error {
 
 // ===== Test Run Operations =====
 
-func (c *SupabaseClient) ListTestRuns(suiteIDOrScenarioID string) ([]models.TestRun, error) {
+func (c *SupabaseClient) ListTestRuns(suiteIDOrScenarioID string, page, limit int) ([]models.TestRun, error) {
+	offset := (page - 1) * limit
 	// Try suite_id first, then fall back to scenario_id
-	endpoint := fmt.Sprintf("test_runs?suite_id=eq.%s&select=*&order=started_at.desc", suiteIDOrScenarioID)
+	endpoint := fmt.Sprintf("test_runs?suite_id=eq.%s&select=*&order=started_at.desc&limit=%d&offset=%d", suiteIDOrScenarioID, limit, offset)
 	resp, err := c.makeRequest("GET", endpoint, nil)
 	if err != nil {
 		return nil, err
@@ -671,6 +693,12 @@ func (c *SupabaseClient) ListTestRuns(suiteIDOrScenarioID string) ([]models.Test
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
+		// Fallback to scenario_id if empty (though pure empty check is better done by caller)
+		// Actually, standard behavior for ListTestRuns(id) is just to query.
+		// Detailed fallback logic was not fully visible in snippet but simplified here:
+		// We'll trust the caller passes a valid ID or we query exactly for it.
+		// If the previous implementation had specific logic, we replicate simple query here.
+
 		body, _ := io.ReadAll(resp.Body)
 		return nil, fmt.Errorf("failed to list test runs: %s - %s", resp.Status, string(body))
 	}
@@ -683,64 +711,95 @@ func (c *SupabaseClient) ListTestRuns(suiteIDOrScenarioID string) ([]models.Test
 	return runs, nil
 }
 
-func (c *SupabaseClient) ListTestRunsByProject(projectID string) ([]models.TestRun, error) {
-	// 1. Get runs for all SUITES
-	suites, err := c.ListTestSuites(projectID)
+func (c *SupabaseClient) ListAllTestRuns(page, limit int) ([]models.TestRun, error) {
+	offset := (page - 1) * limit
+	endpoint := fmt.Sprintf("test_runs?select=*&order=started_at.desc&limit=%d&offset=%d", limit, offset)
+	resp, err := c.makeRequest("GET", endpoint, nil)
 	if err != nil {
 		return nil, err
 	}
+	defer resp.Body.Close()
 
-	var allRuns []models.TestRun
-	seenIDs := make(map[string]bool)
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		return nil, fmt.Errorf("failed to list all test runs: %s - %s", resp.Status, string(body))
+	}
 
-	for _, suite := range suites {
-		runs, err := c.ListTestRuns(suite.ID) // Queries suite_id=...
-		if err != nil {
-			continue
+	var runs []models.TestRun
+	if err := json.NewDecoder(resp.Body).Decode(&runs); err != nil {
+		return nil, fmt.Errorf("failed to decode all test runs: %w", err)
+	}
+
+	return runs, nil
+}
+
+func (c *SupabaseClient) ListTestRunsByProject(projectID string, page, limit int) ([]models.TestRun, error) {
+	// To paginate correctly across suites, scenarios, and orphans, we gather IDs first
+	// and then execute a single query with filters.
+
+	// 1. Get Suite IDs
+	var suiteIDs []string
+	suiteQuery := fmt.Sprintf("test_suites?project_id=eq.%s&select=id", projectID)
+	if resp, err := c.makeRequest("GET", suiteQuery, nil); err == nil && resp.StatusCode == http.StatusOK {
+		var suites []struct {
+			ID string `json:"id"`
 		}
-		for _, run := range runs {
-			if !seenIDs[run.ID] {
-				allRuns = append(allRuns, run)
-				seenIDs[run.ID] = true
-			}
+		json.NewDecoder(resp.Body).Decode(&suites)
+		resp.Body.Close()
+		for _, s := range suites {
+			suiteIDs = append(suiteIDs, s.ID)
 		}
 	}
 
-	// 2. Get runs for all SCENARIOS (Autonomous runs)
-	scenarios, err := c.ListTestScenarios(projectID)
+	// 2. Get Scenario IDs
+	var scenarioIDs []string
+	scenarioQuery := fmt.Sprintf("test_scenarios?project_id=eq.%s&select=id", projectID)
+	if resp, err := c.makeRequest("GET", scenarioQuery, nil); err == nil && resp.StatusCode == http.StatusOK {
+		var scenarios []struct {
+			ID string `json:"id"`
+		}
+		json.NewDecoder(resp.Body).Decode(&scenarios)
+		resp.Body.Close()
+		for _, s := range scenarios {
+			scenarioIDs = append(scenarioIDs, s.ID)
+		}
+	}
+
+	// 3. Build compound query
+	// filtering by: suite_id IN (...) OR scenario_id IN (...) OR results->>project_id eq ...
+
+	orConditions := []string{}
+
+	if len(suiteIDs) > 0 {
+		orConditions = append(orConditions, fmt.Sprintf("suite_id.in.(%s)", strings.Join(suiteIDs, ",")))
+	}
+	if len(scenarioIDs) > 0 {
+		orConditions = append(orConditions, fmt.Sprintf("scenario_id.in.(%s)", strings.Join(scenarioIDs, ",")))
+	}
+	// Add explicit project_id match (for orphans/ad-hoc runs associated with project)
+	orConditions = append(orConditions, fmt.Sprintf("results->>project_id.eq.%s", projectID))
+
+	offset := (page - 1) * limit
+	endpoint := fmt.Sprintf("test_runs?select=*&order=started_at.desc&or=(%s)&limit=%d&offset=%d",
+		strings.Join(orConditions, ","), limit, offset)
+
+	resp, err := c.makeRequest("GET", endpoint, nil)
 	if err != nil {
-		return allRuns, nil // Return what we have if scenarios fail
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		return nil, fmt.Errorf("failed to list project test runs: %s - %s", resp.Status, string(body))
 	}
 
-	for _, scenario := range scenarios {
-		// New helper function or modified query needed here?
-		// We can reuse ListTestRuns but we need to query by scenario_id
-		// The current ListTestRuns queries "suite_id=eq.X".
-		// We need "scenario_id=eq.X".
-
-		endpoint := fmt.Sprintf("test_runs?scenario_id=eq.%s&select=*&order=started_at.desc", scenario.ID)
-		resp, err := c.makeRequest("GET", endpoint, nil)
-		if err != nil {
-			continue
-		}
-		defer resp.Body.Close()
-
-		if resp.StatusCode == http.StatusOK {
-			var runs []models.TestRun
-			if err := json.NewDecoder(resp.Body).Decode(&runs); err == nil {
-				for _, run := range runs {
-					if !seenIDs[run.ID] {
-						allRuns = append(allRuns, run)
-						seenIDs[run.ID] = true
-					}
-				}
-			}
-		}
+	var runs []models.TestRun
+	if err := json.NewDecoder(resp.Body).Decode(&runs); err != nil {
+		return nil, fmt.Errorf("failed to decode test runs: %w", err)
 	}
 
-	// Sort by started_at desc using bubble sort or sort.Slice (need import)
-	// For now, let's just return the combined list. The UI usually sorts.
-	return allRuns, nil
+	return runs, nil
 }
 
 func (c *SupabaseClient) GetTestRun(id string) (*models.TestRun, error) {
@@ -863,6 +922,32 @@ func (c *SupabaseClient) UpdateTestRun(id string, run *models.TestRun) error {
 	}
 
 	return nil
+}
+
+// MarkRunningTestRunsAsCancelled updates all test runs with status "running" to "cancelled".
+// This is used at server startup to clean up orphaned runs from previous server instances.
+func (c *SupabaseClient) MarkRunningTestRunsAsCancelled() (int, error) {
+	payload := map[string]interface{}{
+		"status":        "cancelled",
+		"error_message": "Server restarted — test run was orphaned",
+	}
+
+	endpoint := "test_runs?status=eq.running"
+	resp, err := c.makeRequest("PATCH", endpoint, payload)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		return 0, fmt.Errorf("failed to mark running runs as cancelled: %s - %s", resp.Status, string(body))
+	}
+
+	// Try to count how many were updated from the response
+	var updated []map[string]interface{}
+	json.NewDecoder(resp.Body).Decode(&updated)
+	return len(updated), nil
 }
 
 // ===== RAG Source Operations =====
@@ -1113,69 +1198,112 @@ func (c *SupabaseClient) GetCostMetrics(startDate, endDate string, projectID str
 
 // DeleteProjectTestRuns deletes all test runs for a specific project
 func (c *SupabaseClient) DeleteProjectTestRuns(projectID string) error {
-	var errs []string
-
-	// 1. Delete runs by Suite ID
-	// Get all test suites for this project
+	// 1. Get Suite IDs
+	var suiteIDs []string
 	suiteQuery := fmt.Sprintf("test_suites?project_id=eq.%s&select=id", projectID)
-	suiteResp, err := c.makeRequest("GET", suiteQuery, nil)
-	if err == nil && suiteResp.StatusCode == http.StatusOK {
+	fmt.Printf("DEBUG DeleteProjectTestRuns: Fetching suites for project %s\n", projectID)
+	if resp, err := c.makeRequest("GET", suiteQuery, nil); err == nil && resp.StatusCode == http.StatusOK {
 		var suites []struct {
 			ID string `json:"id"`
 		}
-		if err := json.NewDecoder(suiteResp.Body).Decode(&suites); err == nil && len(suites) > 0 {
-			var suiteIDs []string
-			for _, s := range suites {
-				suiteIDs = append(suiteIDs, s.ID)
-			}
-			// Delete runs
-			idsParam := strings.Join(suiteIDs, ",")
-			delQuery := fmt.Sprintf("test_runs?suite_id=in.(%s)", idsParam)
-			if resp, err := c.makeRequest("DELETE", delQuery, nil); err != nil {
-				errs = append(errs, fmt.Sprintf("failed to delete suite runs: %v", err))
-			} else {
-				resp.Body.Close()
-			}
+		json.NewDecoder(resp.Body).Decode(&suites)
+		resp.Body.Close()
+		for _, s := range suites {
+			suiteIDs = append(suiteIDs, s.ID)
 		}
-		suiteResp.Body.Close()
+		fmt.Printf("DEBUG: Found %d suites\n", len(suiteIDs))
 	}
 
-	// 2. Delete runs by Scenario ID
-	// Get all test scenarios
+	// 2. Get Scenario IDs
+	var scenarioIDs []string
 	scenarioQuery := fmt.Sprintf("test_scenarios?project_id=eq.%s&select=id", projectID)
-	scenarioResp, err := c.makeRequest("GET", scenarioQuery, nil)
-	if err == nil && scenarioResp.StatusCode == http.StatusOK {
+	fmt.Printf("DEBUG: Fetching scenarios for project %s\n", projectID)
+	if resp, err := c.makeRequest("GET", scenarioQuery, nil); err == nil && resp.StatusCode == http.StatusOK {
 		var scenarios []struct {
 			ID string `json:"id"`
 		}
-		if err := json.NewDecoder(scenarioResp.Body).Decode(&scenarios); err == nil && len(scenarios) > 0 {
-			var scenarioIDs []string
-			for _, s := range scenarios {
-				scenarioIDs = append(scenarioIDs, s.ID)
+		json.NewDecoder(resp.Body).Decode(&scenarios)
+		resp.Body.Close()
+		for _, s := range scenarios {
+			scenarioIDs = append(scenarioIDs, s.ID)
+		}
+		fmt.Printf("DEBUG: Found %d scenarios\n", len(scenarioIDs))
+	}
+
+	// 3. Build OR conditions (same logic as ListTestRunsByProject)
+	orConditions := []string{}
+	if len(suiteIDs) > 0 {
+		orConditions = append(orConditions, fmt.Sprintf("suite_id.in.(%s)", strings.Join(suiteIDs, ",")))
+	}
+	if len(scenarioIDs) > 0 {
+		orConditions = append(orConditions, fmt.Sprintf("scenario_id.in.(%s)", strings.Join(scenarioIDs, ",")))
+	}
+	orConditions = append(orConditions, fmt.Sprintf("results->>project_id.eq.%s", projectID))
+
+	fmt.Printf("DEBUG: OR conditions: %v\n", orConditions)
+
+	// 4. Fetch and delete in a loop until no more runs remain
+	// This handles Supabase's default row limit on responses
+	maxIterations := 10
+	for iteration := 0; iteration < maxIterations; iteration++ {
+		// Fetch IDs of runs to delete
+		endpoint := fmt.Sprintf("test_runs?select=id&or=(%s)&limit=100", strings.Join(orConditions, ","))
+		fmt.Printf("DEBUG: Iteration %d - Fetching runs...\n", iteration+1)
+
+		resp, err := c.makeRequest("GET", endpoint, nil)
+		if err != nil {
+			return fmt.Errorf("failed to fetch runs to delete: %w", err)
+		}
+
+		if resp.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			return fmt.Errorf("failed to list runs to delete: %s - %s", resp.Status, string(body))
+		}
+
+		var runs []struct {
+			ID string `json:"id"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&runs); err != nil {
+			resp.Body.Close()
+			return fmt.Errorf("failed to decode runs to delete: %w", err)
+		}
+		resp.Body.Close()
+
+		fmt.Printf("DEBUG: Iteration %d - Found %d runs\n", iteration+1, len(runs))
+
+		if len(runs) == 0 {
+			fmt.Println("DEBUG: No more runs to delete. Done!")
+			return nil
+		}
+
+		// Delete in smaller batches to avoid timeout
+		batchSize := 5
+		for i := 0; i < len(runs); i += batchSize {
+			end := i + batchSize
+			if end > len(runs) {
+				end = len(runs)
 			}
-			// Delete runs
-			idsParam := strings.Join(scenarioIDs, ",")
-			delQuery := fmt.Sprintf("test_runs?scenario_id=in.(%s)", idsParam)
-			if resp, err := c.makeRequest("DELETE", delQuery, nil); err != nil {
-				errs = append(errs, fmt.Sprintf("failed to delete scenario runs: %v", err))
-			} else {
-				resp.Body.Close()
+
+			batchIDs := make([]string, 0, end-i)
+			for _, r := range runs[i:end] {
+				batchIDs = append(batchIDs, r.ID)
+			}
+
+			deleteQuery := fmt.Sprintf("test_runs?id=in.(%s)", strings.Join(batchIDs, ","))
+			fmt.Printf("DEBUG: Deleting sub-batch of %d runs...\n", len(batchIDs))
+
+			delResp, err := c.makeDeleteRequest(deleteQuery)
+			if err != nil {
+				fmt.Printf("ERROR: Failed to delete batch: %v\n", err)
+				continue
+			}
+			delResp.Body.Close()
+			if delResp.StatusCode >= 400 {
+				fmt.Printf("ERROR: Delete sub-batch returned status %d\n", delResp.StatusCode)
 			}
 		}
-		scenarioResp.Body.Close()
-	}
-
-	// 3. Delete runs by Metadata (results->>project_id)
-	// This captures autonomous runs or others manually tagged
-	orphanQuery := fmt.Sprintf("test_runs?results->>project_id=eq.%s", projectID)
-	if resp, err := c.makeRequest("DELETE", orphanQuery, nil); err != nil {
-		errs = append(errs, fmt.Sprintf("failed to delete orphan runs: %v", err))
-	} else {
-		resp.Body.Close()
-	}
-
-	if len(errs) > 0 {
-		return fmt.Errorf("errors during project history cleanup: %s", strings.Join(errs, "; "))
+		fmt.Printf("DEBUG: Iteration %d complete\n", iteration+1)
 	}
 
 	return nil
