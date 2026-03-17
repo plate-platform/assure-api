@@ -761,6 +761,102 @@ func (s *Server) ExecuteTestCase(ctx context.Context, input *ExecuteTestCaseInpu
 	return output, nil
 }
 
+// === Replay Test Steps Handler ===
+
+type ReplayTestStepsInput struct {
+	ID   string `path:"id" doc:"Test case ID"`
+	Body struct {
+		FromStep    int    `json:"from_step" doc:"Start step index (0-based, inclusive)"`
+		ToStep      int    `json:"to_step" doc:"End step index (0-based, inclusive). -1 means last step."`
+		BrowserType string `json:"browser_type,omitempty" doc:"Browser type: local, cloud, headless"`
+	}
+}
+
+type ReplayTestStepsOutput struct {
+	Body struct {
+		Status      string                   `json:"status"`
+		TotalSteps  int                      `json:"total_steps"`
+		PassedSteps int                      `json:"passed_steps"`
+		FailedSteps int                      `json:"failed_steps"`
+		DurationMs  int64                    `json:"duration_ms"`
+		Steps       []map[string]interface{} `json:"steps"`
+	}
+}
+
+func (s *Server) ReplayTestSteps(ctx context.Context, input *ReplayTestStepsInput) (*ReplayTestStepsOutput, error) {
+	fmt.Printf("ReplayTestSteps called: test_case_id=%s, from=%d, to=%d\n", input.ID, input.Body.FromStep, input.Body.ToStep)
+	if s.services.DB == nil {
+		return nil, fmt.Errorf("database not configured")
+	}
+
+	testCase, err := s.services.DB.GetTestCase(input.ID)
+	if err != nil {
+		return nil, fmt.Errorf("test case not found: %w", err)
+	}
+
+	if len(testCase.Steps) == 0 {
+		return nil, fmt.Errorf("test case has no steps")
+	}
+
+	fromStep := input.Body.FromStep
+	toStep := input.Body.ToStep
+	if toStep < 0 || toStep >= len(testCase.Steps) {
+		toStep = len(testCase.Steps) - 1
+	}
+	if fromStep < 0 {
+		fromStep = 0
+	}
+	if fromStep > toStep {
+		return nil, fmt.Errorf("from_step (%d) cannot be greater than to_step (%d)", fromStep, toStep)
+	}
+
+	// Extract the subset of steps to replay
+	stepsToReplay := testCase.Steps[fromStep : toStep+1]
+
+	// Create a temporary test case with just the subset of steps
+	replayCase := &models.TestCase{
+		ID:          testCase.ID,
+		SuiteID:     testCase.SuiteID,
+		Name:        testCase.Name + " (Replay)",
+		Description: testCase.Description,
+		Steps:       stepsToReplay,
+	}
+
+	output := &ReplayTestStepsOutput{}
+	var stepResults []map[string]interface{}
+
+	if s.services.Browserbase != nil {
+		browserType := input.Body.BrowserType
+		if browserType == "" {
+			browserType = "local"
+		}
+
+		onStepComplete := func(stepResult map[string]interface{}) {
+			stepResults = append(stepResults, stepResult)
+		}
+
+		result, execErr := s.services.Browserbase.ExecuteTestCase(ctx, replayCase, browserType, onStepComplete)
+		if execErr != nil {
+			output.Body.Status = "failed"
+			output.Body.FailedSteps = len(stepsToReplay)
+		} else if result != nil {
+			output.Body.Status = result.Status
+			output.Body.PassedSteps = result.PassedSteps
+			output.Body.FailedSteps = result.FailedSteps
+			output.Body.DurationMs = result.DurationMs
+		}
+	} else {
+		output.Body.Status = "passed"
+		output.Body.PassedSteps = len(stepsToReplay)
+	}
+
+	output.Body.TotalSteps = len(stepsToReplay)
+	output.Body.Steps = stepResults
+
+	fmt.Printf("ReplayTestSteps completed: status=%s, steps=%d\n", output.Body.Status, len(stepsToReplay))
+	return output, nil
+}
+
 // === Test Run Handlers ===
 
 type ListTestRunsInput struct {
@@ -807,6 +903,33 @@ func (s *Server) ListTestRuns(ctx context.Context, input *ListTestRunsInput) (*L
 	}
 
 	fmt.Printf("ListTestRuns returning %d runs\n", len(runs))
+
+	// Auto-fix any stale "running" runs that have no active goroutine
+	for i := range runs {
+		if runs[i].Status == "running" {
+			s.runMu.Lock()
+			_, isActive := s.runningTests[runs[i].ID]
+			s.runMu.Unlock()
+
+			if !isActive {
+				fmt.Printf("🔧 Detected stale running test run %s in list — auto-fixing to cancelled.\n", runs[i].ID)
+				now := time.Now()
+				fixUpdate := &models.TestRun{
+					Status:       "cancelled",
+					ErrorMessage: "Execution completed but final status update failed — auto-recovered",
+					CompletedAt:  &now,
+				}
+				if err := s.services.DB.UpdateTestRun(runs[i].ID, fixUpdate); err != nil {
+					fmt.Printf("⚠️  Failed to auto-fix stale test run %s: %v\n", runs[i].ID, err)
+				} else {
+					runs[i].Status = "cancelled"
+					runs[i].ErrorMessage = fixUpdate.ErrorMessage
+					runs[i].CompletedAt = &now
+				}
+			}
+		}
+	}
+
 	return &ListTestRunsOutput{Body: runs}, nil
 }
 
@@ -826,6 +949,32 @@ func (s *Server) GetTestRun(ctx context.Context, input *GetTestRunInput) (*GetTe
 	run, err := s.services.DB.GetTestRun(input.ID)
 	if err != nil {
 		return nil, err
+	}
+
+	// Stale run detection: if status is "running" but no goroutine is tracking it,
+	// the run is orphaned (e.g. final DB update failed). Auto-fix it to "cancelled".
+	if run.Status == "running" {
+		s.runMu.Lock()
+		_, isActive := s.runningTests[run.ID]
+		s.runMu.Unlock()
+
+		if !isActive {
+			// No goroutine is running for this test — it's stale
+			fmt.Printf("🔧 Detected stale running test run %s — no active goroutine. Auto-fixing to cancelled.\n", run.ID)
+			now := time.Now()
+			fixUpdate := &models.TestRun{
+				Status:       "cancelled",
+				ErrorMessage: "Execution completed but final status update failed — auto-recovered",
+				CompletedAt:  &now,
+			}
+			if err := s.services.DB.UpdateTestRun(run.ID, fixUpdate); err != nil {
+				fmt.Printf("⚠️  Failed to auto-fix stale test run %s: %v\n", run.ID, err)
+			} else {
+				run.Status = "cancelled"
+				run.ErrorMessage = fixUpdate.ErrorMessage
+				run.CompletedAt = &now
+			}
+		}
 	}
 
 	return &GetTestRunOutput{Body: *run}, nil

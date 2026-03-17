@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math/rand"
 	"net/http"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -122,6 +124,14 @@ func (s *BrowserbaseService) createHeadlessSession(ctx context.Context) (*Browse
 		return nil, fmt.Errorf("failed to connect to headless browser at %s: %w", cdpURL, err)
 	}
 
+	// Inject Comet MutationObserver for headless sessions too
+	if err := chromedp.Run(chromeCtx, chromedp.ActionFunc(func(ctx context.Context) error {
+		_, err := page.AddScriptToEvaluateOnNewDocument(JS_COMET_INIT).Do(ctx)
+		return err
+	})); err != nil {
+		fmt.Printf("⚠️  Comet init script (headless) warning: %v\n", err)
+	}
+
 	session := &BrowserSession{
 		ID:          sessionID,
 		Status:      "active",
@@ -141,6 +151,26 @@ func (s *BrowserbaseService) createHeadlessSession(ctx context.Context) (*Browse
 
 	fmt.Printf("Headless browser session created: %s\n", sessionID)
 	return session, nil
+}
+
+// userAgentPool contains realistic modern Chrome user-agent strings for rotation.
+// Using a varied pool reduces the chance of WAF fingerprint-based blocking.
+var userAgentPool = []string{
+	"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36",
+	"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36",
+	"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+	"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36",
+	"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36",
+	"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36",
+	"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15",
+	"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36 Edg/133.0.0.0",
+}
+
+// randomUserAgent picks a random user-agent from the pool.
+func randomUserAgent() string {
+	ua := userAgentPool[rand.Intn(len(userAgentPool))]
+	fmt.Printf("🔄 User-Agent rotated: %s\n", ua)
+	return ua
 }
 
 // createLocalSession creates a local Chrome browser session with visible window
@@ -168,8 +198,14 @@ func (s *BrowserbaseService) createLocalSession(ctx context.Context) (*BrowserSe
 		chromedp.Flag("disable-site-isolation-trials", true),                 // Reduce fingerprint signals
 		chromedp.Flag("disable-web-security", false),                         // Keep security on (bots disable it)
 
-		// Modern, realistic user agent (Chrome 131 on macOS — matches current stable release)
-		chromedp.UserAgent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"),
+		// === Suppress Notification/Permission Prompts ===
+		// Myntra and other sites show browser notification prompts that block test execution
+		chromedp.Flag("disable-notifications", true),   // Suppress "Allow notifications?" prompts
+		chromedp.Flag("disable-popup-blocking", false), // Keep popup blocking on
+
+		// Rotate user-agent from a pool of realistic modern Chrome UA strings
+		// This reduces WAF fingerprint-based blocking across repeated sessions
+		chromedp.UserAgent(randomUserAgent()),
 		chromedp.WindowSize(1280, 900),
 	)
 
@@ -247,6 +283,17 @@ func (s *BrowserbaseService) createLocalSession(ctx context.Context) (*BrowserSe
 		fmt.Printf("⚠️  Anti-detection script injection warning: %v\n", err)
 	} else {
 		fmt.Println("✓ Anti-bot-detection measures applied (persistent across navigations)")
+	}
+
+	// Inject Comet MutationObserver — marks every DOM element with data-comet-id
+	// at creation time. Runs before page renders, so no scroll needed to discover elements.
+	if err := chromedp.Run(chromeCtx, chromedp.ActionFunc(func(ctx context.Context) error {
+		_, err := page.AddScriptToEvaluateOnNewDocument(JS_COMET_INIT).Do(ctx)
+		return err
+	})); err != nil {
+		fmt.Printf("⚠️  Comet init script injection warning: %v\n", err)
+	} else {
+		fmt.Println("✓ Comet MutationObserver injected (persistent across navigations)")
 	}
 
 	session := &BrowserSession{
@@ -368,42 +415,70 @@ func (s *BrowserbaseService) ConnectToSession(ctx context.Context, session *Brow
 func (s *BrowserbaseService) StopSession(sessionID string) error {
 	s.mu.Lock()
 	session, ok := s.sessions[sessionID]
-	isLocal := ok && session.IsLocal
-	if ok {
-		fmt.Printf("Stopping browser session: %s (IsLocal: %v)\n", sessionID, isLocal)
-		if session.ChromeCancel != nil {
-			// Try to gracefully close the browser first
-			// We use a fresh context with timeout derived from session context
-			closeCtx, cancelClose := context.WithTimeout(session.ChromeCtx, 2*time.Second)
-			if err := chromedp.Run(closeCtx, browser.Close()); err != nil {
-				fmt.Printf("Graceful browser close failed: %v\n", err)
-			}
-			cancelClose()
-
-			session.ChromeCancel()
-			// Give the browser longer to close gracefully
-			time.Sleep(1 * time.Second)
-		}
-		delete(s.sessions, sessionID)
-		fmt.Printf("✓ Browser session stopped and removed: %s\n", sessionID)
-	}
-	s.mu.Unlock()
-
 	if !ok {
+		s.mu.Unlock()
 		fmt.Printf("Session %s not found in active sessions\n", sessionID)
 		return nil
 	}
 
-	// Only call Browserbase API for cloud sessions
-	if !isLocal {
+	isLocal := session.IsLocal
+	fmt.Printf("Stopping browser session: %s (IsLocal: %v)\n", sessionID, isLocal)
+
+	// Extract the browser process BEFORE cancelling contexts (values persist after cancel)
+	var proc *os.Process
+	if isLocal && session.ChromeCtx != nil {
+		if c := chromedp.FromContext(session.ChromeCtx); c != nil && c.Browser != nil {
+			proc = c.Browser.Process()
+			if proc != nil {
+				fmt.Printf("Captured Chrome process PID %d for cleanup\n", proc.Pid)
+			}
+		}
+	}
+
+	if session.ChromeCancel != nil {
+		// Try to gracefully close the browser first via CDP
+		// Use session.ChromeCtx (may already be cancelled, that's ok — we have fallback)
+		if session.ChromeCtx != nil {
+			closeCtx, cancelClose := context.WithTimeout(session.ChromeCtx, 2*time.Second)
+			if err := chromedp.Run(closeCtx, browser.Close()); err != nil {
+				fmt.Printf("Graceful browser.Close() failed (expected if context already cancelled): %v\n", err)
+			} else {
+				fmt.Printf("✓ browser.Close() succeeded\n")
+			}
+			cancelClose()
+		}
+
+		// Cancel chromedp + allocator contexts — this triggers chromedp's internal cleanup
+		session.ChromeCancel()
+	}
+
+	delete(s.sessions, sessionID)
+	s.mu.Unlock()
+
+	// Give chromedp a moment to clean up the process via its own signal handling
+	time.Sleep(500 * time.Millisecond)
+
+	if isLocal {
+		// Force-kill the Chrome process if it is still alive
+		if proc != nil {
+			if killErr := proc.Kill(); killErr != nil {
+				fmt.Printf("✓ Chrome process (PID %d) already exited: %v\n", proc.Pid, killErr)
+			} else {
+				fmt.Printf("✓ Chrome process (PID %d) force-killed\n", proc.Pid)
+				// Reap the process to avoid zombies
+				proc.Wait()
+			}
+		} else {
+			fmt.Printf("⚠️  Could not capture Chrome process reference for local session\n")
+		}
+	} else {
+		// Call Browserbase API for cloud sessions
 		req, _ := http.NewRequest("POST", fmt.Sprintf("https://www.browserbase.com/v1/sessions/%s/stop", sessionID), nil)
 		req.Header.Set("X-BB-API-Key", s.config.Browserbase.APIKey)
 		s.httpClient.Do(req)
-	} else {
-		// For local sessions, try to force kill any remaining Chrome processes
-		fmt.Printf("Ensuring all Chrome processes are closed for local session...\n")
 	}
 
+	fmt.Printf("✓ Browser session stopped and removed: %s\n", sessionID)
 	return nil
 }
 
@@ -618,6 +693,64 @@ func (s *BrowserbaseService) executeStep(ctx context.Context, step *models.TestS
 		return chromedp.Run(ctx, chromedp.Navigate(navURL))
 
 	case "click", "right_click", "double_click":
+		// === Datepicker Widget Convention (explicit metadata) ===
+		if step.Metadata != nil {
+			if widget, ok := step.Metadata["widget"].(string); ok && widget == "datepicker" {
+				if dateStr, ok := step.Metadata["date"].(string); ok && dateStr != "" {
+					t, err := time.Parse("2006-01-02", dateStr)
+					if err == nil {
+						fmt.Printf("📅 Datepicker widget detected (metadata): selecting %s via field %s\n", dateStr, selector)
+						if err := s.SetDatepickerDate(ctx, selector, selectorOption, t); err != nil {
+							return fmt.Errorf("datepicker failed: %w", err)
+						}
+						return nil
+					}
+				}
+			}
+		}
+
+		// === Datepicker Auto-Detection Fallback ===
+		// If AI didn't use metadata convention but put a YYYY-MM-DD date in the value field
+		// on a click action, auto-route to the datepicker helper.
+		if step.Value != "" && (actionType == "click") {
+			dateAutoPattern := regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`)
+			if dateAutoPattern.MatchString(step.Value) {
+				t, err := time.Parse("2006-01-02", step.Value)
+				if err == nil {
+					fmt.Printf("📅 Datepicker auto-detected: click action with value=%s selector=%s → routing to SetDatepickerDate\n", step.Value, selector)
+					if err := s.SetDatepickerDate(ctx, selector, selectorOption, t); err != nil {
+						return fmt.Errorf("datepicker (auto-detected) failed: %w", err)
+					}
+					return nil
+				}
+			}
+		}
+
+		// === Datepicker Fallback: aria-label date selector ===
+		// If AI clicked an aria-label date selector like [aria-label*='March 6, 2026'],
+		// intercept and use the datepicker helper with the date field container instead.
+		if selector != "" && strings.Contains(selector, "aria-label") {
+			ariaDateRE := regexp.MustCompile(`aria-label[*~|^$]?=\s*['"]([^'"]*(\b(?:January|February|March|April|May|June|July|August|September|October|November|December)\b\s+\d{1,2},?\s+\d{4})[^'"]*)['"]`)
+			if m := ariaDateRE.FindStringSubmatch(selector); m != nil {
+				// Try to parse the date from the aria-label
+				dateText := m[2] // e.g., "March 6, 2026"
+				layouts := []string{"January 2, 2006", "January 2 2006", "January 02, 2006", "January 02 2006"}
+				for _, layout := range layouts {
+					if t, err := time.Parse(layout, strings.ReplaceAll(dateText, ",", ",")); err == nil {
+						// Find the date field container — use known patterns
+						dateFieldSelector := "#bkmgFlights-travelDates_1"
+						fmt.Printf("📅 Datepicker intercepted: aria-label date selector '%s' → routing to SetDatepickerDate(%s, %s)\n", selector, dateFieldSelector, t.Format("2006-01-02"))
+						if err := s.SetDatepickerDate(ctx, dateFieldSelector, chromedp.ByQuery, t); err != nil {
+							// If the known selector fails, try with the original selector anyway
+							fmt.Printf("📅 Datepicker fallback: known field failed, trying original selector\n")
+							return s.executeRobustClick(ctx, selector, step.Target, "left")
+						}
+						return nil
+					}
+				}
+			}
+		}
+
 		// Determine click type
 		clickType := "left"
 		if actionType == "right_click" {
@@ -734,7 +867,19 @@ func (s *BrowserbaseService) GetSession(sessionID string) (*BrowserSession, bool
 	return session, ok
 }
 
-// ExecuteAutonomously executes a goal-based test using AI with Comet Architecture
+// ExecuteAutonomously executes a goal-based test using AI with Comet Architecture.
+//
+// Agent Action Flow:
+//  1. RECEIVE TASK (url + goal + max_steps)
+//  2. OPEN BROWSER (launch session, navigate to URL)
+//  3. STEP LOOP (up to max_steps):
+//     a. OBSERVE  — screenshot + DOM accessibility tree (Comet Architecture)
+//     b. AI DECISION — Gemini analyzes state and picks next action
+//     c. COMPLETION GUARD — independent visual verification if AI says done
+//     d. EXECUTE ACTION — multi-strategy (selector → alternatives → coordinates → text)
+//     e. VERIFY STEP — before/after screenshot comparison
+//     f. SELF-HEAL — on failure, re-observe + ask AI to retry (max 3 attempts)
+//  4. COMPLETION — goal verified or max_steps reached
 func (s *BrowserbaseService) ExecuteAutonomously(ctx context.Context, url string, goal string, maxSteps int, browserType string, onStep func(*models.AgentAction)) (*models.TestRun, []models.TestStep, error) {
 	fmt.Printf("Starting AUTONOMOUS execution for goal: %s\n", goal)
 
@@ -742,12 +887,11 @@ func (s *BrowserbaseService) ExecuteAutonomously(ctx context.Context, url string
 		return nil, nil, fmt.Errorf("AI service not configured")
 	}
 
+	// ── 1. CREATE BROWSER SESSION ──────────────────────────────────────────
 	session, err := s.CreateSessionWithType(ctx, browserType)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to create browser session: %w", err)
 	}
-
-	// Ensure browser is closed even if there's a panic or early return
 	defer func() {
 		if session != nil && session.ID != "" {
 			fmt.Printf("Cleaning up browser session: %s\n", session.ID)
@@ -755,10 +899,19 @@ func (s *BrowserbaseService) ExecuteAutonomously(ctx context.Context, url string
 		}
 	}()
 
+	// Watch for context cancellation
+	go func() {
+		<-ctx.Done()
+		if session != nil && session.ChromeCtx != nil {
+			chromedp.Cancel(session.ChromeCtx)
+		}
+	}()
+
 	if err := s.ConnectToSession(ctx, session); err != nil {
 		return nil, nil, fmt.Errorf("failed to connect to browser: %w", err)
 	}
 
+	// ── Initialize test run state ──────────────────────────────────────────
 	startedAt := time.Now()
 	testRun := &models.TestRun{
 		Status:        "running",
@@ -775,16 +928,19 @@ func (s *BrowserbaseService) ExecuteAutonomously(ctx context.Context, url string
 	passedSteps := 0
 	failedSteps := 0
 	failedConsecutiveSteps := 0
-	consecutiveScrollStalls := 0 // Dedicated counter for scroll position stalls (independent from general failures)
+	prematureCompletionCount := 0
 
-	// Normalize URL
+	// ── 2. NAVIGATE TO URL ─────────────────────────────────────────────────
 	if !strings.HasPrefix(strings.ToLower(url), "http://") && !strings.HasPrefix(strings.ToLower(url), "https://") {
 		url = "https://" + url
 	}
 
-	// Capture initial tabs to detect new ones later
+	// Anti-bot: small random delay before first navigation
+	time.Sleep(time.Duration(3000+rand.Intn(4000)) * time.Millisecond)
+
+	// Capture initial tabs for new-tab detection later
 	initialTabIDs := make(map[string]bool)
-	if targets, err := chromedp.Targets(ctx); err == nil {
+	if targets, tabErr := chromedp.Targets(session.ChromeCtx); tabErr == nil {
 		for _, t := range targets {
 			if t.Type == "page" {
 				initialTabIDs[string(t.TargetID)] = true
@@ -792,871 +948,707 @@ func (s *BrowserbaseService) ExecuteAutonomously(ctx context.Context, url string
 		}
 	}
 
-	// First action: Navigate to base URL
-	fmt.Printf("Navigating to base URL: %s\n", url)
-	time.Sleep(1 * time.Second)
 	if err := chromedp.Run(session.ChromeCtx, chromedp.Navigate(url)); err != nil {
-		return nil, nil, fmt.Errorf("failed to navigate to base URL: %w", err)
+		return nil, nil, fmt.Errorf("failed to navigate to %s: %w", url, err)
 	}
-
-	// Wait for page load
 	time.Sleep(3 * time.Second)
 
-	// Record navigation step
+	// Auto-dismiss cookie consent banners
+	var cookieResult string
+	_ = chromedp.Run(session.ChromeCtx, chromedp.Evaluate(`(function(){
+		const selectors = [
+			'#onetrust-accept-btn-handler',
+			'button[data-testid="accept-cookies"]',
+			'.cc-accept', '.cc-allow',
+			'[aria-label="Accept all"]', '[aria-label="Accept cookies"]',
+		];
+		for (const s of selectors) {
+			const el = document.querySelector(s);
+			if (el && el.offsetParent !== null) { el.click(); return 'clicked: ' + s; }
+		}
+		const btns = document.querySelectorAll('button, a, div[role="button"]');
+		for (const b of btns) {
+			const t = b.textContent.trim().toLowerCase();
+			if (/^(accept( all)?|allow( all)?|agree|got it|i agree|ok)$/i.test(t) && b.offsetParent !== null) {
+				b.click(); return 'text: ' + t;
+			}
+		}
+		return '';
+	})()`, &cookieResult))
+	if cookieResult != "" {
+		fmt.Printf("🍪 Auto-dismissed cookie consent banner: %s\n", cookieResult)
+		time.Sleep(500 * time.Millisecond)
+	}
+
+	// Auto-dismiss notification overlays
+	var notifResult string
+	_ = chromedp.Run(session.ChromeCtx, chromedp.Evaluate(`(function(){
+		const btns = document.querySelectorAll('button, a, div[role="button"], span[role="button"]');
+		for (const b of btns) {
+			const t = b.textContent.trim().toLowerCase();
+			if (/^(block|not now|no thanks|later|deny|dismiss|maybe later|cancel|skip)$/i.test(t) && b.offsetParent !== null) {
+				b.click(); return 'text: ' + t;
+			}
+		}
+		const closeBtn = document.querySelector('[aria-label="Close"], [aria-label="Dismiss"]');
+		if (closeBtn && closeBtn.offsetParent !== null) { closeBtn.click(); return 'aria-close'; }
+		return '';
+	})()`, &notifResult))
+	if notifResult != "" {
+		fmt.Printf("🔔 Auto-dismissed notification overlay: %s\n", notifResult)
+		time.Sleep(500 * time.Millisecond)
+	}
+
+	// Record initial navigation as Step 1
 	navStep := models.TestStep{
 		StepNumber:  1,
 		Action:      "navigate",
-		Target:      url,
-		Value:       url,
-		Description: "Navigate to " + url,
+		Description: fmt.Sprintf("Navigate to %s", url),
+		URL:         url,
 		Status:      "passed",
 	}
 	executedSteps = append(executedSteps, navStep)
 	stepResults = append(stepResults, map[string]interface{}{
 		"step_number": 1,
-		"description": navStep.Description,
-		"action":      navStep.Action,
-		"target":      navStep.Target,
-		"selector":    navStep.Value,
-		"value":       navStep.Value,
+		"action":      "navigate",
+		"description": fmt.Sprintf("Navigate to %s", url),
 		"status":      "passed",
 	})
 	passedSteps++
-
-	// Notify callback so the initial step appears in live UI immediately
 	if onStep != nil {
-		onStep(&models.AgentAction{
-			StepNumber:  1,
-			Action:      navStep.Action,
-			Target:      navStep.Target,
-			Description: navStep.Description,
-			Value:       navStep.Value,
-			Success:     true,
-		})
+		onStep(&models.AgentAction{StepNumber: 1, Action: "navigate", Description: fmt.Sprintf("Navigate to %s", url), Success: true})
 	}
 
-outerLoop:
+	// Take initial screenshot for first AI decision
+	var screenshot []byte
+	chromedp.Run(session.ChromeCtx, chromedp.CaptureScreenshot(&screenshot))
+
+	// ── 3. STEP LOOP ───────────────────────────────────────────────────────
+	// Local types for Comet tree parsing
+	type Rect struct {
+		X      float64 `json:"X"`
+		Y      float64 `json:"Y"`
+		Width  float64 `json:"Width"`
+		Height float64 `json:"Height"`
+	}
+	type CometNode struct {
+		ID       string
+		Selector string
+		Rect     Rect
+	}
+
 	for len(executedSteps) < maxSteps {
 		stepNum := len(executedSteps) + 1
-		// Check if session was cancelled
+		fmt.Printf("\n=== AI Agent Decision Loop - Step %d ===\n", stepNum)
+
+		// Check for cancellation
 		if ctx.Err() != nil || session.ChromeCtx.Err() != nil {
-			fmt.Println("🛑 Browser session cancelled by user. Stopping execution.")
 			testRun.Status = "cancelled"
 			break
 		}
 
-		fmt.Printf("\n=== AI Agent Decision Loop - Step %d ===\n", stepNum)
-
-		// Check for excessive failures
+		// Check for excessive consecutive failures → stop
 		if failedConsecutiveSteps >= 3 {
 			fmt.Println("❌ Too many consecutive failures. Stopping execution.")
 			testRun.Status = "failed"
-			testRun.ErrorMessage = "Agent stopped due to excessive failures."
+			testRun.ErrorMessage = "Agent stopped due to 3 consecutive step failures."
 			break
 		}
 
-		// 1. Inject Comet markers and capture state
-		var screenshot []byte
-		var cometTreeJSON string
-		var openTabsJSON string = "[]"
+		// Dismiss any popup overlays before observing (prevents AI wasting steps on popups)
+		var popupResult string
+		_ = chromedp.Run(session.ChromeCtx, chromedp.Evaluate(`(function(){
+			var btns = document.querySelectorAll('button, a, div[role="button"], span[role="button"]');
+			for (var j = 0; j < btns.length; j++) {
+				var t = btns[j].textContent.trim().toLowerCase();
+				if (/^(block|not now|no thanks|later|deny|dismiss)$/i.test(t) && btns[j].offsetParent !== null) {
+					btns[j].click(); return 'text: ' + t;
+				}
+			}
+			var closeEls = document.querySelectorAll('[aria-label="Close"], [aria-label="Dismiss"]');
+			for (var j = 0; j < closeEls.length; j++) {
+				var r2 = closeEls[j].getBoundingClientRect();
+				if (r2.width > 0 && r2.height > 0) { closeEls[j].click(); return 'aria-close'; }
+			}
+			return '';
+		})()`, &popupResult))
+		if popupResult != "" {
+			fmt.Printf("🔔 Auto-dismissed popup at loop start: '%s'\n", popupResult)
+			time.Sleep(500 * time.Millisecond)
+		}
 
-		captureCtx, captureCancel := context.WithTimeout(session.ChromeCtx, 30*time.Second)
-		captureErr := chromedp.Run(captureCtx,
+		// ── 3a. OBSERVE — screenshot + DOM tree ────────────────────────────
+		// Wait for page readiness
+		var readyState string
+		readyCtx, readyCancel := context.WithTimeout(session.ChromeCtx, 5*time.Second)
+		chromedp.Run(readyCtx, chromedp.Evaluate(`document.readyState`, &readyState))
+		readyCancel()
+		if readyState != "complete" {
+			loadCtx, loadCancel := context.WithTimeout(session.ChromeCtx, 10*time.Second)
+			chromedp.Run(loadCtx, chromedp.WaitReady("body"))
+			loadCancel()
+			time.Sleep(2 * time.Second)
+		}
+
+		// Inject Comet markers and extract accessibility tree
+		var cometTreeJSON string
+		captureCtx, captureCancel := context.WithTimeout(session.ChromeCtx, 15*time.Second)
+		chromedp.Run(captureCtx,
 			chromedp.Evaluate(JS_INJECT_MARKERS, nil),
 			chromedp.Evaluate(JS_EXTRACT_TREE, &cometTreeJSON),
 			chromedp.CaptureScreenshot(&screenshot),
 		)
+		captureCancel()
+
+		// SPA hydration retry — if tree has very few elements, wait and retry
+		if cometTreeJSON == "" || cometTreeJSON == "[]" || strings.Count(cometTreeJSON, "\"id\"") < 3 {
+			fmt.Println("⏳ Sparse Comet tree detected, waiting for SPA hydration...")
+			time.Sleep(3 * time.Second)
+			retryCtx, retryCancel := context.WithTimeout(session.ChromeCtx, 10*time.Second)
+			chromedp.Run(retryCtx,
+				chromedp.Evaluate(JS_INJECT_MARKERS, nil),
+				chromedp.Evaluate(JS_EXTRACT_TREE, &cometTreeJSON),
+				chromedp.CaptureScreenshot(&screenshot),
+			)
+			retryCancel()
+		}
+
+		// Get current page URL
+		var pageURL string
+		chromedp.Run(session.ChromeCtx, chromedp.Location(&pageURL))
 
 		// Capture open tabs
-		infos, tabErr := chromedp.Targets(captureCtx)
-		if tabErr == nil {
-			var tabs []map[string]interface{}
-			for _, info := range infos {
-				if info.Type == "page" {
-					tabs = append(tabs, map[string]interface{}{
-						"id":    info.TargetID,
-						"title": info.Title,
-						"url":   info.URL,
-					})
+		var openTabsJSON string
+		if targets, tabErr := chromedp.Targets(session.ChromeCtx); tabErr == nil {
+			var tabs []map[string]string
+			for _, t := range targets {
+				if t.Type == "page" {
+					tabs = append(tabs, map[string]string{"id": string(t.TargetID), "title": t.Title, "url": t.URL})
 				}
 			}
-			if len(tabs) > 0 {
-				tabsBytes, _ := json.Marshal(tabs)
+			if tabsBytes, err := json.Marshal(tabs); err == nil {
 				openTabsJSON = string(tabsBytes)
 			}
 		}
 
-		captureCancel()
-
-		if captureErr != nil {
-			fmt.Printf("Warning: Failed to capture page state: %v\n", captureErr)
-		}
-
-		// Parse Comet Tree to extract robust selectors and coordinates UP FRONT
-		type Rect struct {
-			X      float64 `json:"x"`
-			Y      float64 `json:"y"`
-			Width  float64 `json:"width"`
-			Height float64 `json:"height"`
-		}
-		type CometNode struct {
-			ID       string `json:"id"`
-			Selector string `json:"selector"`
-			Rect     Rect   `json:"rect"`
-		}
-
+		// Parse Comet tree into map for selector resolution
 		cometMap := make(map[string]CometNode)
-		var treeNodes []CometNode
-		if err := json.Unmarshal([]byte(cometTreeJSON), &treeNodes); err == nil {
-			for _, node := range treeNodes {
-				cometMap[node.ID] = node
+		var treeEntries []map[string]interface{}
+		if err := json.Unmarshal([]byte(cometTreeJSON), &treeEntries); err == nil {
+			for _, entry := range treeEntries {
+				id, _ := entry["id"].(string)
+				sel, _ := entry["selector"].(string)
+				var rect Rect
+				if r, ok := entry["rect"].(map[string]interface{}); ok {
+					rect.X, _ = r["X"].(float64)
+					rect.Y, _ = r["Y"].(float64)
+					rect.Width, _ = r["Width"].(float64)
+					rect.Height, _ = r["Height"].(float64)
+				}
+				if id != "" {
+					cometMap[id] = CometNode{ID: id, Selector: sel, Rect: rect}
+				}
 			}
 		}
-		fmt.Printf("DEBUG: Loaded %d nodes from Up-Front Tree.", len(cometMap))
-		// Diagnostic: print first 5 keys to debug ID format
-		keyCount := 0
-		for k, v := range cometMap {
-			if keyCount >= 5 {
-				break
-			}
-			fmt.Printf(" key='%s' selector='%s' rect=%+v", k, v.Selector, v.Rect)
-			keyCount++
-		}
-		fmt.Println()
+		fmt.Printf("DEBUG: Loaded %d nodes from Comet Tree.\n", len(cometMap))
 
-		// 2. Ask AI to decide next action using Comet Tree (with isolated timeout)
-		// Create a separate context with a 90-second timeout strictly for the AI evaluation phase
-		// This provides enough time for Gemini to time out and the system to fallback to OpenAI.
+		// ── 3b. AI DECISION ────────────────────────────────────────────────
 		aiCtx, aiCancel := context.WithTimeout(ctx, 90*time.Second)
-		nextSteps, completed, usage, err := s.aiService.DecideNextActionWithCometTree(aiCtx, goal, screenshot, executedSteps, cometTreeJSON, openTabsJSON)
+		nextSteps, completed, usage, aiErr := s.aiService.DecideNextActionWithCometTree(
+			aiCtx, goal, screenshot, executedSteps, cometTreeJSON, openTabsJSON, pageURL,
+		)
 		aiCancel()
+
+		// Track token usage
 		if usage != nil {
-			testRun.TokenUsage = &models.TokenUsage{
-				PromptTokens:     testRun.TokenUsage.PromptTokens + usage.PromptTokens,
-				CompletionTokens: testRun.TokenUsage.CompletionTokens + usage.CompletionTokens,
-				TotalTokens:      testRun.TokenUsage.TotalTokens + usage.TotalTokens,
-			}
-		}
-		if err != nil {
-			fmt.Printf("ERROR: AI decision failed: %v\n", err)
-			testRun.Status = "failed"
-			testRun.ErrorMessage = fmt.Sprintf("AI decision error: %v", err)
-			break
+			testRun.TokenUsage.PromptTokens += usage.PromptTokens
+			testRun.TokenUsage.CompletionTokens += usage.CompletionTokens
+			testRun.TokenUsage.TotalTokens += usage.TotalTokens
 		}
 
+		if aiErr != nil {
+			fmt.Printf("AI decision error: %v\n", aiErr)
+			failedConsecutiveSteps++
+			continue
+		}
+
+		// ── 3c. COMPLETION GUARD ───────────────────────────────────────────
 		if completed {
-			fmt.Println("✓ AI Agent determined goal is COMPLETED")
-			testRun.Status = "passed"
-			break
+			fmt.Println("🔍 AI says goal is COMPLETED — running visual verification...")
+			var verifyScreenshot []byte
+			chromedp.Run(session.ChromeCtx, chromedp.CaptureScreenshot(&verifyScreenshot))
+
+			verifyCtx, verifyCancel := context.WithTimeout(ctx, 30*time.Second)
+			met, reason, verifyErr := s.aiService.VerifyGoalCompletion(verifyCtx, goal, executedSteps, verifyScreenshot)
+			verifyCancel()
+
+			if verifyErr != nil {
+				fmt.Printf("⚠️ Goal verification error: %v — continuing\n", verifyErr)
+			} else if met {
+				fmt.Printf("✓ Visual verification CONFIRMS goal complete: %s\n", reason)
+				testRun.Status = "passed"
+				break
+			} else {
+				prematureCompletionCount++
+				fmt.Printf("✗ Visual verification DISAGREES (%d/3): %s — continuing execution\n", prematureCompletionCount, reason)
+				if prematureCompletionCount >= 3 {
+					fmt.Println("⛔ AI claimed completion 3 times but visual verification disagrees — marking failed")
+					testRun.Status = "failed"
+					testRun.ErrorMessage = fmt.Sprintf("AI claimed goal complete 3 times but visual verification disagreed each time. Last reason: %s", reason)
+					break
+				}
+				// AI was wrong, keep going. If no actions returned, inject a scroll to keep exploring.
+				if len(nextSteps) == 0 {
+					nextSteps = []models.TestStep{{
+						Action:      "scroll",
+						Description: "Scroll to explore after premature completion claim",
+					}}
+				}
+			}
 		}
 
 		if len(nextSteps) == 0 {
-			fmt.Println("ERROR: AI did not provide next step")
-			testRun.Status = "failed"
-			testRun.ErrorMessage = "AI failed to provide next action"
-			break
+			fmt.Println("⚠️ AI returned no actions. Injecting wait to re-observe.")
+			nextSteps = []models.TestStep{{Action: "wait", Value: "2000", Description: "Waiting before re-evaluation"}}
 		}
 
-		// Loop through batch steps
-		for i, stepVal := range nextSteps {
-			// Create a copy to avoid pointer issues with loop variable
-			val := stepVal
-			nextStep := &val
+		// ── 3d. EXECUTE ACTION (first action from batch) ───────────────────
+		// Process one action at a time for clarity. After executing, re-observe.
+		nextStep := &nextSteps[0]
 
-			stepNum = len(executedSteps) + 1
+		// Determine if this is a silent (non-recorded) step.
+		// Guard-injected scroll/wait steps execute but aren't captured as test steps.
+		// Guard-injected clicks (size select, product click) ARE functional and get recorded.
+		silentStep := false
+		{
+			actLower := strings.ToLower(nextStep.Action)
+			descLower := strings.ToLower(nextStep.Description)
+			isScrollOrWait := actLower == "scroll" || actLower == "wait"
+			isGuardDesc := strings.Contains(descLower, "guard action") ||
+				strings.Contains(descLower, "system hint") ||
+				strings.Contains(descLower, "premature completion") ||
+				strings.Contains(descLower, "waiting before re-evaluation")
+			if isScrollOrWait && isGuardDesc {
+				silentStep = true
+				fmt.Printf("🔇 Silent step (not recorded): %s — %s\n", nextStep.Action, nextStep.Description)
+			}
+		}
+
+		if !silentStep {
 			nextStep.StepNumber = stepNum
-			fmt.Printf("AI Decided: %s (Action: %s, Selector: %s)\n", nextStep.Description, nextStep.Action, nextStep.Selector)
+		} else {
+			nextStep.StepNumber = 0 // won't be recorded
+		}
+		nextStep.Value = strings.TrimSpace(nextStep.Value)
 
-			// 2.5 Resolve selectors — Two-layer approach:
-			// - For EXECUTION: Use data-comet-id (fastest in current session)
-			// - For STORAGE: Use robust XPath/CSS (for future replays)
-			// - For COORDINATES: Capture Rect data for robust clicking
-			var targetNode CometNode
-			var nodeFound bool
-			var cleanSelector string
-
-			if strings.HasPrefix(nextStep.Selector, "[data-comet-id='") {
-				// Extract ID from [data-comet-id='123']
-				cometID := strings.TrimPrefix(nextStep.Selector, "[data-comet-id='")
-				cometID = strings.TrimSuffix(cometID, "']")
-				fmt.Printf("DEBUG: Extracted cometID='%s' from selector '%s', exists in map: %v\n", cometID, nextStep.Selector, func() bool { _, ok := cometMap[cometID]; return ok }())
-
-				if node, ok := cometMap[cometID]; ok {
+		// Resolve Comet selector → robust selector for storage
+		var nodeFound bool
+		var targetNode CometNode
+		if strings.HasPrefix(nextStep.Selector, "[data-comet-id='") {
+			re := regexp.MustCompile(`data-comet-id='(\d+)'`)
+			if matches := re.FindStringSubmatch(nextStep.Selector); len(matches) >= 2 {
+				if node, ok := cometMap[matches[1]]; ok {
 					targetNode = node
 					nodeFound = true
-					cleanSelector = node.Selector
-
-					fmt.Printf("DEBUG: Comet ID %s -> Robust Selector: '%s', Rect: %+v\n", cometID, cleanSelector, node.Rect)
-
-					// Save robust selector for DB, but keep Comet ID for execution
-					if cleanSelector != "" {
-						nextStep.AlternativeSelectors = []string{cleanSelector} // Store robust for replay
-						nextStep.SelectorType = "css"
-						// We KEEP [data-comet-id] for execution because we might need it for fallback
-						// BUT for coordinate clicking we already have targetNode
+					// Store robust selector for replay; comet-id is ephemeral
+					if node.Selector != "" {
+						nextStep.AlternativeSelectors = []string{node.Selector}
 					}
-				} else {
-					fmt.Println("WARNING: robust selector missing in tree, attempting runtime fallback")
-					// Comet ID was assigned but robust selector not captured, or tree injection failed.
-					// Try runtime extraction to get a real selector from the page.
-					realSelector := s.extractRealSelector(session.ChromeCtx, nextStep.Selector)
-					if realSelector != "" {
-						nextStep.AlternativeSelectors = []string{nextStep.Selector}
-						nextStep.Selector = realSelector
-						nextStep.SelectorType = "xpath"
-						fmt.Printf("RESOLVED via runtime fallback: '%s'\n", realSelector)
-					} else if nextStep.Target != "" {
-						// Last resort: try to find element by target description text
-						fmt.Printf("FALLBACK: Using target text for element lookup: '%s'\n", nextStep.Target)
-					}
-				}
-			} else if nextStep.Selector != "" && nextStep.Selector != "visual-fallback-coords" && nextStep.Action != "navigate" {
-				// AI returned a non-Comet selector (CSS class, XPath, etc.)
-				// Skip Comet lookup for dynamic elements like suggestions/options to avoid numeric ID collisions
-				if shouldSkipCometLookup(nextStep.Selector) {
-					fmt.Printf("DEBUG: Skipping Comet lookup for dynamic selector '%s', forcing runtime extraction\n", nextStep.Selector)
-				} else {
-					// Try to find the matching element in the captured Comet tree
-					fmt.Printf("WARNING: AI returned non-Comet selector '%s', attempting Comet tree lookup\n", nextStep.Selector)
-
-					var matchedCometID string
-					var treeEntries []map[string]interface{}
-					if err := json.Unmarshal([]byte(cometTreeJSON), &treeEntries); err == nil {
-						targetLower := strings.ToLower(nextStep.Target)
-						selectorLower := strings.ToLower(nextStep.Selector)
-
-						for _, entry := range treeEntries {
-							entryText, _ := entry["text"].(string)
-							entryLabel, _ := entry["label"].(string)
-							entryTag, _ := entry["tag"].(string)
-							entryID, _ := entry["id"].(string)
-
-							// Match by text content, label, or tag+class combination
-							textLower := strings.ToLower(entryText)
-							labelLower := strings.ToLower(entryLabel)
-
-							if (targetLower != "" && (strings.Contains(textLower, targetLower) || strings.Contains(labelLower, targetLower))) ||
-								(entryTag == "input" && strings.Contains(selectorLower, "search") && strings.Contains(labelLower, "search")) {
-								matchedCometID = entryID
-								fmt.Printf("DEBUG: Matched tree entry: id=%s, tag=%s, text='%s', label='%s'\n", entryID, entryTag, entryText, entryLabel)
-								break
-							}
-						}
-					}
-
-					if matchedCometID != "" {
-						// Found a match — use Comet ID for execution AND populate coordinate data
-						originalSelector := nextStep.Selector
-						nextStep.Selector = fmt.Sprintf("[data-comet-id='%s']", matchedCometID)
-						nextStep.SelectorType = "css"
-						nextStep.AlternativeSelectors = []string{originalSelector}
-						fmt.Printf("RESOLVED: '%s' -> '%s' via Comet tree lookup\n", originalSelector, nextStep.Selector)
-
-						// Also populate targetNode for coordinate-based interaction
-						if node, ok := cometMap[matchedCometID]; ok {
-							targetNode = node
-							nodeFound = true
-							cleanSelector = node.Selector
-							fmt.Printf("DEBUG: Non-Comet selector resolved -> Comet ID %s, Rect: %+v\n", matchedCometID, node.Rect)
-						}
-					}
-				}
-
-				if !nodeFound {
-					// No match found in tree (or skipped) — try the raw selector, but also try via runtime extraction
-					fmt.Printf("WARNING: Could not find/skipped '%s' in Comet tree, attempting runtime extraction\n", nextStep.Selector)
-					// Try to extract a real selector from the page at runtime
-					realSelector := s.extractRealSelector(session.ChromeCtx, nextStep.Selector)
-					if realSelector != "" {
-						nextStep.AlternativeSelectors = []string{nextStep.Selector}
-						nextStep.Selector = realSelector
-						nextStep.SelectorType = "xpath"
-						fmt.Printf("RESOLVED via runtime: '%s'\n", realSelector)
+					// Store coordinates for fallback
+					if node.Rect.Width > 0 && node.Rect.Height > 0 && len(nextStep.Coordinate) == 0 {
+						cx := int(node.Rect.X + node.Rect.Width/2)
+						cy := int(node.Rect.Y + node.Rect.Height/2)
+						nextStep.Coordinate = []int{cx, cy}
 					}
 				}
 			}
+		}
 
-			// 3. Execute the AI-decided step with robust action handling
-			var executionErr error
-			// Step execution context with 180s timeout to allow for robust 3x20s coordinate retry loop
-			// Deriving from session.ChromeCtx preserves the tab allocator and is isolated from AI timeouts.
-			stepCtx, stepCancel := context.WithTimeout(session.ChromeCtx, 180*time.Second)
+		// Detect selector type
+		if strings.HasPrefix(nextStep.Selector, "//") || strings.HasPrefix(nextStep.Selector, "(") {
+			nextStep.SelectorType = "xpath"
+		}
 
-			// Capture state BEFORE execution for visual verification
-			var urlBeforeAction string
-			chromedp.Run(session.ChromeCtx, chromedp.Location(&urlBeforeAction))
-			beforeScreenshot := screenshot // Use the screenshot captured at the top of the loop
+		// Capture before-state for verification
+		var urlBeforeAction string
+		chromedp.Run(session.ChromeCtx, chromedp.Location(&urlBeforeAction))
+		beforeScreenshot := screenshot
 
-			// Centralized value sanitization — trim whitespace/newlines from ALL action values
-			nextStep.Value = strings.TrimSpace(nextStep.Value)
+		// Execute the action with a 180s timeout
+		stepCtx, stepCancel := context.WithTimeout(session.ChromeCtx, 180*time.Second)
+		var executionErr error
 
-			// Reset scroll stall counter on any non-scroll action
-			if nextStep.Action != "scroll" {
-				consecutiveScrollStalls = 0
+		switch strings.ToLower(nextStep.Action) {
+		case "navigate":
+			navURL := nextStep.Value
+			if navURL == "" {
+				navURL = nextStep.URL
 			}
-
-			// Auto-detect XPath selectors if type not explicitly set or defaults to CSS
-			if strings.HasPrefix(nextStep.Selector, "//") || strings.HasPrefix(nextStep.Selector, "(") {
-				nextStep.SelectorType = "xpath"
-			}
-
-			switch nextStep.Action {
-			case "navigate":
-				navURL := nextStep.Value
-				if !strings.HasPrefix(strings.ToLower(navURL), "http://") && !strings.HasPrefix(strings.ToLower(navURL), "https://") {
+			if navURL != "" {
+				if !strings.HasPrefix(strings.ToLower(navURL), "http") {
 					navURL = "https://" + navURL
 				}
-				// Store URL in selector for replay
-				nextStep.Selector = navURL
-				nextStep.SelectorType = "url"
-				time.Sleep(1 * time.Second)
 				executionErr = chromedp.Run(stepCtx, chromedp.Navigate(navURL))
+				time.Sleep(1500 * time.Millisecond)
+			}
+
+		case "click":
+			// Check for datepicker pattern
+			datePattern := regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`)
+			if nextStep.Metadata != nil && nextStep.Metadata["widget"] == "datepicker" {
+				dateStr, _ := nextStep.Metadata["date"].(string)
+				if t, parseErr := time.Parse("2006-01-02", dateStr); parseErr == nil {
+					executionErr = s.SetDatepickerDate(session.ChromeCtx, nextStep.Selector, chromedp.ByQuery, t)
+				}
+			} else if datePattern.MatchString(nextStep.Value) {
+				if t, parseErr := time.Parse("2006-01-02", nextStep.Value); parseErr == nil {
+					executionErr = s.SetDatepickerDate(session.ChromeCtx, nextStep.Selector, chromedp.ByQuery, t)
+				}
+			} else {
+				// Standard click with multi-strategy retry
+				executionErr = s.ValidateAndEnrichStep(nextStep, 1280, 720)
 				if executionErr == nil {
-					// Wait for page to fully load after navigation
-					fmt.Printf("⏱️  Waiting 1.5s for page to fully load after navigation...\n")
-					time.Sleep(1500 * time.Millisecond)
+					executionErr = s.ExecuteWithRetry(stepCtx, nextStep, "left", session, beforeScreenshot)
 				}
+			}
+			time.Sleep(500 * time.Millisecond)
 
-			case "click", "right_click", "double_click", "triple_click":
-				// Determine click type
-				clickType := "left"
-				if nextStep.Action == "right_click" {
-					clickType = "right"
-				} else if nextStep.Action == "double_click" {
-					clickType = "double"
-				} else if nextStep.Action == "triple_click" {
-					clickType = "triple"
+		case "type", "fill":
+			valueToType := nextStep.Value
+			submitAfterType := false
+			if strings.HasSuffix(valueToType, "\n") {
+				valueToType = strings.TrimSuffix(valueToType, "\n")
+				submitAfterType = true
+			}
+
+			// Focus the element via coordinate click if we know its position
+			useSelector := nextStep.Selector
+			if nodeFound && targetNode.Rect.Width > 0 {
+				x := targetNode.Rect.X + targetNode.Rect.Width/2
+				y := targetNode.Rect.Y + targetNode.Rect.Height/2
+				if targetNode.Rect.Height > 100 {
+					y = targetNode.Rect.Y + targetNode.Rect.Height*0.25
 				}
+				_ = chromedp.Run(session.ChromeCtx,
+					input.DispatchMouseEvent(input.MousePressed, x, y).WithButton(input.Left).WithClickCount(1),
+					input.DispatchMouseEvent(input.MouseReleased, x, y).WithButton(input.Left).WithClickCount(1),
+				)
+				time.Sleep(300 * time.Millisecond)
+			}
 
-				// Capture URL before click to detect navigation
-				var urlBeforeClick string
-				chromedp.Run(stepCtx, chromedp.Location(&urlBeforeClick))
-
-				// Validate coordinates/selector FIRST
-				if err := s.ValidateAndEnrichStep(nextStep, 1280, 720); err != nil {
-					executionErr = err
-					break
-				}
-
-				// Execute with retries and strategies
-				executionErr = s.ExecuteWithRetry(stepCtx, nextStep, clickType, session, beforeScreenshot)
-
-				if executionErr == nil {
-					time.Sleep(500 * time.Millisecond)
-					// Check if click caused page navigation
-					var urlAfterClick string
-					chromedp.Run(stepCtx, chromedp.Location(&urlAfterClick))
-					if urlAfterClick != urlBeforeClick {
-						fmt.Printf("🔄 Click triggered page navigation: %s → %s\n", urlBeforeClick, urlAfterClick)
-						fmt.Printf("⏱️  Waiting 1.5s for new page to fully load...\n")
-						time.Sleep(1500 * time.Millisecond)
-					} else {
-						fmt.Printf("⏱️  Waiting 200ms for UI to settle after click\n")
-						time.Sleep(200 * time.Millisecond)
-
-						// Auto-dismiss trip-type / nav-menu dropdowns that stay open after option selection.
-						// IMPORTANT: Scope strictly to trip-selector menus — NOT autocomplete listboxes.
-						// '[aria-expanded="true"]' alone is too broad: the From/To autocomplete containers
-						// also use aria-expanded, and dismissing them with Escape would close the
-						// suggestion list before the user can select a city — exactly what we saw in the
-						// screenshot where From field showed placeholder but no city was selected.
-						var tripDropdownStillOpen bool
-						dismissCheckJS := `(function() {
-							// Strategy 1: Check if the trip-type trigger button has aria-expanded="true"
-							const btnSels = [
-								'#bkmgFlights-trip-selector_tripTypeBtn[aria-expanded="true"]',
-								'[id*="trip-selector"][aria-expanded="true"]',
-								'[class*="tripTypeBtn"][aria-expanded="true"]'
-							];
-							for (const sel of btnSels) {
-								try {
-									const el = document.querySelector(sel);
-									if (el) {
-										const r = el.getBoundingClientRect();
-										if (r.width > 0 && r.height > 0) return true;
-									}
-								} catch(e) {}
-							}
-							// Strategy 2: Check if a [role="listbox"] or dropdown-menu is visible
-							// INSIDE the trip-selector container (not autocomplete listboxes)
-							const tripContainerSels = [
-								'#bkmgFlights-trip-selector',
-								'[id*="trip-selector"]',
-								'[class*="trip-selector"]',
-								'[class*="tripType"]'
-							];
-							for (const cSel of tripContainerSels) {
-								try {
-									const container = document.querySelector(cSel);
-									if (!container) continue;
-									// Look for visible listbox/dropdown inside this container
-									const listbox = container.querySelector('[role="listbox"], [role="menu"], [class*="dropdown-menu"], [class*="dropdownMenu"], ul[class*="list"]');
-									if (listbox) {
-										const r = listbox.getBoundingClientRect();
-										if (r.width > 0 && r.height > 0) return true;
-									}
-								} catch(e) {}
-							}
-							// Strategy 3: Check for any visible [role="listbox"] that is NOT inside
-							// an autocomplete/location container (catch-all for trip-type)
-							try {
-								const allListboxes = document.querySelectorAll('[role="listbox"]');
-								for (const lb of allListboxes) {
-									const r = lb.getBoundingClientRect();
-									if (r.width === 0 || r.height === 0) continue;
-									// Skip autocomplete/location listboxes
-									const parent = lb.closest('[id*="Location"], [id*="location"], [id*="origin"], [id*="destination"], [class*="autocomplete"], [class*="suggestion"]');
-									if (parent) continue;
-									// This is a non-autocomplete listbox that's visible — likely trip-type
-									return true;
-								}
-							} catch(e) {}
-							return false;
-						})()`
-						chromedp.Run(session.ChromeCtx, chromedp.Evaluate(dismissCheckJS, &tripDropdownStillOpen))
-						if tripDropdownStillOpen {
-							fmt.Println("⚠️ Trip-type dropdown still open after click — pressing Escape to close it")
-							chromedp.Run(session.ChromeCtx, chromedp.KeyEvent("Escape"))
-							time.Sleep(300 * time.Millisecond)
-						}
+			// Clear existing value to prevent duplicates
+			if useSelector != "" {
+				clearJS := fmt.Sprintf(`(function(){
+					var el = document.querySelector('%s');
+					if (!el) return '';
+					if (!(el.tagName==='INPUT'||el.tagName==='TEXTAREA')) {
+						el = el.querySelector('input,textarea');
 					}
-				}
-
-			case "type", "fill":
-				// Antigravity-Style Coordinate Focus
-				if nodeFound && targetNode.Rect.Width > 0 && targetNode.Rect.Height > 0 {
-					x := targetNode.Rect.X + targetNode.Rect.Width/2
-					y := targetNode.Rect.Y + targetNode.Rect.Height/2
-					// Smart Focus Targeting: target top 25% for tall elements
-					if targetNode.Rect.Height > 100 {
-						y = targetNode.Rect.Y + targetNode.Rect.Height*0.25
+					if (!el) return '';
+					if (el.value) {
+						var setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype,'value').set;
+						setter.call(el,'');
+						el.dispatchEvent(new Event('input',{bubbles:true}));
+						return 'cleared';
 					}
-					fmt.Printf("🖱️ Clicking to focus for type at (%.1f, %.1f)\n", x, y)
-					chromedp.Run(session.ChromeCtx, input.DispatchMouseEvent(input.MousePressed, x, y).WithButton(input.Left).WithClickCount(1))
-					chromedp.Run(session.ChromeCtx, input.DispatchMouseEvent(input.MouseReleased, x, y).WithButton(input.Left).WithClickCount(1))
-					time.Sleep(200 * time.Millisecond)
-				}
+					return '';
+				})()`, strings.ReplaceAll(useSelector, "'", "\\'"))
+				var clearResult string
+				chromedp.Run(session.ChromeCtx, chromedp.Evaluate(clearJS, &clearResult))
+			}
 
-				valueToType := nextStep.Value
-				submitAfterType := false
-				// If value ends with \n, strip it and press Enter after typing
-				if strings.HasSuffix(valueToType, "\n") {
-					valueToType = strings.TrimSuffix(valueToType, "\n")
-					submitAfterType = true
-				}
+			executionErr = s.executeRobustType(stepCtx, useSelector, valueToType)
+			if executionErr == nil && submitAfterType {
+				chromedp.Run(stepCtx, chromedp.KeyEvent("\r"))
+				time.Sleep(2 * time.Second)
+			}
 
-				// Use robust selector from Comet if available
-				useSelector := nextStep.Selector
-				if cleanSelector != "" {
-					useSelector = cleanSelector
-				}
+		case "press_key":
+			keyName := strings.TrimSpace(nextStep.Value)
+			if keyName == "" {
+				keyName = "Enter"
+			}
 
-				// Pre-type duplicate guard
-				if useSelector != "" && valueToType != "" {
-					var existingVal string
-					// FIX: Unwrap container elements to read the actual input value.
-					// Previously used el.value directly which returns '' for div containers,
-					// causing the guard to be skipped and resulting in "TorontoToronto" duplication.
-					checkJS := fmt.Sprintf(`(function(){
-						let el = document.querySelector(%q);
-						if (!el) return '';
-						// If el is a container (not an input itself), look for the inner input
-						if (!(el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT')) {
-							let inner = el.querySelector('input, textarea, select');
-							if (inner) el = inner;
-						}
-						return el.value || '';
-					})()`, useSelector)
-					chromedp.Run(session.ChromeCtx, chromedp.Evaluate(checkJS, &existingVal))
+			// Focus the target element first (JS-based to avoid re-triggering overlays)
+			if nextStep.Selector != "" {
+				focusJS := fmt.Sprintf(`(function(){
+					var el = document.querySelector('%s');
+					if (el) { el.focus(); return 'focused'; }
+					return 'not-found';
+				})()`, strings.ReplaceAll(nextStep.Selector, "'", "\\'"))
+				var focusResult string
+				chromedp.Run(stepCtx, chromedp.Evaluate(focusJS, &focusResult))
+			}
 
-					if existingVal != "" {
-						fmt.Printf("⚠️ Field already has %q — clearing before type\n", existingVal)
-						clearJS := fmt.Sprintf(`(function(){
-							let el = document.querySelector(%q);
-							if (!el) return false;
-							// If container, find the actual input
-							if (!(el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT")) {
-								el = el.querySelector("input, textarea, select") || el;
-							}
-							const setter = Object.getOwnPropertyDescriptor(
-								window.HTMLInputElement.prototype, 'value').set;
-							setter.call(el, '');
-							el.dispatchEvent(new Event('input', { bubbles: true }));
-							return true;
-						})()`, useSelector)
-						var cleared bool
-						chromedp.Run(session.ChromeCtx, chromedp.Evaluate(clearJS, &cleared))
-						time.Sleep(400 * time.Millisecond)
-					}
-				}
+			switch strings.ToLower(keyName) {
+			case "enter":
+				executionErr = chromedp.Run(stepCtx,
+					input.DispatchKeyEvent(input.KeyRawDown).WithKey("Enter").WithCode("Enter").WithWindowsVirtualKeyCode(13).WithNativeVirtualKeyCode(13),
+					input.DispatchKeyEvent(input.KeyUp).WithKey("Enter").WithCode("Enter").WithWindowsVirtualKeyCode(13).WithNativeVirtualKeyCode(13),
+				)
+				time.Sleep(2 * time.Second)
+			case "tab":
+				executionErr = chromedp.Run(stepCtx, chromedp.KeyEvent("\t"))
+			case "escape":
+				executionErr = chromedp.Run(stepCtx, chromedp.KeyEvent("\x1b"))
+			case "backspace":
+				executionErr = chromedp.Run(stepCtx, chromedp.KeyEvent("\b"))
+			default:
+				executionErr = chromedp.Run(stepCtx, chromedp.KeyEvent(keyName))
+			}
 
-				executionErr = s.executeRobustType(stepCtx, useSelector, valueToType)
-				if executionErr == nil && submitAfterType {
-					fmt.Println("⏎ Pressing Enter after type (value contained \\n)")
-					time.Sleep(300 * time.Millisecond)
-					chromedp.Run(stepCtx, chromedp.KeyEvent("\r"))
-					time.Sleep(2 * time.Second) // Wait for page load after submit
-				}
-
-			case "select":
+		case "select":
+			if nextStep.Selector != "" && nextStep.Value != "" {
 				executionErr = chromedp.Run(stepCtx,
 					chromedp.WaitVisible(nextStep.Selector, chromedp.ByQuery),
 					chromedp.SetValue(nextStep.Selector, nextStep.Value, chromedp.ByQuery),
 				)
+			}
 
-			case "wait":
-				waitMs := 2000
-				if nextStep.Value != "" {
-					if ms, parseErr := strconv.Atoi(nextStep.Value); parseErr == nil {
-						waitMs = ms
-					}
+		case "scroll":
+			executionErr = chromedp.Run(stepCtx, chromedp.Evaluate(`window.scrollBy(0, window.innerHeight)`, nil))
+			time.Sleep(500 * time.Millisecond)
+
+		case "wait":
+			waitMs := 2000
+			if nextStep.Value != "" {
+				if v, err := strconv.Atoi(nextStep.Value); err == nil {
+					waitMs = v
 				}
-				time.Sleep(time.Duration(waitMs) * time.Millisecond)
+			}
+			time.Sleep(time.Duration(waitMs) * time.Millisecond)
 
-			case "press_key":
-				// Self-contained keyboard action — focuses target element, then presses the key.
-				// The AI provides selector (element to focus) and value (key to press).
-				keyName := nextStep.Value
-				if keyName == "" {
-					keyName = "Enter"
+		case "switch_tab":
+			if nextStep.Value != "" {
+				executionErr = chromedp.Run(stepCtx, chromedp.Navigate(nextStep.Value))
+			}
+			time.Sleep(1 * time.Second)
+
+		case "done":
+			testRun.Status = "passed"
+			executedSteps = append(executedSteps, *nextStep)
+			stepCancel()
+			goto doneLoop
+
+		default:
+			executionErr = fmt.Errorf("unknown action type: %s", nextStep.Action)
+		}
+		stepCancel()
+
+		// Detect new tabs and switch if needed
+		if switched, newTabID, tabErr := s.detectAndSwitchToNewTab(ctx, session, initialTabIDs); tabErr == nil && switched {
+			initialTabIDs[newTabID] = true
+			fmt.Printf("🔄 Switched to new tab: %s\n", newTabID)
+		}
+
+		// ── 3e. VERIFY STEP ────────────────────────────────────────────────
+		var afterScreenshot []byte
+		var urlAfterAction string
+		if executionErr == nil {
+			// Dynamic wait based on action type
+			actionLower := strings.ToLower(nextStep.Action)
+			if actionLower == "navigate" || (actionLower == "press_key" && strings.Contains(strings.ToLower(nextStep.Value), "enter")) {
+				time.Sleep(3 * time.Second)
+			} else if actionLower == "click" {
+				time.Sleep(1 * time.Second)
+			}
+
+			screenCtx, screenCancel := context.WithTimeout(session.ChromeCtx, 10*time.Second)
+			chromedp.Run(screenCtx,
+				chromedp.CaptureScreenshot(&afterScreenshot),
+				chromedp.Location(&urlAfterAction),
+			)
+			screenCancel()
+			nextStep.Screenshot = afterScreenshot
+
+			// Visual verification for significant actions
+			needsVerification := actionLower == "click" || actionLower == "type" || actionLower == "fill" ||
+				actionLower == "navigate" || (actionLower == "press_key" && strings.Contains(strings.ToLower(nextStep.Value), "enter"))
+
+			if needsVerification && s.aiService != nil && len(beforeScreenshot) > 0 && len(afterScreenshot) > 0 {
+				verifyCtx, verifyCancel := context.WithTimeout(ctx, 45*time.Second)
+				success, reason, verifyErr := s.aiService.VerifyStepCompletion(
+					verifyCtx, nextStep.Description, nextStep.Action,
+					urlBeforeAction, urlAfterAction, beforeScreenshot, afterScreenshot,
+				)
+				verifyCancel()
+
+				if verifyErr == nil && !success {
+					fmt.Printf("  ⚠️ Step verification failed: %s\n", reason)
+					executionErr = fmt.Errorf("visual verification failed: %s", reason)
 				}
-				fmt.Printf("⌨️ Pressing key: %s\n", keyName)
+			}
 
-				// Focus strategy: use JS element.focus() instead of click to avoid
-				// re-triggering autocomplete overlays, dropdowns, or other click handlers
-				if nextStep.Selector != "" {
-					fmt.Printf("🎯 Focusing element via JS: %s\n", nextStep.Selector)
-					var focusResult string
-					chromedp.Run(stepCtx, chromedp.Evaluate(fmt.Sprintf(`
-					(function() {
-						var el = document.querySelector(%q);
-						if (el) {
-							el.focus();
-							return 'focused: ' + el.tagName + ' [' + el.className + ']';
-						}
-						return 'element-not-found';
-					})()
-				`, nextStep.Selector), &focusResult))
-					fmt.Printf("🎯 Focus result: %s\n", focusResult)
-					time.Sleep(300 * time.Millisecond)
-				} else {
-					// No selector — ensure whatever element is active gets the key.
-					// Use JS to find the most recently interacted input and focus it
-					var focusResult string
-					chromedp.Run(stepCtx, chromedp.Evaluate(`
-					(function() {
-						var el = document.activeElement;
-						if (el && el !== document.body) {
-							el.focus();
-							return 'refocused: ' + el.tagName;
-						}
-						// No active element — try to find a visible input with a value
-						var inputs = document.querySelectorAll('input:not([type=hidden]), textarea, [contenteditable]');
-						for (var i = 0; i < inputs.length; i++) {
-							var r = inputs[i].getBoundingClientRect();
-							if (r.width > 0 && r.height > 0 && inputs[i].value) {
-								inputs[i].focus();
-								return 'auto-focused: ' + inputs[i].tagName + ' with value: ' + inputs[i].value;
-							}
-						}
-						return 'no-focusable-element';
-					})()
-				`, &focusResult))
-					fmt.Printf("🎯 Focus result: %s\n", focusResult)
-					time.Sleep(200 * time.Millisecond)
+			// Update screenshot for next iteration
+			screenshot = afterScreenshot
+		}
+
+		// ── 3f. SELF-HEAL (on failure) ─────────────────────────────────────
+		if executionErr != nil {
+			fmt.Printf("Step %d FAILED: %v — attempting self-heal...\n", stepNum, executionErr)
+			healed := false
+
+			for healAttempt := 1; healAttempt <= 3; healAttempt++ {
+				fmt.Printf("  🔧 Heal attempt %d/3\n", healAttempt)
+
+				// Re-observe page state
+				var healScreenshot []byte
+				var healTreeJSON string
+				healCtx, healCancel := context.WithTimeout(session.ChromeCtx, 10*time.Second)
+				chromedp.Run(healCtx,
+					chromedp.Evaluate(JS_INJECT_MARKERS, nil),
+					chromedp.Evaluate(JS_EXTRACT_TREE, &healTreeJSON),
+					chromedp.CaptureScreenshot(&healScreenshot),
+				)
+				healCancel()
+
+				// Ask AI: "this action failed, here's fresh state, suggest a fix"
+				healAICtx, healAICancel := context.WithTimeout(ctx, 60*time.Second)
+				healSteps, _, healUsage, healErr := s.aiService.DecideNextActionWithCometTree(
+					healAICtx,
+					fmt.Sprintf("%s\n\nNOTE: The previous action FAILED with error: %s. Re-observe the page and suggest a corrected action for the same intent: %s", goal, executionErr.Error(), nextStep.Description),
+					healScreenshot, executedSteps, healTreeJSON, openTabsJSON, pageURL,
+				)
+				healAICancel()
+
+				if healUsage != nil {
+					testRun.TokenUsage.PromptTokens += healUsage.PromptTokens
+					testRun.TokenUsage.CompletionTokens += healUsage.CompletionTokens
+					testRun.TokenUsage.TotalTokens += healUsage.TotalTokens
 				}
 
-				switch strings.ToLower(keyName) {
-				case "enter", "return":
-					// === CDP-Level Enter Key (Antigravity Browser Agent approach) ===
-					// Use Input.dispatchKeyEvent directly with proper key codes
-					// This generates native browser key events that React/Vue/Angular handle correctly
-					var urlBeforeEnter string
-					chromedp.Run(stepCtx, chromedp.Location(&urlBeforeEnter))
+				if healErr != nil || len(healSteps) == 0 {
+					fmt.Printf("  🔧 Heal attempt %d: AI returned no alternative\n", healAttempt)
+					continue
+				}
 
-					// Strategy 1: CDP-level key dispatch (same as Antigravity's browser agent)
-					fmt.Println("⌨️  CDP: Dispatching Enter via Input.dispatchKeyEvent (keyDown + keyUp)...")
-					executionErr = chromedp.Run(stepCtx,
-						input.DispatchKeyEvent(input.KeyRawDown).
-							WithKey("Enter").
-							WithCode("Enter").
-							WithWindowsVirtualKeyCode(13).
-							WithNativeVirtualKeyCode(13).
-							WithText("\r"),
-						input.DispatchKeyEvent(input.KeyUp).
-							WithKey("Enter").
-							WithCode("Enter").
-							WithWindowsVirtualKeyCode(13).
-							WithNativeVirtualKeyCode(13),
-					)
+				// Try the healed action
+				healStep := &healSteps[0]
+				healStep.StepNumber = stepNum
 
-					if executionErr != nil {
-						// Strategy 2: Fallback to chromedp.KeyEvent
-						fmt.Printf("⚠️  CDP dispatch failed (%v), falling back to KeyEvent...\n", executionErr)
-						executionErr = chromedp.Run(stepCtx, chromedp.KeyEvent("\r"))
-					}
-
-					if executionErr == nil {
-						fmt.Println("✓ Enter key dispatched, waiting for page response...")
-						time.Sleep(3 * time.Second)
-
-						// Check if Enter caused navigation
-						var urlAfterEnter string
-						chromedp.Run(stepCtx, chromedp.Location(&urlAfterEnter))
-
-						if urlAfterEnter == urlBeforeEnter {
-							// Strategy 3: Search submit button fallback
-							fmt.Println("⚠️  Enter didn't cause navigation, trying search submit fallback...")
-							var submitResult string
-							chromedp.Run(stepCtx, chromedp.Evaluate(`
-							(function() {
-								var selectors = [
-									'a.desktop-submit',
-									'button[type="submit"]',
-									'input[type="submit"]',
-									'[class*="submit"]',
-									'[class*="search-icon"]',
-									'[class*="search-btn"]',
-									'[aria-label*="search" i]'
-								];
-								for (var i = 0; i < selectors.length; i++) {
-									var el = document.querySelector(selectors[i]);
-									if (el && el.getBoundingClientRect().width > 0) {
-										el.click();
-										return 'clicked: ' + selectors[i] + ' (' + el.tagName + ')';
+				// Resolve selector for the healed step
+				if strings.HasPrefix(healStep.Selector, "[data-comet-id='") {
+					re := regexp.MustCompile(`data-comet-id='(\d+)'`)
+					if matches := re.FindStringSubmatch(healStep.Selector); len(matches) >= 2 {
+						// Re-parse the heal tree for updated Comet IDs
+						var healTreeEntries []map[string]interface{}
+						if err := json.Unmarshal([]byte(healTreeJSON), &healTreeEntries); err == nil {
+							for _, entry := range healTreeEntries {
+								entryID, _ := entry["id"].(string)
+								if entryID == matches[1] {
+									sel, _ := entry["selector"].(string)
+									if sel != "" {
+										healStep.AlternativeSelectors = []string{sel}
 									}
-								}
-								var active = document.activeElement;
-								if (active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA')) {
-									var parent = active.closest('[class*="search"], [class*="query"], [class*="header"]') || active.parentElement;
-									if (parent) {
-										var submitEl = parent.querySelector('a, button, [role="button"]');
-										if (submitEl && submitEl !== active) {
-											submitEl.click();
-											return 'clicked nearby: ' + submitEl.tagName + '.' + submitEl.className;
+									if r, ok := entry["rect"].(map[string]interface{}); ok && len(healStep.Coordinate) == 0 {
+										rx, _ := r["X"].(float64)
+										ry, _ := r["Y"].(float64)
+										rw, _ := r["Width"].(float64)
+										rh, _ := r["Height"].(float64)
+										if rw > 0 && rh > 0 {
+											healStep.Coordinate = []int{int(rx + rw/2), int(ry + rh/2)}
 										}
 									}
+									break
 								}
-								return 'no-submit-found';
-							})()
-						`, &submitResult))
-							fmt.Printf("🔍 Search submit fallback: %s\n", submitResult)
-							if submitResult != "no-submit-found" && submitResult != "" {
-								time.Sleep(1500 * time.Millisecond)
 							}
-						} else {
-							fmt.Printf("✓ Navigation detected: %s → %s\n", urlBeforeEnter, urlAfterEnter)
 						}
 					}
-				case "tab":
-					executionErr = chromedp.Run(stepCtx, chromedp.KeyEvent("\t"))
-				case "escape", "esc":
-					executionErr = chromedp.Run(stepCtx, chromedp.KeyEvent("Escape"))
-				case "backspace":
-					executionErr = chromedp.Run(stepCtx, chromedp.KeyEvent("Backspace"))
-				case "space":
-					executionErr = chromedp.Run(stepCtx, chromedp.KeyEvent(" "))
+				}
+
+				// Execute the healed action
+				healExecCtx, healExecCancel := context.WithTimeout(session.ChromeCtx, 60*time.Second)
+				var healExecErr error
+				switch strings.ToLower(healStep.Action) {
+				case "click":
+					_ = s.ValidateAndEnrichStep(healStep, 1280, 720)
+					healExecErr = s.ExecuteWithRetry(healExecCtx, healStep, "left", session, healScreenshot)
+				case "type", "fill":
+					healExecErr = s.executeRobustType(healExecCtx, healStep.Selector, healStep.Value)
 				default:
-					executionErr = chromedp.Run(stepCtx, chromedp.KeyEvent(keyName))
+					healExecErr = fmt.Errorf("heal: unsupported action %s", healStep.Action)
 				}
-				if executionErr == nil && strings.ToLower(keyName) != "enter" && strings.ToLower(keyName) != "return" {
-					fmt.Println("✓ Key pressed successfully, waiting for page response...")
-					time.Sleep(500 * time.Millisecond)
+				healExecCancel()
+
+				if healExecErr == nil {
+					fmt.Printf("  ✅ Self-heal succeeded on attempt %d\n", healAttempt)
+					executionErr = nil
+					nextStep = healStep
+					// Capture post-heal screenshot
+					chromedp.Run(session.ChromeCtx, chromedp.CaptureScreenshot(&afterScreenshot))
+					nextStep.Screenshot = afterScreenshot
+					screenshot = afterScreenshot
+					healed = true
+					break
 				}
-
-			case "scroll":
-				// Get scroll position before
-				var scrollBefore float64
-				chromedp.Run(stepCtx, chromedp.Evaluate(`window.scrollY`, &scrollBefore))
-				executionErr = chromedp.Run(stepCtx, chromedp.Evaluate(`window.scrollTo(0, document.body.scrollHeight)`, nil))
-				if executionErr == nil {
-					time.Sleep(500 * time.Millisecond)
-					var scrollAfter float64
-					chromedp.Run(stepCtx, chromedp.Evaluate(`window.scrollY`, &scrollAfter))
-					if scrollAfter == scrollBefore {
-						consecutiveScrollStalls++
-						fmt.Printf("⚠️ Scroll did not change position (stuck at %.0f) — stall count: %d\n", scrollAfter, consecutiveScrollStalls)
-						if consecutiveScrollStalls >= 3 {
-							executionErr = fmt.Errorf("scroll position unchanged after %d consecutive attempts — page is at bottom", consecutiveScrollStalls)
-						}
-					} else {
-						consecutiveScrollStalls = 0 // Reset on successful scroll
-						fmt.Printf("📜 Scrolled from %.0f to %.0f\n", scrollBefore, scrollAfter)
-					}
-				}
-
-			case "switch_tab":
-				// Switch to a different browser tab - use JavaScript window.open or tab APIs
-				// For now, treat switch_tab as a no-op with a warning since chromedp's tab API is complex
-				fmt.Printf("switch_tab requested (target: %s, value: %s) - attempting tab switch\n", nextStep.Target, nextStep.Value)
-				// Simple approach: if value is a URL, navigate to it
-				if strings.HasPrefix(nextStep.Value, "http") {
-					executionErr = chromedp.Run(stepCtx, chromedp.Navigate(nextStep.Value))
-				} else {
-					// Just wait briefly for the tab switch to settle
-					time.Sleep(1 * time.Second)
-				}
-
-			case "done":
-				// AI decided the goal is complete via action (should be caught earlier, but handle gracefully)
-				fmt.Println("✓ AI returned 'done' action - goal completed")
-				testRun.Status = "passed"
-				stepCancel()
-				// Record this as a passed step before breaking
-				nextStep.Status = "passed"
-				executedSteps = append(executedSteps, *nextStep)
-				goto doneLoop
-
-			default:
-				executionErr = fmt.Errorf("unknown action: %s", nextStep.Action)
-			}
-			stepCancel()
-
-			// 3.5 Check for new tabs (e.g. after clicking a link with target="_blank")
-			if switched, newTabID, err := s.detectAndSwitchToNewTab(ctx, session, initialTabIDs); err == nil && switched {
-				fmt.Printf("✓ Switched to new tab: %s\n", newTabID)
-				// Update initialTabIDs so we don't switch to this one again as "new"
-				initialTabIDs[newTabID] = true
+				fmt.Printf("  🔧 Heal attempt %d failed: %v\n", healAttempt, healExecErr)
 			}
 
-			// 4. Visual verification after execution (before/after comparison)
-			if executionErr == nil {
-				isLastActionInBatch := i == len(nextSteps)-1
-
-				if !isLastActionInBatch {
-					fmt.Println("⏭️ Skipping visual verification for intermediate batched action")
-				} else {
-					// Apply dynamic wait timing based on action type to allow UI/network to settle BEFORE taking the after-screenshot
-					actionLower := strings.ToLower(nextStep.Action)
-					descLower := strings.ToLower(nextStep.Description)
-					valLower := strings.ToLower(nextStep.Value)
-
-					var verifyWait time.Duration = 0
-
-					if actionLower == "navigate" {
-						verifyWait = 3000 * time.Millisecond
-					} else if actionLower == "press_key" && strings.Contains(valLower, "enter") {
-						verifyWait = 3000 * time.Millisecond
-					} else if actionLower == "click" {
-						if strings.Contains(descLower, "add to bag") || strings.Contains(descLower, "cart") || strings.Contains(descLower, "basket") || strings.Contains(descLower, "buy") {
-							verifyWait = 1000 * time.Millisecond
-						} else if strings.Contains(descLower, "go to") || strings.Contains(descLower, "proceed") || strings.Contains(descLower, "checkout") {
-							// Heuristic for clicks that might trigger full navigations
-							verifyWait = 3000 * time.Millisecond
-						}
-						// Otherwise, click (same page UI) defaults to 0ms
-					} // type action defaults to 0ms
-
-					if verifyWait > 0 {
-						fmt.Printf("⏱️ Waiting %v for UI/network state to settle before verification...\n", verifyWait)
-						time.Sleep(verifyWait)
-					}
-
-					// Create a timeout context for the verification phase to prevent hangs
-					// This includes screenshot capture (browser interaction) and AI verification (API call)
-					verifyCtx, verifyCancel := context.WithTimeout(ctx, 45*time.Second)
-					defer verifyCancel()
-
-					// Capture state AFTER execution with timeout
-					var afterScreenshot []byte
-					var urlAfterAction string
-
-					// Create a specific context for browser actions (screenshot/location)
-					// We need to derive from session.ChromeCtx for connection, but add a deadline
-					screenCtx, screenCancel := context.WithTimeout(session.ChromeCtx, 10*time.Second)
-					defer screenCancel()
-
-					screenErr := chromedp.Run(screenCtx,
-						chromedp.CaptureScreenshot(&afterScreenshot),
-						chromedp.Location(&urlAfterAction),
-					)
-
-					if screenErr != nil || len(afterScreenshot) == 0 {
-						fmt.Printf("⚠️ Failed to capture after-state for verification: %v\n", screenErr)
-						if nextStep.Action != "wait" && nextStep.Action != "done" {
-							executionErr = fmt.Errorf("visual verification failed: could not capture screenshot for verification")
-						}
-					} else {
-						fmt.Printf("🔍 Verifying step execution (URL: %s → %s)...\n", urlBeforeAction, urlAfterAction)
-
-						// Use verifyCtx for the AI call
-						success, reason, err := s.aiService.VerifyStepCompletion(verifyCtx, nextStep.Description, nextStep.Action, urlBeforeAction, urlAfterAction, beforeScreenshot, afterScreenshot)
-						if err != nil {
-							// STRICT MODE: Fail the step if there is an API error or timeout
-							fmt.Printf("❌ Verification Failed due to API error/timeout: %v\n", err)
-							executionErr = fmt.Errorf("visual verification failed: %v", err)
-						} else if !success {
-							fmt.Printf("❌ Verification Failed: %s\n", reason)
-							executionErr = fmt.Errorf("visual verification failed: %s", reason)
-						} else {
-							fmt.Printf("✅ Verification Passed: %s\n", reason)
-						}
-					}
-				}
+			if !healed {
+				fmt.Printf("Step %d FAILED after 3 heal attempts: %v\n", stepNum, executionErr)
 			}
+		}
 
-			// 5. Record the step result
-			stepResult := map[string]interface{}{
-				"step_number": stepNum,
-				"description": nextStep.Description,
-				"action":      nextStep.Action,
-				"target":      nextStep.Target,
-				"selector":    nextStep.Selector,
-				"value":       nextStep.Value,
-				"reasoning":   nextStep.Reasoning,
+		// ── Record step result ─────────────────────────────────────────────
+		// Promote robust selector: swap comet-id → alternative, robust becomes primary
+		if strings.HasPrefix(nextStep.Selector, "[data-comet-id='") {
+			if len(nextStep.AlternativeSelectors) > 0 && nextStep.AlternativeSelectors[0] != "" {
+				cometFallback := nextStep.Selector
+				nextStep.Selector = nextStep.AlternativeSelectors[0]
+				nextStep.AlternativeSelectors = []string{cometFallback}
 			}
+		}
 
-			if executionErr != nil {
-				fmt.Printf("Step %d FAILED: %v\n", stepNum, executionErr)
-				nextStep.Status = "failed"
-				nextStep.Error = executionErr.Error()
-				stepResult["status"] = "failed"
-				stepResult["error"] = executionErr.Error()
+		stepResult := map[string]interface{}{
+			"step_number": stepNum,
+			"description": nextStep.Description,
+			"action":      nextStep.Action,
+			"target":      nextStep.Target,
+			"selector":    nextStep.Selector,
+			"value":       nextStep.Value,
+			"reasoning":   nextStep.Reasoning,
+		}
+		if len(nextStep.Screenshot) > 0 {
+			stepResult["screenshot"] = "data:image/png;base64," + base64.StdEncoding.EncodeToString(nextStep.Screenshot)
+		}
+
+		if executionErr != nil {
+			nextStep.Status = "failed"
+			nextStep.Error = executionErr.Error()
+			stepResult["status"] = "failed"
+			stepResult["error"] = executionErr.Error()
+			if !silentStep {
 				failedSteps++
 				failedConsecutiveSteps++
-
-				// Capture screenshot on failure
-				var failureScreenshot []byte
-				if screenshotErr := chromedp.Run(session.ChromeCtx, chromedp.CaptureScreenshot(&failureScreenshot)); screenshotErr == nil {
-					stepResult["screenshot"] = "data:image/png;base64," + base64.StdEncoding.EncodeToString(failureScreenshot)
-				}
-
-				// Allow replanning - don't break, continue loop
-				executedSteps = append(executedSteps, *nextStep)
-				stepResults = append(stepResults, stepResult)
-
-				if onStep != nil {
-					onStep(&models.AgentAction{
-						StepNumber:  stepNum,
-						Action:      nextStep.Action,
-						Target:      nextStep.Target,
-						Description: nextStep.Description,
-						Selector:    nextStep.Selector,
-						Value:       nextStep.Value,
-						Reasoning:   nextStep.Reasoning,
-						Success:     false,
-						Error:       executionErr.Error(),
-					})
-				}
-
-				time.Sleep(2 * time.Second)
-
-				// Check for cancellation during sleep/retry
-				if ctx.Err() != nil || session.ChromeCtx.Err() != nil {
-					testRun.Status = "cancelled"
-					break outerLoop
-				}
-				break
 			}
 
-			// Success
-			failedConsecutiveSteps = 0
+			// Capture failure screenshot
+			var failureScreenshot []byte
+			if screenshotErr := chromedp.Run(session.ChromeCtx, chromedp.CaptureScreenshot(&failureScreenshot)); screenshotErr == nil {
+				stepResult["screenshot"] = "data:image/png;base64," + base64.StdEncoding.EncodeToString(failureScreenshot)
+			}
+		} else {
+			if !silentStep {
+				failedConsecutiveSteps = 0
+				// Only reset prematureCompletionCount on real user actions (click, type, navigate, etc.)
+				// Guard-injected scroll/wait/done steps should NOT reset the counter, otherwise it never reaches 3.
+				actionLower := strings.ToLower(nextStep.Action)
+				if actionLower != "scroll" && actionLower != "wait" && actionLower != "done" {
+					prematureCompletionCount = 0
+				}
+				passedSteps++
+			}
 			nextStep.Status = "passed"
 			stepResult["status"] = "passed"
-			passedSteps++
+		}
+
+		// Only record and notify for non-silent steps.
+		// Guard-injected scroll/wait steps execute but aren't tracked as test steps.
+		if !silentStep {
 			executedSteps = append(executedSteps, *nextStep)
 			stepResults = append(stepResults, stepResult)
 
+			// Notify UI
 			if onStep != nil {
 				onStep(&models.AgentAction{
 					StepNumber:  stepNum,
@@ -1666,27 +1658,20 @@ outerLoop:
 					Selector:    nextStep.Selector,
 					Value:       nextStep.Value,
 					Reasoning:   nextStep.Reasoning,
-					Success:     true,
+					Success:     executionErr == nil,
+					Error: func() string {
+						if executionErr != nil {
+							return executionErr.Error()
+						}
+						return ""
+					}(),
 				})
 			}
+		}
+	}
 
-			fmt.Printf("Step %d PASSED\n", stepNum)
-
-			// Smart Wait:
-			// 1. If Explicit Wait -> Wait (handled by ExecuteWait)
-			// 2. If Navigation -> Wait 2s to allow load start (Navigate handles page load, but extra safety)
-			// 3. If Last step in batch -> Allow loop to continue to screenshot
-			// 4. If Batch step -> 0 delay
-
-			if nextStep.Action == "navigate" || nextStep.Action == "wait" {
-				// Action handlers usually wait, but ensure pacing
-				time.Sleep(500 * time.Millisecond)
-			}
-		} // End Batch Loop
-	} // End Outer Loop
 doneLoop:
-
-	// Update test run results
+	// ── 4. COMPLETION — assemble results ───────────────────────────────────
 	testRun.Results = map[string]interface{}{
 		"steps":        stepResults,
 		"passed_steps": passedSteps,
@@ -1695,11 +1680,36 @@ doneLoop:
 		"mode":         "autonomous",
 	}
 
+	// Determine final status if still running
 	if testRun.Status == "running" {
 		if failedSteps > 0 {
 			testRun.Status = "failed"
+			testRun.ErrorMessage = fmt.Sprintf("Test failed: %d of %d steps failed", failedSteps, len(executedSteps))
 		} else {
-			testRun.Status = "passed"
+			// Hit max_steps without completion — run final visual verification
+			fmt.Println("⚠️ Reached step limit. Running final visual goal verification...")
+			var finalVerifyScreenshot []byte
+			chromedp.Run(session.ChromeCtx, chromedp.CaptureScreenshot(&finalVerifyScreenshot))
+
+			if s.aiService != nil && len(finalVerifyScreenshot) > 0 {
+				verifyCtx, verifyCancel := context.WithTimeout(ctx, 30*time.Second)
+				goalMet, reason, verifyErr := s.aiService.VerifyGoalCompletion(verifyCtx, goal, executedSteps, finalVerifyScreenshot)
+				verifyCancel()
+
+				if verifyErr != nil {
+					testRun.Status = "failed"
+					testRun.ErrorMessage = fmt.Sprintf("Reached %d-step limit. Goal verification error: %v", maxSteps, verifyErr)
+				} else if goalMet {
+					fmt.Printf("✓ Final visual verification confirms goal achieved: %s\n", reason)
+					testRun.Status = "passed"
+				} else {
+					testRun.Status = "failed"
+					testRun.ErrorMessage = fmt.Sprintf("Reached %d-step limit without completing goal: %s", maxSteps, reason)
+				}
+			} else {
+				testRun.Status = "failed"
+				testRun.ErrorMessage = fmt.Sprintf("Reached %d-step limit without AI declaring goal complete", maxSteps)
+			}
 		}
 	}
 
@@ -1711,8 +1721,8 @@ doneLoop:
 
 		var sb strings.Builder
 		for _, step := range stepResults {
-			status := step["status"].(string)
-			desc := step["description"].(string)
+			status, _ := step["status"].(string)
+			desc, _ := step["description"].(string)
 			sb.WriteString(fmt.Sprintf("- %s: %s\n", status, desc))
 		}
 
@@ -1720,6 +1730,15 @@ doneLoop:
 		if err == nil {
 			testRun.Results["summary"] = summary
 			fmt.Printf("Summary: %s\n", summary)
+		}
+	}
+
+	// Add failure details for UI
+	if testRun.Status == "failed" {
+		testRun.Results["failure_reason"] = testRun.ErrorMessage
+		var failScreenshot []byte
+		if screenshotErr := chromedp.Run(session.ChromeCtx, chromedp.CaptureScreenshot(&failScreenshot)); screenshotErr == nil && len(failScreenshot) > 0 {
+			testRun.Results["failure_screenshot"] = "data:image/png;base64," + base64.StdEncoding.EncodeToString(failScreenshot)
 		}
 	}
 
@@ -1899,6 +1918,71 @@ func (s *BrowserbaseService) executeRobustType(ctx context.Context, selector str
 	if isNumeric(selector) {
 		selector = fmt.Sprintf("[data-comet-id='%s']", selector)
 	}
+
+	// Smart selector fallback for Air Canada location containers.
+	// After selecting a departure suggestion, the site may re-render the DOM and
+	// the destination container might not match the exact attribute selector.
+	// Try alternative selectors and check if the destination input is already focused.
+	selectorLower := strings.ToLower(selector)
+	if strings.Contains(selectorLower, "locationcontainer") || strings.Contains(selectorLower, "location") {
+		var exists bool
+		checkJS := fmt.Sprintf(`!!document.querySelector(%q)`, selector)
+		chromedp.Run(ctx, chromedp.Evaluate(checkJS, &exists))
+		if !exists {
+			fmt.Printf("  ⚠️ Primary selector %s not found, trying fallbacks...\n", selector)
+			// Build alternative selectors based on the field type
+			var fallbacks []string
+			if strings.Contains(selectorLower, "destination") || strings.Contains(selectorLower, "arriving") {
+				fallbacks = []string{
+					`[id*="flightsDestination"][id*="Container"]`,
+					`[id*="flightsDestination"][id*="Location"]`,
+					`#flightsDestinationLocation`,
+					`[id*="destinationLocation"]`,
+					`[aria-label*="Arriving"]`,
+					`[placeholder*="Arriving"]`,
+					`[placeholder*="arriving"]`,
+				}
+			} else if strings.Contains(selectorLower, "origin") || strings.Contains(selectorLower, "departing") {
+				fallbacks = []string{
+					`[id*="flightsOrigin"][id*="Container"]`,
+					`[id*="flightsOrigin"][id*="Location"]`,
+					`#flightsOriginLocation`,
+					`[id*="originLocation"]`,
+					`[aria-label*="Departing"]`,
+					`[placeholder*="Departing"]`,
+					`[placeholder*="departing"]`,
+				}
+			}
+			for _, fb := range fallbacks {
+				checkFB := fmt.Sprintf(`!!document.querySelector(%q)`, fb)
+				chromedp.Run(ctx, chromedp.Evaluate(checkFB, &exists))
+				if exists {
+					fmt.Printf("  ✓ Fallback selector found: %s\n", fb)
+					selector = fb
+					break
+				}
+			}
+			// Last resort: check if document.activeElement is already the target input
+			if !exists {
+				var activeInfo string
+				chromedp.Run(ctx, chromedp.Evaluate(`(function(){
+					const ae = document.activeElement;
+					if (!ae || ae === document.body) return '';
+					if (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA') {
+						return ae.id || ae.getAttribute('aria-label') || ae.placeholder || ae.tagName;
+					}
+					return '';
+				})()`, &activeInfo))
+				if activeInfo != "" {
+					fmt.Printf("  ✓ activeElement is already an input: %s — will use it directly\n", activeInfo)
+					// The input is already focused — typeWithAutocompleteSupport will find it
+					// via document.activeElement strategy. Use the body as a dummy selector.
+					selector = "body"
+				}
+			}
+		}
+	}
+
 	maxAttempts := 3
 	var lastErr error
 
@@ -1906,18 +1990,47 @@ func (s *BrowserbaseService) executeRobustType(ctx context.Context, selector str
 		if attempt > 1 {
 			fmt.Printf("🔄 Retry attempt %d/%d for typing into %s\n", attempt, maxAttempts, selector)
 			// React-aware JS clear — bypasses React's synthetic event shield
+			// Handles React portals: searches container → activeElement → page-wide
 			clearReactJS := fmt.Sprintf(`(function() {
 				let el = document.querySelector(%q);
 				if (!el) return 'not-found';
 				// If container, find the actual input
 				if (!(el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT")) {
-					el = el.querySelector("input, textarea, select") || el;
+					let inner = el.querySelector("input:not([type='hidden']), textarea, select");
+					if (inner) { el = inner; }
+					else {
+						// Check activeElement (React portal)
+						const ae = document.activeElement;
+						if (ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA')) {
+							el = ae;
+						} else {
+							// Page-wide search
+							const cr = el.getBoundingClientRect();
+							const allInputs = document.querySelectorAll('input:not([type="hidden"]), textarea');
+							for (const inp of allInputs) {
+								const r = inp.getBoundingClientRect();
+								if (r.width > 0 && r.height > 0 && Math.abs(r.top - cr.top) < 300) {
+									el = inp; break;
+								}
+							}
+						}
+					}
 				}
-				const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
-				setter.call(el, '');
+				// Use correct prototype based on element type to avoid Illegal invocation
+				let setter;
+				if (el.tagName === 'INPUT') {
+					setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+				} else if (el.tagName === 'TEXTAREA') {
+					setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
+				}
+				if (setter) {
+					setter.call(el, '');
+				} else {
+					try { el.value = ''; } catch(e) { el.textContent = ''; }
+				}
 				el.dispatchEvent(new Event('input', { bubbles: true }));
 				el.dispatchEvent(new Event('change', { bubbles: true }));
-				return 'cleared:' + el.value;
+				return 'cleared:' + (el.value || '');
 			})()`, selector)
 			var clearResult string
 			chromedp.Run(ctx, chromedp.Evaluate(clearReactJS, &clearResult))
@@ -1964,101 +2077,203 @@ func (s *BrowserbaseService) executeRobustType(ctx context.Context, selector str
 		}
 		fmt.Printf("  ✓ Element is ready\n")
 
-		// Strategy 2: Click to focus
-		fmt.Printf("📝 Step 2: Clicking to focus element...\n")
-		clickErr := chromedp.Run(ctx, chromedp.Click(selector, chromedp.ByQuery))
-		if clickErr != nil {
-			clickErr = chromedp.Run(ctx, chromedp.Click(selector, chromedp.BySearch))
+		// Strategy 2: Focus element — Click on first attempt to trigger React to render input,
+		// focus-only on retries to avoid re-triggering autocomplete (prevents "TorontoToronto").
+		fmt.Printf("📝 Step 2: Focusing element...\n")
+		var focusResult string
+		if attempt == 1 {
+			// First attempt: CLICK the container to trigger React to show the search input.
+			// Many sites (Air Canada, etc.) only render the inner <input> after clicking the container.
+			// Just el.focus() on a DIV won't trigger React's onClick handler.
+			clickFocusJS := fmt.Sprintf(`(function(){
+				let el = document.querySelector(%q);
+				if (!el) return 'not-found';
+				el.click();
+				return 'clicked:' + el.tagName;
+			})()`, selector)
+			var clickResult string
+			chromedp.Run(ctx, chromedp.Evaluate(clickFocusJS, &clickResult))
+			if clickResult == "not-found" {
+				clickErr := chromedp.Run(ctx, chromedp.Click(selector, chromedp.ByQuery))
+				if clickErr != nil {
+					clickErr = chromedp.Run(ctx, chromedp.Click(selector, chromedp.BySearch))
+				}
+				if clickErr != nil {
+					lastErr = fmt.Errorf("failed to click/focus element: %w", clickErr)
+					fmt.Printf("  ❌ Click/Focus failed: %v\n", clickErr)
+					continue
+				}
+				focusResult = "clicked-chromedp"
+			} else {
+				focusResult = clickResult
+			}
+			// Wait for React to render the inner input after clicking the container
+			time.Sleep(500 * time.Millisecond)
+			// Now focus the actual inner input (if container was a DIV)
+			focusInnerJS := fmt.Sprintf(`(function(){
+				let el = document.querySelector(%q);
+				if (!el) return '';
+				const selectorLower = %q.toLowerCase();
+				const isLocationField = selectorLower.includes('location') ||
+					selectorLower.includes('origin') || selectorLower.includes('destination');
+
+				function isValidTextInput(inp) {
+					if (!inp) return false;
+					if (inp.tagName !== 'INPUT' && inp.tagName !== 'TEXTAREA') return false;
+					const t = (inp.type || '').toLowerCase();
+					if (t === 'checkbox' || t === 'radio' || t === 'hidden') return false;
+					const iid = (inp.id || '').toLowerCase();
+					if (iid.includes('toggle') || iid.includes('checkbox')) return false;
+					const r = inp.getBoundingClientRect();
+					return r.width > 0 && r.height > 0;
+				}
+
+				// For location fields, first try to find the search overlay input
+				if (isLocationField && el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA') {
+					const searchSelectors = [
+						'input[id*="AutoSearch"]', 'input[role="searchbox"]',
+						'input[placeholder*="city"]', 'input[placeholder*="airport"]',
+						'input[placeholder*="Enter the"]', 'input[id*="searchFormField"]'
+					];
+					for (const ss of searchSelectors) {
+						const candidates = document.querySelectorAll(ss);
+						for (const c of candidates) {
+							if (isValidTextInput(c)) {
+								c.focus(); return 'focused:' + c.tagName + '#' + (c.id || 'search');
+							}
+						}
+					}
+				}
+
+				// Check inside container first
+				if (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA' && el.tagName !== 'SELECT') {
+					let inner = el.querySelector('input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]), textarea, select');
+					if (inner && isValidTextInput(inner)) {
+						inner.focus(); return 'focused:' + inner.tagName;
+					}
+				}
+				// Check document.activeElement (but filter out non-text inputs)
+				const active = document.activeElement;
+				if (active && active !== el && active !== document.body && isValidTextInput(active)) {
+					return 'focused:' + active.tagName;
+				}
+				// Search page-wide for visible text inputs near the container
+				const cr = el.getBoundingClientRect();
+				const allInputs = document.querySelectorAll('input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"])');
+				for (const inp of allInputs) {
+					if (!isValidTextInput(inp)) continue;
+					const r = inp.getBoundingClientRect();
+					if (Math.abs(r.top - cr.top) < 300) {
+						inp.focus(); return 'focused:' + inp.tagName;
+					}
+				}
+				el.focus();
+				return 'focused:' + el.tagName;
+			})()`, selector, selector)
+			var innerResult string
+			chromedp.Run(ctx, chromedp.Evaluate(focusInnerJS, &innerResult))
+			if strings.HasPrefix(innerResult, "focused:") {
+				focusResult = innerResult
+			}
+		} else {
+			// Retries: Use focus only (NOT click) to avoid re-triggering autocomplete
+			focusJS := fmt.Sprintf(`(function(){
+				let el = document.querySelector(%q);
+				if (!el) return 'not-found';
+				const selectorLower = %q.toLowerCase();
+				const isLocationField = selectorLower.includes('location') ||
+					selectorLower.includes('origin') || selectorLower.includes('destination');
+
+				// For location fields, first try to find the search overlay input
+				if (isLocationField && el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA') {
+					const searchSelectors = [
+						'input[id*="AutoSearch"]', 'input[role="searchbox"]',
+						'input[placeholder*="city"]', 'input[placeholder*="airport"]',
+						'input[placeholder*="Enter the"]', 'input[id*="searchFormField"]'
+					];
+					for (const ss of searchSelectors) {
+						const candidates = document.querySelectorAll(ss);
+						for (const c of candidates) {
+							const t = (c.type || '').toLowerCase();
+							if (t !== 'checkbox' && t !== 'radio' && t !== 'hidden') {
+								const r = c.getBoundingClientRect();
+								if (r.width > 0 && r.height > 0) {
+									c.focus(); return 'focused:' + c.tagName + '#' + (c.id || 'search');
+								}
+							}
+						}
+					}
+				}
+
+				if (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA' && el.tagName !== 'SELECT') {
+					let inner = el.querySelector('input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]), textarea, select');
+					if (inner) el = inner;
+				}
+				el.focus();
+				return 'focused:' + el.tagName;
+			})()`, selector, selector)
+			var result string
+			chromedp.Run(ctx, chromedp.Evaluate(focusJS, &result))
+			focusResult = result
+			if result == "not-found" {
+				clickErr := chromedp.Run(ctx, chromedp.Click(selector, chromedp.ByQuery))
+				if clickErr != nil {
+					clickErr = chromedp.Run(ctx, chromedp.Click(selector, chromedp.BySearch))
+				}
+				if clickErr != nil {
+					lastErr = fmt.Errorf("failed to focus element: %w", clickErr)
+					fmt.Printf("  ❌ Focus failed: %v\n", clickErr)
+					continue
+				}
+				focusResult = "clicked-fallback"
+			}
 		}
-		if clickErr != nil {
-			lastErr = fmt.Errorf("failed to click element: %w", clickErr)
-			fmt.Printf("  ❌ Click failed: %v\n", clickErr)
-			continue
-		}
-		fmt.Printf("  ✓ Element focused\n")
+		fmt.Printf("  ✓ Element focused (%s)\n", focusResult)
 
 		// Wait for focus to settle
 		time.Sleep(300 * time.Millisecond)
 
-		// FIX: After focusing, try the Air Canada × clear button if it's now visible.
-		// The × button only renders after the field gains focus — so we must focus first, THEN click it.
-		// This is more reliable than JS native-setter clear for React-controlled inputs.
-		clearBtnJS := fmt.Sprintf(`(function() {
-			// Derive clear button selector from the field selector
-			// e.g. "[id*='flightsOriginLocation'][id*='LocationContainer']" → look for aria-label*=lear inside
-			let container = document.querySelector(%q);
-			if (!container) return false;
-			// Also search within the closest parent section/div that wraps the field group
-			let parent = container.closest('[id*="flightsOriginLocation"],[id*="flightsDestinationLocation"]') || container.parentElement;
-			if (!parent) return false;
-			let btn = parent.querySelector('[aria-label*="lear"],[aria-label*="Clear"],[class*="clear"],[class*="Clear"]');
-			if (!btn) return false;
-			let r = btn.getBoundingClientRect();
-			if (r.width === 0 || r.height === 0) return false;
-			btn.click();
-			return true;
-		})()`, selector)
-		var clearBtnClicked bool
-		chromedp.Run(ctx, chromedp.Evaluate(clearBtnJS, &clearBtnClicked))
-		if clearBtnClicked {
-			fmt.Printf("  ✓ × clear button clicked after focus\n")
-			time.Sleep(300 * time.Millisecond)
-		}
-		fmt.Printf("📝 Step 3: Clearing existing content...\n")
-
-		var currentVal string
-		s.getFieldValue(ctx, selector, &currentVal)
-
-		if currentVal != "" {
-			fmt.Printf("  ⚠️ Field has '%s', clearing...\n", currentVal)
-			s.clearInputField(ctx, selector)
-			time.Sleep(150 * time.Millisecond)
-
-			var afterClear string
-			s.getFieldValue(ctx, selector, &afterClear)
-
-			// If still dirty OR it's a retry, use the native React setter clear
-			if afterClear != "" || attempt > 1 {
-				fmt.Printf("  🧨 React-aware JS clear (native setter) fallback...\n")
-				clearReactJS := fmt.Sprintf(`(function() {
-					let el = document.querySelector(%q);
-					if (!el) return 'not-found';
-					const setter = Object.getOwnPropertyDescriptor(
-						window.HTMLInputElement.prototype, 'value').set;
-					setter.call(el, '');
-					el.dispatchEvent(new Event('input', { bubbles: true }));
-					el.dispatchEvent(new Event('change', { bubbles: true }));
-					return 'cleared:' + el.value;
-				})()`, selector)
-				var clearResult string
-				chromedp.Run(ctx, chromedp.Evaluate(clearReactJS, &clearResult))
-				fmt.Printf("  ✓ React clear result: %s\n", clearResult)
+		// FIRST ATTEMPT: Skip external clearing entirely.
+		// On React portal fields (Air Canada location inputs), the search input appears
+		// in a portal outside the container. External clearing (getFieldValue, clearInputField)
+		// finds WRONG elements (page-wide search returns unrelated inputs like toggles),
+		// disrupts document.activeElement, and causes typeWithAutocompleteSupport to type
+		// into the wrong element. typeWithAutocompleteSupport has its own internal clear.
+		// RETRIES: The retry block at the top of the loop already handles React clearing.
+		if attempt > 1 {
+			// Only on retries: try the Air Canada × clear button
+			clearBtnJS := fmt.Sprintf(`(function() {
+				let container = document.querySelector(%q);
+				if (!container) return false;
+				let parent = container.closest('[id*="flightsOriginLocation"],[id*="flightsDestinationLocation"]') || container.parentElement;
+				if (!parent) return false;
+				let btn = parent.querySelector('[aria-label*="lear"],[aria-label*="Clear"],[class*="clear"],[class*="Clear"]');
+				if (!btn) return false;
+				let r = btn.getBoundingClientRect();
+				if (r.width === 0 || r.height === 0) return false;
+				btn.click();
+				return true;
+			})()`, selector)
+			var clearBtnClicked bool
+			chromedp.Run(ctx, chromedp.Evaluate(clearBtnJS, &clearBtnClicked))
+			if clearBtnClicked {
+				fmt.Printf("  ✓ × clear button clicked after focus\n")
 				time.Sleep(300 * time.Millisecond)
-
-				// Verify field is actually empty before proceeding
-				for i := 0; i < 5; i++ {
-					var checkVal string
-					s.getFieldValue(ctx, selector, &checkVal)
-					if checkVal == "" {
-						break
-					}
-					fmt.Printf("  ⚠️ Field not empty yet (%q), retrying clear (attempt %d/5)...\n", checkVal, i+1)
-					time.Sleep(200 * time.Millisecond)
-					s.clearInputField(ctx, selector)
-				}
-
-				// Final check
-				var finalCheck string
-				s.getFieldValue(ctx, selector, &finalCheck)
-				if finalCheck != "" {
-					lastErr = fmt.Errorf("could not clear field, still: %s", finalCheck)
-					fmt.Printf("  ❌ Critical: Could not clear dirty field, skipping typing for this attempt\n")
-					continue // CRITICAL: Do NOT type into dirty field
-				}
 			}
+			fmt.Printf("📝 Step 3: Clearing existing content (retry)...\n")
+
+			var currentVal string
+			s.getFieldValue(ctx, selector, &currentVal)
+
+			if currentVal != "" {
+				fmt.Printf("  ⚠️ Field has '%s', clearing...\n", currentVal)
+				s.clearInputField(ctx, selector)
+				time.Sleep(150 * time.Millisecond)
+			}
+		} else {
+			fmt.Printf("📝 Step 3: Skipping external clear on first attempt (typeWithAutocompleteSupport handles it)\n")
 		}
 		time.Sleep(200 * time.Millisecond)
-		fmt.Printf("  ✓ Field is empty and ready for input\n")
 
 		// Strategy 4: Type the value character by character for autocomplete fields
 		fmt.Printf("📝 Step 4: Typing value '%s' (char by char for autocomplete)...\n", value)
@@ -2073,6 +2288,43 @@ func (s *BrowserbaseService) executeRobustType(ctx context.Context, selector str
 
 		// Strategy 5: Verify the value was entered
 		time.Sleep(300 * time.Millisecond)
+
+		// DUPLICATION GUARD: Read the actual field value and check for "ValueValue" pattern
+		var actualFieldVal string
+		s.getFieldValue(ctx, selector, &actualFieldVal)
+		if len(value) > 2 && len(actualFieldVal) > 0 {
+			duplicatedValue := strings.ToLower(value + value)
+			actualLower := strings.ToLower(actualFieldVal)
+			if strings.Contains(actualLower, duplicatedValue) {
+				fmt.Printf("  ⚠️ DUPLICATION DETECTED: field has %q (expected %q) — clearing and retyping\n", actualFieldVal, value)
+				// Clear using native setter on the inner input
+				clearDupJS := fmt.Sprintf(`(function(){
+					let el = document.querySelector(%q);
+					if (!el) return false;
+					if (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA' && el.tagName !== 'SELECT') {
+						let inner = el.querySelector('input:not([type="hidden"]), textarea, select');
+						if (inner) el = inner;
+					}
+					const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+					setter.call(el, '');
+					el.dispatchEvent(new Event('input', { bubbles: true }));
+					el.dispatchEvent(new Event('change', { bubbles: true }));
+					return true;
+				})()`, selector)
+				var dupCleared bool
+				chromedp.Run(ctx, chromedp.Evaluate(clearDupJS, &dupCleared))
+				time.Sleep(500 * time.Millisecond)
+				// Retype using JS strategy
+				retypeErr := s.typeWithAutocompleteSupport(ctx, selector, value)
+				if retypeErr == nil {
+					fmt.Printf("  ✓ Duplication fixed — retyped successfully\n")
+					return nil
+				}
+				lastErr = fmt.Errorf("duplication fix failed: %w", retypeErr)
+				continue
+			}
+		}
+
 		verified, err := s.verifyInputValue(ctx, selector, value)
 		if err != nil || !verified {
 			// For search/autocomplete fields, the element may disappear after typing
@@ -2199,23 +2451,48 @@ func (s *BrowserbaseService) clearInputField(ctx context.Context, selector strin
 			
 			if (!el) return false;
 			
-			// If container, find the actual input
+			// Strategy 1: If container, find inner input
 			if (!(el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT")) {
-				el = el.querySelector("input, textarea, select") || el;
+				let inner = el.querySelector("input:not([type='hidden']), textarea, select");
+				if (inner) el = inner;
+			}
+			
+			// Strategy 2: React portal — check document.activeElement
+			if (!(el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT")) {
+				const ae = document.activeElement;
+				if (ae && (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA")) {
+					el = ae;
+				}
+			}
+			
+			// Strategy 3: Page-wide search for visible input near the container
+			if (!(el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT")) {
+				const origEl = document.querySelector(selector);
+				if (origEl) {
+					const cr = origEl.getBoundingClientRect();
+					const allInputs = document.querySelectorAll('input:not([type="hidden"]), textarea');
+					for (const inp of allInputs) {
+						const r = inp.getBoundingClientRect();
+						if (r.width > 0 && r.height > 0 && Math.abs(r.top - cr.top) < 300) {
+							el = inp;
+							break;
+						}
+					}
+				}
 			}
 			
 			// Multiple clearing strategies
 			if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT') {
-				// Save old value
-				const oldValue = el.value;
+				// Use correct native setter based on element type
+				const protoName = el.tagName === 'TEXTAREA' ? 'HTMLTextAreaElement' : 'HTMLInputElement';
 				
 				// Clear using multiple methods
 				el.value = '';
 				el.setAttribute('value', '');
 				
-				// Standard Clear fallback (Native value setter for Angular/React)
+				// Native value setter for Angular/React
 				try {
-					const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+					const nativeSetter = Object.getOwnPropertyDescriptor(window[protoName].prototype, 'value').set;
 					nativeSetter.call(el, '');
 				} catch(e) {}
 				
@@ -2238,38 +2515,50 @@ func (s *BrowserbaseService) clearInputField(ctx context.Context, selector strin
 
 // typeWithAutocompleteSupport types text with support for autocomplete/search fields
 func (s *BrowserbaseService) typeWithAutocompleteSupport(ctx context.Context, selector string, value string) error {
-	// Resolve the true input selector: if the selector targets a container div,
-	// SendKeys will fail or type into the wrong element. We must target the inner <input>.
-	// This is critical for Air Canada's location fields where the AI selects the container
-	// e.g. "[id*='flightsOriginLocation'][id*='LocationContainer']" (a div), not the inner input.
-	resolvedSelector := selector
-	resolveJS := fmt.Sprintf(`(function(){
+	// STEP A: If the selector targets a container (not an input), click it first
+	// to ensure the search overlay/portal is open and the input is rendered.
+	// This is critical for Air Canada's location fields where clicking the container
+	// triggers React to render a search input (possibly in a portal).
+	// IMPORTANT: Use chromedp's real mouse click (not JS el.click()) because React
+	// event handlers may only fire on synthetic events dispatched at the correct coordinates.
+	isContainerJS := fmt.Sprintf(`(function(){
 		let el = document.querySelector(%q);
-		if (!el) return null;
-		// If container, unwrap to the actual input
-		if (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA' && el.tagName !== 'SELECT') {
-			let inner = el.querySelector('input:not([type="hidden"]), textarea');
-			if (inner) return '[data-unwrapped-input]'; // signal to use JS path
+		if (!el) return JSON.stringify({found: false});
+		if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT') {
+			return JSON.stringify({found: true, isInput: true, tag: el.tagName});
 		}
-		return null;
+		const r = el.getBoundingClientRect();
+		return JSON.stringify({found: true, isInput: false, tag: el.tagName, x: r.x + r.width/2, y: r.y + r.height/2});
 	})()`, selector)
-	var unwrapSignal *string
-	chromedp.Run(ctx, chromedp.Evaluate(resolveJS, &unwrapSignal))
+	var isContainerJSON string
+	chromedp.Run(ctx, chromedp.Evaluate(isContainerJS, &isContainerJSON))
 
-	if unwrapSignal == nil {
-		// Strategy 1: Selector is already a direct input — use chromedp SendKeys
-		err := chromedp.Run(ctx, chromedp.SendKeys(resolvedSelector, value, chromedp.ByQuery))
-		if err != nil {
-			err = chromedp.Run(ctx, chromedp.SendKeys(resolvedSelector, value, chromedp.BySearch))
-		}
-		if err == nil {
-			return nil
-		}
+	var containerInfo struct {
+		Found   bool    `json:"found"`
+		IsInput bool    `json:"isInput"`
+		Tag     string  `json:"tag"`
+		X       float64 `json:"x"`
+		Y       float64 `json:"y"`
+	}
+	json.Unmarshal([]byte(isContainerJSON), &containerInfo)
+
+	if !containerInfo.Found {
+		return fmt.Errorf("element not found: %s", selector)
 	}
 
-	// Strategy 2: JavaScript typing with container unwrapping.
-	// Used when selector is a container div (e.g. Air Canada location fields).
-	// Finds the inner <input>, focuses it, then types char-by-char to trigger autocomplete.
+	if !containerInfo.IsInput {
+		// Container element — use a real chromedp mouse click at center coordinates
+		// This triggers React's synthetic event system properly (JS el.click() often doesn't)
+		fmt.Printf("  📦 Clicking container <%s> at (%.0f, %.0f) to open search overlay...\n",
+			containerInfo.Tag, containerInfo.X, containerInfo.Y)
+		chromedp.Run(ctx, chromedp.MouseClickXY(containerInfo.X, containerInfo.Y))
+		// Wait for React to render the portal input
+		time.Sleep(800 * time.Millisecond)
+	}
+
+	// STEP B: JavaScript typing with container unwrapping.
+	// Finds the inner <input> (activeElement > inner > page-wide), focuses it,
+	// clears it, then types char-by-char to trigger autocomplete.
 	typeJS := fmt.Sprintf(`
 		(function() {
 			const selector = %q;
@@ -2287,24 +2576,164 @@ func (s *BrowserbaseService) typeWithAutocompleteSupport(ctx context.Context, se
 			
 			if (!el) return { success: false, error: 'Element not found' };
 			
-			// Unwrap container to inner input — critical for React autocomplete fields
-			if (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA' && el.tagName !== 'SELECT') {
-				let inner = el.querySelector('input:not([type="hidden"]), textarea');
-				if (inner) el = inner;
+			const origContainer = el;
+
+			// Helper: check if an input is a valid text input (not checkbox/radio/toggle/hidden)
+			function isTextInput(inp) {
+				if (!inp || (inp.tagName !== 'INPUT' && inp.tagName !== 'TEXTAREA')) return false;
+				const t = (inp.type || '').toLowerCase();
+				if (t === 'checkbox' || t === 'radio' || t === 'hidden') return false;
+				const iid = (inp.id || '').toLowerCase();
+				if (iid.includes('toggle') || iid.includes('checkbox')) return false;
+				const r = inp.getBoundingClientRect();
+				return r.width > 0 && r.height > 0;
 			}
 
-			// Focus the actual input (focus only — do NOT click, as clicking re-triggers
-			// autocomplete and may re-populate the field, causing "TorontoToronto" duplication)
+			// Helper: check if the selector targets a location/search field
+			const selectorLower = selector.toLowerCase();
+			const isLocationField = selectorLower.includes('location') ||
+				selectorLower.includes('origin') || selectorLower.includes('destination') ||
+				selectorLower.includes('departing') || selectorLower.includes('arriving');
+
+			// Unwrap container to inner input — critical for React autocomplete fields
+			if (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA' && el.tagName !== 'SELECT') {
+				let found = false;
+
+				// Strategy 0 (HIGHEST PRIORITY for location fields): Find the search overlay input
+				// After clicking a location container, the site renders a search input in a portal/overlay.
+				// Look for inputs with location-search characteristics BEFORE trusting activeElement.
+				if (isLocationField && !found) {
+					// Look for known Air Canada search input patterns
+					const searchSelectors = [
+						'input[id*="AutoSearch"]',
+						'input[role="searchbox"]',
+						'input[aria-label*="city"]',
+						'input[aria-label*="airport"]',
+						'input[aria-label*="City"]',
+						'input[aria-label*="Airport"]',
+						'input[placeholder*="city"]',
+						'input[placeholder*="airport"]',
+						'input[placeholder*="Enter the"]',
+						'input[placeholder*="enter the"]',
+						'input[id*="searchFormField"]',
+						'input[class*="search"][type="text"]',
+						'input[class*="Search"][type="text"]'
+					];
+					for (const ss of searchSelectors) {
+						const candidates = document.querySelectorAll(ss);
+						for (const c of candidates) {
+							if (isTextInput(c)) {
+								el = c;
+								found = true;
+								break;
+							}
+						}
+						if (found) break;
+					}
+				}
+
+				// Strategy 1: Check document.activeElement (but FILTER out non-text inputs)
+				// We just clicked the container (STEP A above), so React may have
+				// focused the search input. But we must validate it's actually a text
+				// input and not a checkbox/toggle that happened to retain focus.
+				if (!found) {
+					const active = document.activeElement;
+					if (active && active !== el && active !== document.body && isTextInput(active)) {
+						// Extra validation for location fields: reject if input looks unrelated
+						if (isLocationField) {
+							const aid = (active.id || '').toLowerCase();
+							const aph = (active.placeholder || '').toLowerCase();
+							const aal = (active.getAttribute('aria-label') || '').toLowerCase();
+							const isSearchRelated = aid.includes('search') || aid.includes('location') ||
+								aid.includes('origin') || aid.includes('destination') ||
+								aph.includes('city') || aph.includes('airport') || aph.includes('enter') ||
+								aal.includes('city') || aal.includes('airport') || aal.includes('departing') ||
+								aal.includes('arriving') || active.role === 'searchbox';
+							if (isSearchRelated) {
+								el = active;
+								found = true;
+							}
+							// else: activeElement is unrelated (e.g., trip type toggle), skip it
+						} else {
+							el = active;
+							found = true;
+						}
+					}
+				}
+
+				// Strategy 2: Look inside the container for a visible text input
+				if (!found) {
+					let inner = el.querySelector('input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]), textarea');
+					if (inner && isTextInput(inner)) {
+						el = inner;
+						found = true;
+					}
+				}
+
+				// Strategy 3: Search page-wide for visible text inputs near the container
+				// (React portals render inputs outside the container's DOM subtree)
+				if (!found) {
+					const containerRect = el.getBoundingClientRect();
+					const allInputs = document.querySelectorAll('input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"])');
+					let bestInp = null;
+					let bestDist = 999;
+					for (const inp of allInputs) {
+						if (!isTextInput(inp)) continue;
+						const r = inp.getBoundingClientRect();
+						const dist = Math.abs(r.top - containerRect.top);
+						if (dist < 300 && dist < bestDist) {
+							bestInp = inp;
+							bestDist = dist;
+						}
+					}
+					if (bestInp) {
+						el = bestInp;
+						found = true;
+					}
+				}
+
+				// Strategy 4 (last resort): Re-check activeElement (even non-search inputs)
+				if (!found) {
+					const a = document.activeElement;
+					if (a && a !== origContainer && a !== document.body && isTextInput(a)) {
+						el = a;
+						found = true;
+					}
+				}
+				if (!found) {
+					return { success: false, error: 'No input found after all strategies (tag: ' + el.tagName + ', isLocation: ' + isLocationField + ')' };
+				}
+			}
+
+			// Additional check: if we ended up with a non-text input, reject it
+			if (el.tagName === 'INPUT') {
+				const t = (el.type || '').toLowerCase();
+				if (t === 'checkbox' || t === 'radio') {
+					return { success: false, error: 'Resolved to wrong input type: ' + t + ' id=' + el.id };
+				}
+			}
+
+			// Focus the actual input
 			el.focus();
 
+			// Helper: get the correct native value setter based on element type
+			function getNativeSetter(element) {
+				if (element.tagName === 'INPUT') {
+					const desc = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
+					return desc && desc.set ? desc.set : null;
+				} else if (element.tagName === 'TEXTAREA') {
+					const desc = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value');
+					return desc && desc.set ? desc.set : null;
+				}
+				return null;
+			}
+
 			// Defensive clear: ensure the field is empty before typing.
-			// The caller (executeRobustType) already clears, but autocomplete fields
-			// can re-populate on focus. This is the last line of defense.
 			if (el.value && el.value.length > 0) {
 				try {
-					const clearSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
-					if (clearSetter && clearSetter.set) {
-						clearSetter.set.call(el, '');
+					const clearSetter = getNativeSetter(el);
+					if (clearSetter) {
+						clearSetter.call(el, '');
 					} else {
 						el.value = '';
 					}
@@ -2314,15 +2743,13 @@ func (s *BrowserbaseService) typeWithAutocompleteSupport(ctx context.Context, se
 			}
 
 			// Type character by character for autocomplete support
-			// Use absolute value setting (value.substring(0, i+1)) instead of appending
-			// (el.value + char) to prevent duplication if the field wasn't fully cleared.
 			for (let i = 0; i < value.length; i++) {
 				const char = value[i];
 				const expectedValue = value.substring(0, i + 1);
 				// Use native setter to bypass React's synthetic event shield per character
-				const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
-				if (nativeSetter && nativeSetter.set) {
-					nativeSetter.set.call(el, expectedValue);
+				const nativeSetter = getNativeSetter(el);
+				if (nativeSetter) {
+					nativeSetter.call(el, expectedValue);
 				} else {
 					el.value = expectedValue;
 				}
@@ -2334,7 +2761,7 @@ func (s *BrowserbaseService) typeWithAutocompleteSupport(ctx context.Context, se
 				el.dispatchEvent(new KeyboardEvent('keyup', { key: char, bubbles: true }));
 			}
 			
-			return { success: true, value: el.value, tag: el.tagName };
+			return { success: true, value: el.value, tag: el.tagName, id: el.id || '', className: (el.className || '').toString().substring(0, 80) };
 		})()
 	`, selector, value)
 
@@ -2344,6 +2771,10 @@ func (s *BrowserbaseService) typeWithAutocompleteSupport(ctx context.Context, se
 	}
 
 	if success, ok := result["success"].(bool); ok && success {
+		tag, _ := result["tag"].(string)
+		id, _ := result["id"].(string)
+		className, _ := result["className"].(string)
+		fmt.Printf("  🎯 Typed into: <%s id=%q class=%q> value=%q\n", tag, id, className, result["value"])
 		return nil
 	}
 
@@ -2359,31 +2790,53 @@ func (s *BrowserbaseService) verifyInputValue(ctx context.Context, selector stri
 	verifyJS := fmt.Sprintf(`
 		(function() {
 			const selector = %q;
-			let el = null;
+			const expected = %q;
 			
+			// Strategy 1: Find element by selector
+			let el = null;
 			if (selector.startsWith('//')) {
 				try {
 					const result = document.evaluate(selector, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null);
 					el = result.singleNodeValue;
-				} catch(e) { return { verified: false, error: 'XPath error' }; }
+				} catch(e) { /* ignore */ }
 			} else {
 				el = document.querySelector(selector);
 			}
 			
-			if (!el) return { verified: false, error: 'Element not found' };
-			
-			// If container, find the actual input
-			if (!(el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT")) {
-				el = el.querySelector("input, textarea, select") || el;
+			// Strategy 2: If container, find inner input
+			if (el && !(el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT")) {
+				let inner = el.querySelector("input:not([type='hidden']), textarea, select");
+				if (inner) el = inner;
 			}
 			
+			// Strategy 3: If still not an input (React portal case), check document.activeElement
+			if (!el || !(el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT")) {
+				const ae = document.activeElement;
+				if (ae && (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA")) {
+					el = ae;
+				}
+			}
+			
+			// Strategy 4: Search page-wide for any visible input containing the expected value
+			if (!el || !(el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT")) {
+				const allInputs = document.querySelectorAll('input:not([type="hidden"]), textarea');
+				for (const inp of allInputs) {
+					const r = inp.getBoundingClientRect();
+					if (r.width > 0 && r.height > 0 && inp.value && inp.value.toLowerCase().includes(expected.toLowerCase())) {
+						el = inp;
+						break;
+					}
+				}
+			}
+			
+			if (!el) return { verified: false, error: 'No input element found (container or page-wide)' };
+			
 			const actualValue = el.value || el.textContent || '';
-			const expected = %q;
 			
 			const contentMatches = actualValue.toLowerCase().includes(expected.toLowerCase()) ||
 							expected.toLowerCase().includes(actualValue.toLowerCase());
 			
-			// DUPLICATION DETECTION: If field contains the expected value twice, it's a failure (retry without clear)
+			// DUPLICATION DETECTION: If field contains the expected value twice, it's a failure
 			if (expected.length > 2 && actualValue.toLowerCase().includes(expected.toLowerCase() + expected.toLowerCase())) {
 				return { verified: false, error: 'Duplicated value detected (field not cleared properly)' };
 			}
@@ -2407,7 +2860,8 @@ func (s *BrowserbaseService) verifyInputValue(ctx context.Context, selector stri
 				verified: verified,
 				actual: actualValue,
 				expected: expected,
-				dropdownVisible: dropdownVisible
+				dropdownVisible: dropdownVisible,
+				source: el.tagName + (el.id ? '#' + el.id : '')
 			};
 		})()
 	`, selector, expectedValue)
@@ -2486,18 +2940,31 @@ func (s *BrowserbaseService) ExecuteTestCase(ctx context.Context, testCase *mode
 	if err != nil {
 		return nil, fmt.Errorf("failed to create browser session: %w", err)
 	}
-	// Note: We don't stop the session here anymore - let the user stop it via the UI
-	// The session will be stored and can be stopped later via StopSession API
+
+	// Ensure browser is closed even if there's a panic or early return
+	defer func() {
+		if session != nil && session.ID != "" {
+			fmt.Printf("Cleaning up browser session after test case: %s\n", session.ID)
+			s.StopSession(session.ID)
+		}
+	}()
+
+	// Watch for context cancellation (e.g. user clicked Stop) and kill browser immediately
+	go func() {
+		<-ctx.Done()
+		fmt.Println("\n🛑 Context cancelled in ExecuteTestCase — forcefully closing browser session")
+		if session != nil && session.ChromeCancel != nil {
+			session.ChromeCancel()
+		}
+	}()
 
 	// Verify session has ChromeCtx
 	if session.ChromeCtx == nil {
-		s.StopSession(session.ID)
 		return nil, fmt.Errorf("session ChromeCtx is nil after creation (ID: %s, IsLocal: %v)", session.ID, session.IsLocal)
 	}
 
 	// Connect chromedp (no-op for local sessions, but good for validation)
 	if err := s.ConnectToSession(ctx, session); err != nil {
-		s.StopSession(session.ID)
 		return nil, fmt.Errorf("failed to connect to browser: %w", err)
 	}
 
@@ -2524,6 +2991,13 @@ func (s *BrowserbaseService) ExecuteTestCase(ctx context.Context, testCase *mode
 	selfHealingEnabled := s.aiService != nil
 
 	for i, step := range steps {
+		// Check if context was cancelled (user clicked Stop)
+		if ctx.Err() != nil {
+			fmt.Printf("🛑 Test execution cancelled at step %d/%d\n", i+1, len(steps))
+			status = "cancelled"
+			break
+		}
+
 		stepResult := map[string]interface{}{
 			"step_number": i + 1,
 			"description": step.Description,
@@ -2604,11 +3078,8 @@ func (s *BrowserbaseService) ExecuteTestCase(ctx context.Context, testCase *mode
 
 	durationMs := time.Since(startedAt).Milliseconds()
 
-	// Auto-stop session after a delay to allow viewing (30 seconds)
-	go func() {
-		time.Sleep(30 * time.Second)
-		s.StopSession(session.ID)
-	}()
+	// Stop browser session immediately — the test is done
+	s.StopSession(session.ID)
 
 	return &TestCaseResult{
 		Status:      status,
@@ -2918,15 +3389,33 @@ func (s *BrowserbaseService) getFieldValue(ctx context.Context, selector string,
 		}
 		
 		// If it's a container, prioritize the inner input's value
-		let inner = el.querySelector("input, textarea, select");
+		let inner = el.querySelector("input:not([type='hidden']), textarea, select");
 		if (inner) {
 			return inner.value || "";
 		}
 		
+		// React portal case: input rendered outside container.
+		// Check document.activeElement first (most likely the input we just typed into).
+		const ae = document.activeElement;
+		if (ae && (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA") && ae.value) {
+			return ae.value;
+		}
+		
+		// Page-wide search: find any visible input with non-empty value near the container
+		const containerRect = el.getBoundingClientRect();
+		const allInputs = document.querySelectorAll('input:not([type="hidden"]), textarea');
+		for (const inp of allInputs) {
+			const r = inp.getBoundingClientRect();
+			if (r.width > 0 && r.height > 0 && inp.value) {
+				// Check if this input is reasonably close to the container (within 300px vertically)
+				if (Math.abs(r.top - containerRect.top) < 300) {
+					return inp.value;
+				}
+			}
+		}
+		
 		// Fallback for non-input elements, but be careful with placeholders
-		// If it's a known Air Canada container, innerText often contains the label
 		const text = el.innerText || "";
-		// If the text matches common placeholders, treat as empty
 		const lowerText = text.toLowerCase();
 		if (lowerText.includes("departing from") || lowerText.includes("arriving in") || lowerText.includes("select") || lowerText.includes("enter the city")) {
 			return "";
@@ -2950,4 +3439,1200 @@ func shouldSkipCometLookup(selector string) bool {
 		}
 	}
 	return false
+}
+
+// extractOptionText extracts the option name from a "Select X" / "Choose X" / "Pick X" target.
+// Returns empty string if the target doesn't look like a dropdown option selection.
+// Excludes autocomplete suggestion clicks (e.g., "Select Toronto suggestion").
+// Strips common suffixes like "trip type", "option", "from the dropdown".
+func extractOptionText(target, description string) string {
+	for _, src := range []string{target, description} {
+		srcLower := strings.ToLower(src)
+		for _, prefix := range []string{"select ", "choose ", "pick "} {
+			if strings.HasPrefix(srcLower, prefix) {
+				text := strings.TrimSpace(src[len(prefix):])
+				if text == "" {
+					continue
+				}
+				// Exclude autocomplete/search suggestion clicks — these are NOT dropdown options
+				textLower := strings.ToLower(text)
+				skipKeywords := []string{"suggestion", "result", "search", "autocomplete", "location", "airport", "city", "option from"}
+				isAutocompleteSuggestion := false
+				for _, kw := range skipKeywords {
+					if strings.Contains(textLower, kw) {
+						isAutocompleteSuggestion = true
+						break
+					}
+				}
+				if isAutocompleteSuggestion {
+					continue
+				}
+
+				// Strip common suffixes that are NOT part of the actual option text
+				suffixesToStrip := []string{
+					" from the dropdown", " from dropdown", " from the trip type dropdown",
+					" from the menu", " from menu",
+					" trip type", " option", " item", " value", " choice",
+					" type", " menu", " dropdown",
+				}
+				cleanText := text
+				cleanTextLower := strings.ToLower(cleanText)
+				for _, suffix := range suffixesToStrip {
+					if strings.HasSuffix(cleanTextLower, suffix) {
+						cleanText = strings.TrimSpace(cleanText[:len(cleanText)-len(suffix)])
+						cleanTextLower = strings.ToLower(cleanText)
+					}
+				}
+				if cleanText != "" {
+					return cleanText
+				}
+				return text
+			}
+		}
+	}
+	return ""
+}
+
+// selfHealOptionClick verifies a dropdown option was actually selected and self-heals if not.
+// This handles the case where Comet ID resolves to the dropdown trigger button instead of
+// the actual dropdown option (e.g., "Select One-way" clicking the "Round-trip" trigger).
+func (s *BrowserbaseService) selfHealOptionClick(ctx context.Context, optionText string) error {
+	// Phase 1: Try to find and click the option in any visible dropdown/listbox
+	healJS := fmt.Sprintf(`(function() {
+		const optLower = %q.toLowerCase().trim();
+		const sels = [
+			'[role="option"]', '[role="listbox"] li', '[role="listbox"] button',
+			'[role="menu"] li', '[role="menu"] button', '[role="menuitem"]',
+			'[class*="dropdown-menu"] li', '[class*="dropdown-menu"] button',
+			'[class*="dropdown"] [class*="option"]', '[class*="dropdown"] [class*="item"]',
+			'li[class*="trip"]', 'button[class*="trip"]'
+		];
+		for (const sel of sels) {
+			try {
+				for (const item of document.querySelectorAll(sel)) {
+					const r = item.getBoundingClientRect();
+					if (r.width === 0 || r.height === 0) continue;
+					if (item.textContent.trim().toLowerCase().includes(optLower)) {
+						item.click();
+						return 'healed:' + item.textContent.trim();
+					}
+				}
+			} catch(e) {}
+		}
+		// Fallback: Walk text nodes for exact match
+		const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, null);
+		let node, best = null, bestLen = Infinity;
+		while (node = walker.nextNode()) {
+			const t = node.textContent.trim();
+			if (t.toLowerCase() === optLower && t.length < bestLen) {
+				const el = node.parentElement;
+				if (!el) continue;
+				const r = el.getBoundingClientRect();
+				if (r.width > 0 && r.height > 0) { best = el; bestLen = t.length; }
+			}
+		}
+		if (best) { best.click(); return 'healed-text:' + best.textContent.trim(); }
+		return 'not-found';
+	})()`, optionText)
+
+	var result string
+	if err := chromedp.Run(ctx, chromedp.Evaluate(healJS, &result)); err != nil {
+		return fmt.Errorf("self-heal JS error: %w", err)
+	}
+
+	if strings.HasPrefix(result, "healed") {
+		fmt.Printf("🩹 Self-healed option click: %s\n", result)
+		time.Sleep(300 * time.Millisecond)
+		return nil
+	}
+
+	// Phase 2: Option not visible in dropdown. Check if it's already selected (trigger text).
+	checkJS := fmt.Sprintf(`(function() {
+		const optLower = %q.toLowerCase().trim();
+		const trigSels = [
+			'[class*="trip-type"] [class*="content"]', '[class*="tripType"] [class*="content"]',
+			'[id*="trip-selector"] [class*="content"]', '[id*="trip-selector"] span',
+			'[aria-haspopup="listbox"]', '[class*="selected"]'
+		];
+		for (const sel of trigSels) {
+			try {
+				for (const el of document.querySelectorAll(sel)) {
+					const text = el.textContent.trim().toLowerCase();
+					if (text.includes(optLower)) return 'selected';
+				}
+			} catch(e) {}
+		}
+		return 'not-selected';
+	})()`, optionText)
+
+	var checkResult string
+	if err := chromedp.Run(ctx, chromedp.Evaluate(checkJS, &checkResult)); err == nil && checkResult == "selected" {
+		fmt.Printf("✓ Option '%s' already selected in trigger\n", optionText)
+		return nil
+	}
+
+	// Phase 3: Option not visible AND not in trigger — dropdown likely closed after wrong click.
+	// Try to reopen the dropdown and click the correct option.
+	fmt.Printf("⚠️ '%s' not selected — reopening dropdown to self-heal\n", optionText)
+
+	reopenJS := `(function() {
+		const sels = ['[aria-haspopup="listbox"]', '[id*="trip-selector"] button',
+			'[class*="trip-type"] button', '[class*="tripType"] button'];
+		for (const sel of sels) {
+			try {
+				const btn = document.querySelector(sel);
+				if (!btn) continue;
+				const r = btn.getBoundingClientRect();
+				if (r.width > 0 && r.height > 0) { btn.click(); return true; }
+			} catch(e) {}
+		}
+		return false;
+	})()`
+
+	var reopened bool
+	chromedp.Run(ctx, chromedp.Evaluate(reopenJS, &reopened))
+	if !reopened {
+		// No dropdown trigger found — this might not be a dropdown selection at all.
+		// Don't fail — let the normal flow handle it.
+		fmt.Printf("⚠️ No dropdown trigger found — skipping self-heal (not a dropdown action)\n")
+		return nil
+	}
+
+	time.Sleep(500 * time.Millisecond)
+
+	// Retry clicking the option in the now-open dropdown
+	var retryResult string
+	if err := chromedp.Run(ctx, chromedp.Evaluate(healJS, &retryResult)); err == nil && strings.HasPrefix(retryResult, "healed") {
+		fmt.Printf("🩹 Self-healed after reopen: %s\n", retryResult)
+		time.Sleep(300 * time.Millisecond)
+		return nil
+	}
+
+	return fmt.Errorf("could not select '%s' — not found in dropdown after reopening", optionText)
+}
+
+// SetDatepickerDate opens a datepicker linked to fieldSelector and selects targetDate.
+// It assumes clicking fieldSelector opens an ARIA-style calendar with role="grid".
+// This is generic: it relies on ARIA grid patterns and data-date/aria-label/innerText.
+func (s *BrowserbaseService) SetDatepickerDate(
+	ctx context.Context,
+	fieldSelector string,
+	selectorOption func(*chromedp.Selector),
+	target time.Time,
+) error {
+	year, month, day := target.Date()
+	fmt.Printf("📅 SetDatepickerDate: field=%s target=%04d-%02d-%02d\n", fieldSelector, year, int(month), day)
+
+	// 1) Click the field/trigger to open the calendar
+	// First, try a targeted JS approach to find and click the actual interactive date trigger
+	openCalendarJS := `(function() {
+		// Debug: log what elements exist around travel dates
+		var debugInfo = [];
+		var allDateEls = document.querySelectorAll('[id*="travelDates"], [id*="travel-dates"], [id*="departureDate"], [class*="travel-date"]');
+		for (var el of allDateEls) {
+			var r = el.getBoundingClientRect();
+			debugInfo.push(el.tagName + '#' + el.id + '.' + (el.className||'').substring(0,40) + ' rect:' + Math.round(r.width) + 'x' + Math.round(r.height));
+		}
+		console.log('📅 Date elements found:', debugInfo.join(' | '));
+
+		// Strategy 1: Find a BUTTON or INPUT inside travelDates containers (click the interactive child, not the DIV)
+		var containers = document.querySelectorAll('[id*="bkmg"][id*="travelDates"], [id*="travelDates"]');
+		for (var container of containers) {
+			// Try clicking inner button/input/a first
+			var inner = container.querySelector('button, input, a, [role="button"], [tabindex="0"]');
+			if (inner) {
+				var r = inner.getBoundingClientRect();
+				if (r.width > 0 && r.height > 0) {
+					inner.click();
+					return 'clicked-inner:' + inner.tagName + '#' + inner.id + ' inside ' + container.id;
+				}
+			}
+			// If no inner interactive element, click the container itself but use dispatchEvent
+			var r = container.getBoundingClientRect();
+			if (r.width > 0 && r.height > 0) {
+				container.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true}));
+				return 'clicked-container-dispatch:' + container.tagName + '#' + container.id;
+			}
+		}
+
+		// Strategy 2: Find button/interactive element containing "Travel dates" text
+		var texts = ['Travel dates', 'Departure date', 'Select date'];
+		var candidates = document.querySelectorAll('button, [role="button"], a, input, [tabindex="0"], [tabindex="-1"]');
+		for (var txt of texts) {
+			for (var el of candidates) {
+				var content = (el.textContent || el.getAttribute('aria-label') || el.getAttribute('placeholder') || '').trim();
+				if (content.toLowerCase().includes(txt.toLowerCase())) {
+					var r = el.getBoundingClientRect();
+					if (r.width > 0 && r.height > 0 && r.top > 100) {
+						el.click();
+						return 'clicked-text:' + txt + ' tag=' + el.tagName + '#' + el.id;
+					}
+				}
+			}
+		}
+
+		// Strategy 3: Click ANY visible element whose text content is exactly "Travel dates"
+		var allEls = document.querySelectorAll('*');
+		for (var el of allEls) {
+			var directText = '';
+			for (var child of el.childNodes) {
+				if (child.nodeType === 3) directText += child.textContent;
+			}
+			directText = directText.trim();
+			if (directText === 'Travel dates' || directText === 'Departure date') {
+				var clickEl = el.closest('button, a, [role="button"]') || el;
+				var r = clickEl.getBoundingClientRect();
+				if (r.width > 0 && r.height > 0 && r.top > 100) {
+					clickEl.click();
+					return 'clicked-direct-text:' + directText + ' tag=' + clickEl.tagName;
+				}
+			}
+		}
+
+		return 'not-found:debug=' + debugInfo.join('|');
+	})()`
+
+	var jsOpenResult string
+	err := chromedp.Run(ctx, chromedp.Evaluate(openCalendarJS, &jsOpenResult))
+	if err != nil || jsOpenResult == "not-found" {
+		// Try the provided selector with robust click
+		fmt.Printf("📅 JS calendar open failed (%s), trying robust click on '%s'\n", jsOpenResult, fieldSelector)
+		err = s.executeRobustClick(ctx, fieldSelector, "Open datepicker", "left")
+		if err != nil {
+			fmt.Printf("📅 Primary selector '%s' failed, trying additional fallbacks...\n", fieldSelector)
+			fallbackSelectors := []string{
+				"[id*='travelDates']",
+				"[id*='travel-dates']",
+				"[id*='departureDate']",
+				"[aria-label*='Travel dates']",
+				"[aria-label*='Departure']",
+			}
+			opened := false
+			for _, sel := range fallbackSelectors {
+				if err2 := s.executeRobustClick(ctx, sel, "Open datepicker (fallback)", "left"); err2 == nil {
+					fmt.Printf("📅 Fallback selector '%s' worked!\n", sel)
+					opened = true
+					break
+				}
+			}
+			if !opened {
+				return fmt.Errorf("open datepicker: %w", err)
+			}
+		}
+	} else {
+		fmt.Printf("📅 Calendar opened via JS: %s\n", jsOpenResult)
+	}
+	time.Sleep(800 * time.Millisecond)
+
+	// 2) Wait for a calendar to appear (grid-based or any calendar widget)
+	checkGridJS := `
+	  (function() {
+	    // Check for ARIA grid-based calendars
+	    var grids = document.querySelectorAll('[role="grid"], table[role="grid"]');
+	    for (var g of grids) {
+	      var rect = g.getBoundingClientRect();
+	      if (rect.width > 0 && rect.height > 0) return 'grid';
+	    }
+	    // Check for Air Canada specific calendar containers
+	    var acCal = document.querySelectorAll('[class*="calendar"], [class*="datepicker"], [class*="date-picker"], [id*="calendar"]');
+	    for (var c of acCal) {
+	      var rect = c.getBoundingClientRect();
+	      if (rect.width > 50 && rect.height > 50) return 'calendar-class';
+	    }
+	    // Check for any month/year headers (common in date pickers)
+	    var headers = document.querySelectorAll('[class*="month"], [class*="Month"], [aria-label*="month"]');
+	    for (var h of headers) {
+	      var rect = h.getBoundingClientRect();
+	      if (rect.width > 0 && rect.height > 0) return 'month-header';
+	    }
+	    // Check for day cells
+	    var days = document.querySelectorAll('[data-date], [aria-label*="February"], [aria-label*="March"], [role="gridcell"]');
+	    if (days.length > 5) return 'day-cells';
+	    return false;
+	  })();
+	`
+	var gridResult interface{}
+	var gridVisible bool
+	for attempt := 0; attempt < 15; attempt++ {
+		if err := chromedp.Run(ctx, chromedp.Evaluate(checkGridJS, &gridResult)); err == nil {
+			// gridResult is either false (bool) or a string describing what was found
+			switch v := gridResult.(type) {
+			case string:
+				if v != "" {
+					gridVisible = true
+					fmt.Printf("📅 Calendar detected: %s (attempt %d)\n", v, attempt+1)
+				}
+			case bool:
+				gridVisible = v
+			}
+			if gridVisible {
+				break
+			}
+		}
+		time.Sleep(400 * time.Millisecond)
+	}
+	if !gridVisible {
+		return fmt.Errorf("datepicker grid not visible after clicking field")
+	}
+	fmt.Printf("📅 Calendar grid detected\n")
+
+	// 2b) EARLY day selection: Try to click the target day directly BEFORE month navigation.
+	//     This handles multi-month calendars (like Air Canada) where the target month may
+	//     already be visible alongside the current month.
+	earlyPickJS := fmt.Sprintf(`
+	  (function() {
+	    const targetYear = %d;
+	    const targetMonth = %d;
+	    const targetDay = %d;
+
+	    const monthNames = ['January','February','March','April','May','June',
+	      'July','August','September','October','November','December'];
+
+	    // Determine which month a grid/table represents from its header
+	    function getGridMonth(g) {
+	      // aria-labelledby
+	      const lblby = g.getAttribute('aria-labelledby');
+	      if (lblby) {
+	        const text = lblby.split(/\s+/).map(id => {
+	          const el = document.getElementById(id);
+	          return el ? el.textContent.trim() : '';
+	        }).join(' ');
+	        for (let i = 0; i < monthNames.length; i++) {
+	          if (text.includes(monthNames[i])) {
+	            const ym = text.match(/\b(20\d{2})\b/);
+	            if (ym) return { y: parseInt(ym[1]), m: i + 1 };
+	          }
+	        }
+	      }
+	      // aria-label on the grid itself
+	      const gLabel = g.getAttribute('aria-label') || '';
+	      for (let i = 0; i < monthNames.length; i++) {
+	        if (gLabel.includes(monthNames[i])) {
+	          const ym = gLabel.match(/\b(20\d{2})\b/);
+	          if (ym) return { y: parseInt(ym[1]), m: i + 1 };
+	        }
+	      }
+	      // caption element
+	      const cap = g.querySelector('caption');
+	      if (cap) {
+	        const ct = cap.textContent;
+	        for (let i = 0; i < monthNames.length; i++) {
+	          if (ct.includes(monthNames[i])) {
+	            const ym = ct.match(/\b(20\d{2})\b/);
+	            if (ym) return { y: parseInt(ym[1]), m: i + 1 };
+	          }
+	        }
+	      }
+	      // Previous siblings (headers above the grid)
+	      let sib = g.previousElementSibling;
+	      for (let k = 0; k < 3 && sib; k++) {
+	        const st = (sib.textContent || '').trim();
+	        if (st.length < 50) {
+	          for (let i = 0; i < monthNames.length; i++) {
+	            if (st.includes(monthNames[i])) {
+	              const ym = st.match(/\b(20\d{2})\b/);
+	              if (ym) return { y: parseInt(ym[1]), m: i + 1 };
+	            }
+	          }
+	        }
+	        sib = sib.previousElementSibling;
+	      }
+	      // Walk UP to find parent container with month text
+	      let par = g.parentElement;
+	      for (let d = 0; d < 3 && par; d++) {
+	        const spans = par.querySelectorAll(':scope > [role="heading"], :scope > h1, :scope > h2, :scope > h3, :scope > h4, :scope > span, :scope > div');
+	        for (const s of spans) {
+	          if (s.contains(g)) continue;
+	          const st = (s.textContent || '').trim();
+	          if (st.length < 50) {
+	            for (let i = 0; i < monthNames.length; i++) {
+	              if (st.includes(monthNames[i])) {
+	                const ym = st.match(/\b(20\d{2})\b/);
+	                if (ym) return { y: parseInt(ym[1]), m: i + 1 };
+	              }
+	            }
+	          }
+	        }
+	        par = par.parentElement;
+	      }
+	      return null;
+	    }
+
+	    // Search broadly: role=grid, tables with calendar class, all tables inside calendar containers
+	    const gridSet = new Set();
+	    document.querySelectorAll('[role="grid"], table[class*="calendar"], table[class*="Calendar"]').forEach(el => gridSet.add(el));
+	    // Also look inside known calendar wrappers
+	    document.querySelectorAll('[class*="calendar-wrapper"], [class*="calendar-container"], [class*="datepicker"], [class*="DatePicker"]').forEach(wrapper => {
+	      wrapper.querySelectorAll('table').forEach(t => gridSet.add(t));
+	    });
+
+	    const grids = Array.from(gridSet);
+	    const gridInfo = [];
+
+	    for (const g of grids) {
+	      const rect = g.getBoundingClientRect();
+	      const vis = rect.width > 0 && rect.height > 0;
+	      const gm = getGridMonth(g);
+	      const cellCount = g.querySelectorAll('[role="gridcell"], td').length;
+	      gridInfo.push(g.tagName + '#' + (g.id||'') + '.' + (g.className||'').toString().substring(0,30) +
+	        ' month=' + (gm ? gm.m + '/' + gm.y : '?') + ' vis=' + vis + ' cells=' + cellCount);
+
+	      if (!vis) continue;
+
+	      const cells = g.querySelectorAll('[role="gridcell"], td, button');
+	      const debugCells = [];
+	      for (const c of cells) {
+	        const r = c.getBoundingClientRect();
+	        if (r.width === 0 || r.height === 0) continue;
+	        if (c.getAttribute('aria-disabled') === 'true' || c.disabled) continue;
+
+	        // Method 1: data-date attribute (ISO format — most reliable)
+	        const iso = c.getAttribute('data-date');
+	        if (iso) {
+	          const d = new Date(iso + 'T00:00:00');
+	          if (!isNaN(d.getTime()) && d.getFullYear() === targetYear &&
+	              (d.getMonth() + 1) === targetMonth && d.getDate() === targetDay) {
+	            c.click();
+	            const cr = c.getBoundingClientRect();
+	            return JSON.stringify({status: "clicked", x: Math.round(cr.left + cr.width/2), y: Math.round(cr.top + cr.height/2), text: c.textContent.trim().substring(0,30), method: "data-date"});
+	          }
+	        }
+
+	        // Method 2: aria-label with full date
+	        const label = c.getAttribute('aria-label') || c.getAttribute('aria-valuetext') || '';
+	        if (label) {
+	          const d = new Date(label);
+	          if (!isNaN(d.getTime()) && d.getFullYear() === targetYear &&
+	              (d.getMonth() + 1) === targetMonth && d.getDate() === targetDay) {
+	            c.click();
+	            const cr = c.getBoundingClientRect();
+	            return JSON.stringify({status: "clicked", x: Math.round(cr.left + cr.width/2), y: Math.round(cr.top + cr.height/2), text: c.textContent.trim().substring(0,30), method: "aria-label"});
+	          }
+	        }
+
+	        // Method 3: Text-based — ONLY if we know this grid's month matches target
+	        // Use flexible matching: check if cell starts with the day number followed by non-digit
+	        if (gm && gm.y === targetYear && gm.m === targetMonth) {
+	          const fullText = (c.textContent || '').trim();
+	          // Try to extract just the visible day number
+	          // Some cells have structure like "7\nSaturday, March 7, 2026" or just "7"
+	          const firstLine = fullText.split(/[\n\r]/)[0].trim();
+	          const dayNum = parseInt(firstLine, 10);
+	          if (!isNaN(dayNum) && dayNum === targetDay && dayNum >= 1 && dayNum <= 31) {
+	            // Verify this is the right day: firstLine must start with the day number
+	            // followed by end-of-string or non-digit (avoid matching "17" when looking for "1")
+	            const re = new RegExp('^' + targetDay + '(\\D|$)');
+	            if (re.test(firstLine)) {
+	              // Collect debug before clicking
+	              debugCells.push('MATCH:' + c.tagName + ' txt=' + fullText.substring(0,30) + ' fl=' + firstLine);
+	              c.click();
+	              const cr = c.getBoundingClientRect();
+	              return JSON.stringify({status: "clicked", x: Math.round(cr.left + cr.width/2), y: Math.round(cr.top + cr.height/2), text: fullText.substring(0,30), method: "text-grid-" + gm.m});
+	            }
+	          }
+	          // Also check inner elements (button/span inside the cell)
+	          const innerEls = c.querySelectorAll('button, span, a, div');
+	          for (const inner of innerEls) {
+	            const innerText = (inner.textContent || '').trim();
+	            if (innerText === String(targetDay)) {
+	              // Direct inner text match — the inner element has just "7"
+	              const clickTarget = inner.tagName === 'BUTTON' || inner.tagName === 'A' ? inner : c;
+	              clickTarget.click();
+	              const cr = clickTarget.getBoundingClientRect();
+	              return JSON.stringify({status: "clicked", x: Math.round(cr.left + cr.width/2), y: Math.round(cr.top + cr.height/2), text: innerText, method: "inner-text-" + gm.m});
+	            }
+	          }
+	          // Debug: collect first few cells for diagnosis
+	          if (debugCells.length < 5) {
+	            debugCells.push(c.tagName + ':' + fullText.substring(0,20).replace(/\n/g,'|') + ' aria=' + (label||'').substring(0,15) + ' data-date=' + (iso||''));
+	          }
+	        }
+	      }
+	      // If this was the target month grid and we didn't find the day, log debug
+	      if (gm && gm.y === targetYear && gm.m === targetMonth) {
+	        gridInfo.push('TARGET_GRID_CELLS: ' + debugCells.join(' ;; '));
+	      }
+	    }
+
+	    // Not found — also try ALL td/gridcell on the entire page inside any calendar-like container
+	    const wrapper = document.querySelector('[class*="calendar-wrapper"], [class*="calendar-container"], [class*="datepicker-panel"], [class*="abc-calendar"]');
+	    if (wrapper) {
+	      const allCells = wrapper.querySelectorAll('td, [role="gridcell"]');
+	      for (const c of allCells) {
+	        const r = c.getBoundingClientRect();
+	        if (r.width === 0 || r.height === 0) continue;
+	        if (c.getAttribute('aria-disabled') === 'true' || c.disabled) continue;
+	        const iso = c.getAttribute('data-date');
+	        if (iso) {
+	          const d = new Date(iso + 'T00:00:00');
+	          if (!isNaN(d.getTime()) && d.getFullYear() === targetYear &&
+	              (d.getMonth() + 1) === targetMonth && d.getDate() === targetDay) {
+	            c.click();
+	            const cr = c.getBoundingClientRect();
+	            return JSON.stringify({status: "clicked", x: Math.round(cr.left + cr.width/2), y: Math.round(cr.top + cr.height/2), text: c.textContent.trim(), method: "wrapper-data-date"});
+	          }
+	        }
+	        const label = c.getAttribute('aria-label') || '';
+	        if (label) {
+	          const d = new Date(label);
+	          if (!isNaN(d.getTime()) && d.getFullYear() === targetYear &&
+	              (d.getMonth() + 1) === targetMonth && d.getDate() === targetDay) {
+	            c.click();
+	            const cr = c.getBoundingClientRect();
+	            return JSON.stringify({status: "clicked", x: Math.round(cr.left + cr.width/2), y: Math.round(cr.top + cr.height/2), text: c.textContent.trim(), method: "wrapper-aria-label"});
+	          }
+	        }
+	      }
+	    }
+
+	    return JSON.stringify({status: "not-found", gridCount: grids.length, grids: gridInfo.join(' | ')});
+	  })();
+	`, year, int(month), day)
+
+	var earlyPickResultStr string
+	if err := chromedp.Run(ctx, chromedp.Evaluate(earlyPickJS, &earlyPickResultStr)); err == nil {
+		var earlyResult map[string]interface{}
+		if err := json.Unmarshal([]byte(earlyPickResultStr), &earlyResult); err == nil {
+			earlyStatus, _ := earlyResult["status"].(string)
+			if earlyStatus == "clicked" {
+				text, _ := earlyResult["text"].(string)
+				method, _ := earlyResult["method"].(string)
+				fmt.Printf("📅 Early day selection SUCCESS: clicked '%s' via %s (skipping month navigation)\n", text, method)
+
+				// Dispatch real mouse click for React/Angular compatibility
+				if xf, ok := earlyResult["x"].(float64); ok {
+					if yf, ok := earlyResult["y"].(float64); ok {
+						chromedp.Run(ctx,
+							input.DispatchMouseEvent(input.MouseMoved, xf, yf),
+						)
+						time.Sleep(50 * time.Millisecond)
+						chromedp.Run(ctx,
+							input.DispatchMouseEvent(input.MousePressed, xf, yf).WithButton(input.Left).WithClickCount(1),
+						)
+						time.Sleep(50 * time.Millisecond)
+						chromedp.Run(ctx,
+							input.DispatchMouseEvent(input.MouseReleased, xf, yf).WithButton(input.Left).WithClickCount(1),
+						)
+					}
+				}
+				time.Sleep(300 * time.Millisecond)
+
+				// Dismiss the calendar after date selection
+				// Some calendars auto-close, others need Escape or clicking outside
+				dismissCalendarJS := `(function(){
+					// Check if calendar is still open
+					const cal = document.querySelector('[class*="calendar-wrapper"], [class*="calendar-container"], [class*="datepicker"]');
+					if (cal && cal.getBoundingClientRect().height > 0) {
+						// Try clicking a "Done" or "Apply" button first
+						const doneBtn = cal.querySelector('button[class*="done"], button[class*="Done"], button[class*="apply"], button[class*="Apply"], button[class*="confirm"], button[class*="close"]');
+						if (doneBtn && doneBtn.getBoundingClientRect().width > 0) {
+							doneBtn.click();
+							return 'clicked-done:' + doneBtn.textContent.trim().substring(0,20);
+						}
+						// Focus body to unfocus the calendar, then Escape
+						document.body.focus();
+						return 'calendar-still-open';
+					}
+					return 'calendar-closed';
+				})()`
+				var dismissResult string
+				chromedp.Run(ctx, chromedp.Evaluate(dismissCalendarJS, &dismissResult))
+				fmt.Printf("📅 Calendar dismiss: %s\n", dismissResult)
+
+				if dismissResult == "calendar-still-open" {
+					// Send Escape to close the calendar
+					chromedp.Run(ctx, chromedp.KeyEvent("\x1b")) // Escape
+					time.Sleep(500 * time.Millisecond)
+					fmt.Printf("📅 Sent Escape to close calendar\n")
+				}
+
+				time.Sleep(300 * time.Millisecond)
+				return nil
+			}
+			// Day not found yet — log debug and proceed to month navigation
+			gridCount, _ := earlyResult["gridCount"].(float64)
+			gridsDebug, _ := earlyResult["grids"].(string)
+			fmt.Printf("📅 Early day selection: not found (gridCount=%d, grids=%s)\n", int(gridCount), gridsDebug)
+		}
+	}
+
+	// 3) Navigate to the correct month/year using Next/Previous buttons
+	//    We do this in a Go loop with individual JS evaluations per step to avoid async issues.
+
+	parseAndNavJS := fmt.Sprintf(`
+	  (function() {
+	    const targetYear = %d;
+	    const targetMonth = %d;
+
+	    const monthNames = ['January','February','March','April','May','June',
+	      'July','August','September','October','November','December'];
+
+	    function parseHeader(text) {
+	      text = text.trim();
+	      for (let i = 0; i < monthNames.length; i++) {
+	        if (text.indexOf(monthNames[i]) >= 0) {
+	          const yearMatch = text.match(/\b(20\d{2})\b/);
+	          if (yearMatch) {
+	            return { y: parseInt(yearMatch[1], 10), m: i + 1 };
+	          }
+	        }
+	      }
+	      return null;
+	    }
+
+	    function getCalendarContext() {
+	      const grids = document.querySelectorAll('[role="grid"], table[role="grid"]');
+	      for (const g of grids) {
+	        const rect = g.getBoundingClientRect();
+	        if (rect.width === 0 || rect.height === 0) continue;
+
+	        let header = null;
+	        const labelledby = g.getAttribute('aria-labelledby');
+	        if (labelledby) {
+	          const ids = labelledby.split(/\s+/);
+	          const parts = ids.map(id => {
+	            const el = document.getElementById(id);
+	            return el ? el.textContent.trim() : '';
+	          });
+	          const combined = parts.join(' ');
+	          if (combined.match(/\b(20\d{2})\b/)) {
+	            header = { textContent: combined };
+	          }
+	        }
+	        if (!header) {
+	          // Check aria-label on the grid itself
+	          const gridLabel = g.getAttribute('aria-label') || '';
+	          if (gridLabel.match(/\b(20\d{2})\b/)) {
+	            header = { textContent: gridLabel };
+	          }
+	        }
+	        if (!header) {
+	          // Check caption element for tables
+	          const caption = g.querySelector('caption');
+	          if (caption && caption.textContent.match(/\b(20\d{2})\b/)) {
+	            header = caption;
+	          }
+	        }
+	        if (!header) {
+	          let n = g.previousElementSibling;
+	          while (n) {
+	            if (/^H[1-6]$/.test(n.tagName) || n.getAttribute('role') === 'heading' || n.classList.contains('month-title')) {
+	              header = n;
+	              break;
+	            }
+	            // Also check spans/divs that might contain month text
+	            if (n.textContent && n.textContent.match(/\b(January|February|March|April|May|June|July|August|September|October|November|December)\b/) && n.textContent.match(/\b(20\d{2})\b/)) {
+	              header = n;
+	              break;
+	            }
+	            n = n.previousElementSibling;
+	          }
+	        }
+	        if (!header) {
+	          // Walk UP the DOM to find a container with month/year text
+	          let parent = g.parentElement;
+	          for (let depth = 0; depth < 5 && parent; depth++) {
+	            const headings = parent.querySelectorAll('[role="heading"], h1, h2, h3, h4, .month-title, .calendar-title, [class*="month"], [class*="Month"], [class*="header"], span, div');
+	            for (const h of headings) {
+	              if (h.contains(g)) continue; // skip elements that contain the grid
+	              const ht = (h.textContent || '').trim();
+	              if (ht.length < 50 && ht.match(/\b(January|February|March|April|May|June|July|August|September|October|November|December)\b/) && ht.match(/\b(20\d{2})\b/)) {
+	                header = h;
+	                break;
+	              }
+	            }
+	            if (header) break;
+	            parent = parent.parentElement;
+	          }
+	        }
+	        if (!header) {
+	          // Debug: dump what's around the grid
+	          const debugEls = [];
+	          let sibling = g.parentElement ? g.parentElement.firstElementChild : null;
+	          while (sibling) {
+	            debugEls.push(sibling.tagName + ':' + (sibling.textContent||'').substring(0,40).replace(/\n/g,' '));
+	            sibling = sibling.nextElementSibling;
+	          }
+	          console.log('📅 Grid siblings:', debugEls.join(' | '));
+	          continue;
+	        }
+
+	        // Container: find an ancestor that contains the grid AND its nav buttons.
+	        // IMPORTANT: Start from the grid's PARENT, not the grid itself, because the grid
+	        // (e.g., TABLE.abc-calendar-month) can match [class*="calendar"] but the nav
+	        // buttons are siblings of the grid, not children.
+	        let container = null;
+	        if (g.parentElement) {
+	          container = g.parentElement.closest('[role="dialog"], [role="application"], [role="group"], [class*="calendar"], [class*="Calendar"], [class*="datepicker"], [class*="DatePicker"], section');
+	        }
+	        // If closest() returned the grid itself or nothing, walk up manually
+	        if (!container || container === g) {
+	          container = g.parentElement;
+	          // Walk up until we find a container that has at least one button that isn't inside the grid
+	          for (let depth = 0; depth < 6 && container; depth++) {
+	            const btns = container.querySelectorAll('button, [role="button"]');
+	            let hasNavBtn = false;
+	            for (const btn of btns) {
+	              if (g.contains(btn)) continue; // skip grid-internal buttons (day cells)
+	              const br = btn.getBoundingClientRect();
+	              if (br.width > 0 && br.height > 0 && br.top <= rect.top + 10) {
+	                hasNavBtn = true;
+	                break;
+	              }
+	            }
+	            if (hasNavBtn) break;
+	            container = container.parentElement;
+	          }
+	        }
+	        if (!container) container = document;
+	        
+	        // Broad next/prev button search — try multiple strategies
+	        let prev = null, next = null;
+	        
+	        // Strategy 1: aria-label on buttons
+	        prev = prev || container.querySelector('button[aria-label*="revious"], button[aria-label*="rev month"], button[aria-label*="ack"], button[aria-label*="arlier"]');
+	        next = next || container.querySelector('button[aria-label*="ext month"], button[aria-label*="orward"], button[aria-label*="ater"]');
+	        
+	        // Strategy 2: aria-label on any clickable element (broader — includes divs, spans)
+	        if (!next) next = container.querySelector('[aria-label*="ext month"], [aria-label*="Next"], [aria-label*="next"]');
+	        if (!prev) prev = container.querySelector('[aria-label*="revious month"], [aria-label*="Previous"], [aria-label*="previous"], [aria-label*="Back"]');
+	        
+	        // Strategy 3: title attribute
+	        if (!next) next = container.querySelector('[title*="ext month"], [title*="Next"], [title*="next"]');
+	        if (!prev) prev = container.querySelector('[title*="revious"], [title*="Previous"], [title*="prev"]');
+	        
+	        // Strategy 4: class-based (common calendar patterns)
+	        if (!next) next = container.querySelector('[class*="next"], [class*="Next"], [class*="forward"], [class*="right-arrow"], [class*="nav-right"]');
+	        if (!prev) prev = container.querySelector('[class*="prev"], [class*="Prev"], [class*="backward"], [class*="left-arrow"], [class*="nav-left"]');
+	        
+	        // Strategy 5: Icon/symbol content — ANY clickable element containing ›, >, →, ►, ▶, chevron-right etc.
+	        // Also search a, span, div, svg — not just buttons (Air Canada uses non-button nav elements)
+	        if (!next || !prev) {
+	          const allClickables = container.querySelectorAll('button, [role="button"], a, [tabindex], span[class*="icon"], span[class*="arrow"], span[class*="chevron"], div[class*="arrow"], div[class*="nav"], svg, [class*="caret"], [onclick]');
+	          for (const el of allClickables) {
+	            if (g.contains(el)) continue; // skip elements inside the grid (day cells)
+	            const br = el.getBoundingClientRect();
+	            if (br.width === 0 || br.height === 0) continue;
+	            // Must be near the top of the grid (nav row area)
+	            if (br.top > rect.top + 40) continue;
+	            if (br.bottom < rect.top - 80) continue;
+	            
+	            const elText = (el.textContent || '').trim();
+	            const elClass = (el.className || '').toString().toLowerCase();
+	            const ariaLabel = (el.getAttribute('aria-label') || '').toLowerCase();
+	            const hasChild = el.querySelector('svg, i, span[class*="icon"], [class*="chevron"], [class*="arrow"]');
+	            
+	            // Check for next-like indicators
+	            if (!next) {
+	              if (elText.match(/^[›>→►▶»\s]+$/) || elText === 'Next' ||
+	                  elClass.match(/next|forward|right/) ||
+	                  ariaLabel.match(/next|forward/) ||
+	                  (hasChild && (hasChild.className||'').toString().toLowerCase().match(/next|right|forward|chevron-r/))) {
+	                next = el;
+	              }
+	            }
+	            // Check for prev-like indicators
+	            if (!prev) {
+	              if (elText.match(/^[‹<←◄◀«\s]+$/) || elText === 'Prev' || elText === 'Previous' ||
+	                  elClass.match(/prev|backward|back|left/) ||
+	                  ariaLabel.match(/prev|back/) ||
+	                  (hasChild && (hasChild.className||'').toString().toLowerCase().match(/prev|left|back|chevron-l/))) {
+	                prev = el;
+	              }
+	            }
+	          }
+	        }
+	        
+	        // Strategy 6: Navigation buttons by position — find all buttons near the header/grid top
+	        // In most calendars, prev is on the left, next is on the right
+	        if (!next || !prev) {
+	          // Use grid rect as reference if header is synthetic (no getBoundingClientRect)
+	          let refRect = rect; // grid rect as fallback
+	          if (header && typeof header.getBoundingClientRect === 'function') {
+	            refRect = header.getBoundingClientRect();
+	          }
+	          const allBtns = container.querySelectorAll('button, [role="button"]');
+	          let leftBtn = null, rightBtn = null;
+	          let leftDist = 999, rightDist = 999;
+	          for (const btn of allBtns) {
+	            const br = btn.getBoundingClientRect();
+	            if (br.width === 0 || br.height === 0) continue;
+	            // Skip if too many chars (likely not a nav button)
+	            if ((btn.textContent||'').trim().length > 20) continue;
+	            // Button must be above or at the top of the grid (nav row)
+	            if (br.top > refRect.top + 40) continue;
+	            // Must be within vertical proximity of the reference (header or grid top)
+	            if (br.bottom < refRect.top - 60) continue;
+	            
+	            const btnCenter = br.left + br.width/2;
+	            const refCenter = refRect.left + refRect.width/2;
+	            if (btnCenter < refCenter - 10) {
+	              const d = refCenter - btnCenter;
+	              if (d < leftDist) { leftBtn = btn; leftDist = d; }
+	            }
+	            if (btnCenter > refCenter + 10) {
+	              const d = btnCenter - refCenter;
+	              if (d < rightDist) { rightBtn = btn; rightDist = d; }
+	            }
+	          }
+	          if (!prev && leftBtn) prev = leftBtn;
+	          if (!next && rightBtn) next = rightBtn;
+	        }
+	        
+	        // Strategy 7: Walk up from grid and find buttons in parent that are not day cells
+	        if (!next || !prev) {
+	          let p = g.parentElement;
+	          for (let d = 0; d < 4 && p; d++) {
+	            const btns = p.querySelectorAll(':scope > button, :scope > div > button, :scope > * > button');
+	            for (const btn of btns) {
+	              if (g.contains(btn)) continue; // skip buttons inside the grid
+	              const br = btn.getBoundingClientRect();
+	              if (br.width === 0 || br.height === 0) continue;
+	              if (br.top > rect.top + 10) continue; // must be above or at grid top
+	              const gridCenter = rect.left + rect.width/2;
+	              const btnCenter = br.left + br.width/2;
+	              if (!prev && btnCenter < gridCenter - 10) prev = btn;
+	              if (!next && btnCenter > gridCenter + 10) next = btn;
+	            }
+	            if (next && prev) break;
+	            p = p.parentElement;
+	          }
+	        }
+	        
+	        // Debug: log what we found
+	        console.log('📅 Calendar nav: container=' + container.tagName + '.' + (container.className||'').toString().substring(0,50) + 
+	          ' prev=' + (prev ? prev.tagName + '[' + (prev.getAttribute('aria-label')||prev.className||'').toString().substring(0,30) + ']' : 'null') +
+	          ' next=' + (next ? next.tagName + '[' + (next.getAttribute('aria-label')||next.className||'').toString().substring(0,30) + ']' : 'null'));
+
+	        return { grid: g, header, prev, next, containerTag: container.tagName, containerClass: (container.className||'').toString().substring(0,60) };
+	      }
+	      return null;
+	    }
+
+	    const ctx = getCalendarContext();
+	    if (!ctx || !ctx.header) return JSON.stringify({status: "no-header"});
+
+	    const parsed = parseHeader(ctx.header.textContent || "");
+	    if (!parsed) return JSON.stringify({status: "parse-failed", text: (ctx.header.textContent || "").substring(0, 60)});
+
+	    if (parsed.y === targetYear && parsed.m === targetMonth) {
+	      return JSON.stringify({status: "ok", currentMonth: parsed.m, currentYear: parsed.y});
+	    }
+
+	    const curIdx = parsed.y * 12 + parsed.m;
+	    const tgtIdx = targetYear * 12 + targetMonth;
+
+	    // Gather debug info about buttons near the grid for troubleshooting
+	    function getNavDebug() {
+	      const g = ctx.grid;
+	      const gRect = g.getBoundingClientRect();
+	      const info = [];
+	      info.push('container=' + ctx.containerTag + '.' + ctx.containerClass);
+	      info.push('gridTag=' + g.tagName + '#' + (g.id||''));
+	      info.push('header=' + (ctx.header.textContent||'').substring(0,30));
+	      // Find ALL buttons anywhere on the page near the grid top
+	      const allBtns = document.querySelectorAll('button, [role="button"], a');
+	      let btnCount = 0;
+	      for (const btn of allBtns) {
+	        const br = btn.getBoundingClientRect();
+	        if (br.width === 0 || br.height === 0) continue;
+	        // Only buttons above or at the top of the grid
+	        if (br.top > gRect.top + 20) continue;
+	        if (br.bottom < gRect.top - 100) continue;
+	        btnCount++;
+	        if (btnCount <= 8) {
+	          info.push('btn:' + btn.tagName + '#' + (btn.id||'').substring(0,20) + 
+	            '.' + (btn.className||'').toString().substring(0,25) +
+	            ' aria=' + (btn.getAttribute('aria-label')||'none').substring(0,20) +
+	            ' txt=' + (btn.textContent||'').trim().substring(0,15) +
+	            ' @' + Math.round(br.left) + ',' + Math.round(br.top));
+	        }
+	      }
+	      info.push('totalBtns=' + btnCount);
+	      
+	      // Dump ALL children of the calendar container to understand structure
+	      const containerChildren = [];
+	      if (ctx.containerTag !== 'BODY' && ctx.containerTag !== 'HTML') {
+	        const container = g.parentElement;
+	        // Walk up to find the calendar container
+	        let calContainer = container;
+	        for (let d = 0; d < 5 && calContainer; d++) {
+	          const cls = (calContainer.className||'').toString();
+	          if (cls.match(/calendar|datepicker/i) && calContainer !== g) break;
+	          calContainer = calContainer.parentElement;
+	        }
+	        if (calContainer) {
+	          // List all direct children with details
+	          let child = calContainer.firstElementChild;
+	          let childIdx = 0;
+	          while (child && childIdx < 15) {
+	            const cr = child.getBoundingClientRect();
+	            containerChildren.push(
+	              child.tagName + '#' + (child.id||'').substring(0,15) + 
+	              '.' + (child.className||'').toString().substring(0,30) +
+	              ' @' + Math.round(cr.left) + ',' + Math.round(cr.top) +
+	              ' ' + Math.round(cr.width) + 'x' + Math.round(cr.height) +
+	              ' txt=' + (child.textContent||'').trim().substring(0,20).replace(/\n/g,' ')
+	            );
+	            child = child.nextElementSibling;
+	            childIdx++;
+	          }
+	        }
+	      }
+	      if (containerChildren.length > 0) {
+	        info.push('CONTAINER_CHILDREN: ' + containerChildren.join(' || '));
+	      }
+	      
+	      // Also dump all grids on the page
+	      const allGrids = document.querySelectorAll('[role="grid"], table[class*="calendar"]');
+	      info.push('allGridsOnPage=' + allGrids.length);
+	      let gi = 0;
+	      for (const ag of allGrids) {
+	        const agr = ag.getBoundingClientRect();
+	        const agLabel = ag.getAttribute('aria-label') || ag.getAttribute('aria-labelledby') || '';
+	        info.push('grid' + gi + ':' + ag.tagName + '.' + (ag.className||'').toString().substring(0,25) + 
+	          ' @' + Math.round(agr.left) + ',' + Math.round(agr.top) + ' ' + Math.round(agr.width) + 'x' + Math.round(agr.height) +
+	          ' label=' + agLabel.substring(0,30));
+	        gi++;
+	      }
+	      
+	      return info.join(' | ');
+	    }
+
+	    if (tgtIdx > curIdx) {
+	      if (!ctx.next) return JSON.stringify({status: "no-next-button", debug: getNavDebug()});
+	      ctx.next.click();
+	      return JSON.stringify({status: "clicked-next", currentMonth: parsed.m, currentYear: parsed.y});
+	    } else {
+	      if (!ctx.prev) return JSON.stringify({status: "no-prev-button", debug: getNavDebug()});
+	      ctx.prev.click();
+	      return JSON.stringify({status: "clicked-prev", currentMonth: parsed.m, currentYear: parsed.y});
+	    }
+	  })();
+	`, year, int(month))
+
+	// Loop: keep clicking next/prev until we reach the target month
+	keyboardNavUsed := false
+	for navStep := 0; navStep < 24; navStep++ {
+		var navResultStr string
+		if err := chromedp.Run(ctx, chromedp.Evaluate(parseAndNavJS, &navResultStr)); err != nil {
+			return fmt.Errorf("month navigation JS error: %w", err)
+		}
+
+		var navResult map[string]interface{}
+		if err := json.Unmarshal([]byte(navResultStr), &navResult); err != nil {
+			return fmt.Errorf("month navigation parse error: %s", navResultStr)
+		}
+
+		navStatus, _ := navResult["status"].(string)
+		debugInfo, _ := navResult["debug"].(string)
+		fmt.Printf("📅 Month nav step %d: %s %s\n", navStep, navStatus, debugInfo)
+
+		if navStatus == "ok" {
+			fmt.Printf("📅 Reached target month: %s %d\n", month.String(), year)
+			break
+		} else if navStatus == "clicked-next" || navStatus == "clicked-prev" {
+			time.Sleep(400 * time.Millisecond) // Wait for calendar re-render
+			continue
+		} else if navStatus == "no-next-button" || navStatus == "no-prev-button" {
+			// Keyboard fallback: focus the grid and use keyboard to navigate months
+			if !keyboardNavUsed {
+				fmt.Printf("📅 No nav button found — trying keyboard navigation (Page Down/Up)\n")
+				keyboardNavUsed = true
+
+				// Focus the grid first, then send keyboard event
+				focusGridJS := `(function(){
+					const g = document.querySelector('[role="grid"]');
+					if (g) { g.focus(); return 'focused:' + g.tagName; }
+					return 'no-grid';
+				})()`
+				var focusResult string
+				chromedp.Run(ctx, chromedp.Evaluate(focusGridJS, &focusResult))
+				fmt.Printf("📅 Grid focus: %s\n", focusResult)
+				time.Sleep(200 * time.Millisecond)
+			}
+
+			if navStatus == "no-next-button" {
+				chromedp.Run(ctx, chromedp.KeyEvent("PageDown"))
+			} else {
+				chromedp.Run(ctx, chromedp.KeyEvent("PageUp"))
+			}
+			time.Sleep(500 * time.Millisecond)
+
+			// If keyboard nav hasn't worked after 3 attempts, try day selection one more time
+			if navStep >= 5 {
+				// Last resort: try to find the target day directly (maybe keyboard nav scrolled to it)
+				fmt.Printf("📅 Keyboard nav exhausted — final attempt to find target day directly\n")
+				var lastPickResultStr string
+				if err := chromedp.Run(ctx, chromedp.Evaluate(earlyPickJS, &lastPickResultStr)); err == nil {
+					var lastResult map[string]interface{}
+					if err := json.Unmarshal([]byte(lastPickResultStr), &lastResult); err == nil {
+						if s, _ := lastResult["status"].(string); s == "clicked" {
+							text, _ := lastResult["text"].(string)
+							method, _ := lastResult["method"].(string)
+							fmt.Printf("📅 Last-resort day selection SUCCESS: clicked '%s' via %s\n", text, method)
+							if xf, ok := lastResult["x"].(float64); ok {
+								if yf, ok := lastResult["y"].(float64); ok {
+									chromedp.Run(ctx,
+										input.DispatchMouseEvent(input.MouseMoved, xf, yf),
+									)
+									time.Sleep(50 * time.Millisecond)
+									chromedp.Run(ctx,
+										input.DispatchMouseEvent(input.MousePressed, xf, yf).WithButton(input.Left).WithClickCount(1),
+									)
+									time.Sleep(50 * time.Millisecond)
+									chromedp.Run(ctx,
+										input.DispatchMouseEvent(input.MouseReleased, xf, yf).WithButton(input.Left).WithClickCount(1),
+									)
+								}
+							}
+							time.Sleep(300 * time.Millisecond)
+							return nil
+						}
+					}
+				}
+				return fmt.Errorf("month navigation failed: %s (keyboard fallback exhausted)", navStatus)
+			}
+			continue
+		} else {
+			return fmt.Errorf("month navigation failed: %s", navStatus)
+		}
+	}
+
+	// 4) Click the target day cell
+	pickDayJS := fmt.Sprintf(`
+	  (function() {
+	    const targetYear = %d;
+	    const targetMonth = %d;
+	    const targetDay = %d;
+
+	    function parseDateFromAttrs(el) {
+	      // Try data-date attribute (ISO format)
+	      const iso = el.getAttribute('data-date');
+	      if (iso) {
+	        const d = new Date(iso + 'T00:00:00');
+	        if (!isNaN(d.getTime())) return d;
+	      }
+	      // Try aria-label or aria-valuetext
+	      const label = el.getAttribute('aria-label') || el.getAttribute('aria-valuetext') || '';
+	      if (label) {
+	        const d = new Date(label);
+	        if (!isNaN(d.getTime())) return d;
+	      }
+	      return null;
+	    }
+
+	    const grids = document.querySelectorAll('[role="grid"], table[role="grid"]');
+	    for (const g of grids) {
+	      const rect = g.getBoundingClientRect();
+	      if (rect.width === 0 || rect.height === 0) continue;
+
+	      const cells = g.querySelectorAll('[role="gridcell"], td, button');
+	      for (const c of cells) {
+	        const r = c.getBoundingClientRect();
+	        if (r.width === 0 || r.height === 0) continue;
+	        if (c.getAttribute('aria-disabled') === 'true' || c.disabled) continue;
+
+	        let d = parseDateFromAttrs(c);
+	        if (!d) {
+	          // Fallback: parse visible text as day number (flexible — handles cells with extra SR text)
+	          const fullText = (c.textContent || "").trim();
+	          const firstLine = fullText.split(/[\n\r]/)[0].trim();
+	          const dayNum = parseInt(firstLine, 10);
+	          if (!isNaN(dayNum) && dayNum >= 1 && dayNum <= 31) {
+	            const re = new RegExp('^' + dayNum + '(\\D|$)');
+	            if (re.test(firstLine)) {
+	              d = new Date(targetYear, targetMonth - 1, dayNum);
+	            }
+	          }
+	          // Also check inner elements for exact day number text
+	          if (!d) {
+	            const innerEls = c.querySelectorAll('button, span, a, div');
+	            for (const inner of innerEls) {
+	              const innerText = (inner.textContent || '').trim();
+	              if (innerText === String(targetDay)) {
+	                d = new Date(targetYear, targetMonth - 1, parseInt(innerText, 10));
+	                break;
+	              }
+	            }
+	          }
+	        }
+	        if (!d) continue;
+
+	        if (d.getFullYear() === targetYear &&
+	            (d.getMonth() + 1) === targetMonth &&
+	            d.getDate() === targetDay) {
+	          // Found it — click using real mouse event for React compatibility
+	          const cr = c.getBoundingClientRect();
+	          const x = cr.left + cr.width / 2;
+	          const y = cr.top + cr.height / 2;
+	          c.click();
+	          return JSON.stringify({status: "clicked", x: Math.round(x), y: Math.round(y), text: c.textContent.trim()});
+	        }
+	      }
+	    }
+	    return JSON.stringify({status: "not-found"});
+	  })();
+	`, year, int(month), day)
+
+	var dayResultStr string
+	if err := chromedp.Run(ctx, chromedp.Evaluate(pickDayJS, &dayResultStr)); err != nil {
+		return fmt.Errorf("day selection JS error: %w", err)
+	}
+
+	var dayResult map[string]interface{}
+	if err := json.Unmarshal([]byte(dayResultStr), &dayResult); err != nil {
+		return fmt.Errorf("day selection parse error: %s", dayResultStr)
+	}
+
+	status, _ := dayResult["status"].(string)
+	if status == "clicked" {
+		text, _ := dayResult["text"].(string)
+		fmt.Printf("📅 Clicked day cell: %s (target: %04d-%02d-%02d)\n", text, year, int(month), day)
+
+		// Also dispatch real mouse click for React compatibility
+		if xf, ok := dayResult["x"].(float64); ok {
+			if yf, ok := dayResult["y"].(float64); ok {
+				chromedp.Run(ctx,
+					input.DispatchMouseEvent(input.MouseMoved, xf, yf),
+				)
+				time.Sleep(50 * time.Millisecond)
+				chromedp.Run(ctx,
+					input.DispatchMouseEvent(input.MousePressed, xf, yf).WithButton(input.Left).WithClickCount(1),
+				)
+				time.Sleep(50 * time.Millisecond)
+				chromedp.Run(ctx,
+					input.DispatchMouseEvent(input.MouseReleased, xf, yf).WithButton(input.Left).WithClickCount(1),
+				)
+			}
+		}
+
+		time.Sleep(300 * time.Millisecond)
+
+		// Dismiss calendar (same logic as early pick)
+		dismissCalendarJS := `(function(){
+			const cal = document.querySelector('[class*="calendar-wrapper"], [class*="calendar-container"], [class*="datepicker"]');
+			if (cal && cal.getBoundingClientRect().height > 0) {
+				const doneBtn = cal.querySelector('button[class*="done"], button[class*="Done"], button[class*="apply"], button[class*="close"]');
+				if (doneBtn && doneBtn.getBoundingClientRect().width > 0) {
+					doneBtn.click();
+					return 'clicked-done';
+				}
+				document.body.focus();
+				return 'calendar-still-open';
+			}
+			return 'calendar-closed';
+		})()`
+		var dismissResult string
+		chromedp.Run(ctx, chromedp.Evaluate(dismissCalendarJS, &dismissResult))
+		fmt.Printf("📅 Calendar dismiss (post-nav): %s\n", dismissResult)
+		if dismissResult == "calendar-still-open" {
+			chromedp.Run(ctx, chromedp.KeyEvent("\x1b"))
+			time.Sleep(500 * time.Millisecond)
+		}
+
+		return nil
+	}
+
+	return fmt.Errorf("could not find day %d in calendar grid", day)
 }

@@ -1,38 +1,62 @@
 package services
 
-// JS_INJECT_MARKERS finds interactive elements and assigns unique IDs
-// Uses a two-pass strategy: form elements FIRST, then other interactive elements
-// This ensures search bars, inputs, textareas always get Comet IDs even on heavy pages
+// JS_COMET_INIT is injected via Page.AddScriptToEvaluateOnNewDocument.
+// It sets up a MutationObserver that stamps data-comet-id on EVERY element
+// at creation time — before the page renders. No scroll needed to discover elements.
+const JS_COMET_INIT = `
+(function() {
+	window.__cometCounter = 0;
+	function cometMark(el) {
+		if (el.nodeType === 1 && !el.hasAttribute('data-comet-id')) {
+			var id = (window.__cometCounter++).toString();
+			el.setAttribute('data-comet-id', id);
+			el.setAttribute('data-comet-marker', id);
+		}
+	}
+	new MutationObserver(function(mutations) {
+		for (var i = 0; i < mutations.length; i++) {
+			var nodes = mutations[i].addedNodes;
+			for (var j = 0; j < nodes.length; j++) {
+				cometMark(nodes[j]);
+				if (nodes[j].querySelectorAll) {
+					nodes[j].querySelectorAll('*').forEach(cometMark);
+				}
+			}
+		}
+	}).observe(document.documentElement, { childList: true, subtree: true });
+})()
+`
+
+// JS_INJECT_MARKERS is an incremental backup sweep.
+// The MutationObserver (JS_COMET_INIT) handles creation-time marking.
+// This sweep catches any elements the observer missed and forces same-tab nav.
+// It does NOT reset IDs or remove existing markers.
 const JS_INJECT_MARKERS = `
 (function() {
-	// Always reset counter for clean IDs each injection cycle
-	window.COMET_COUNTER = 0;
-	// Remove old markers and force same-tab navigation
-	document.querySelectorAll('[data-comet-id]').forEach(function(el) { el.removeAttribute('data-comet-id'); });
+	// Sync counter with MutationObserver (or start fresh if init script didn't fire)
+	if (typeof window.__cometCounter === 'undefined') window.__cometCounter = 0;
+
+	// Force same-tab navigation
 	document.querySelectorAll('a[target="_blank"]').forEach(function(el) { el.setAttribute('target', '_self'); });
 
-	var MAX_ELEMENTS = 1000;
-	var markedCount = 0;
+	var MAX_ELEMENTS = 2000;
+	var markedCount = document.querySelectorAll('[data-comet-id]').length;
 
-	function isVisible(el) {
+	function isRendered(el) {
 		var rect = el.getBoundingClientRect();
+		// Only check dimensions — no viewport position filter.
+		// Elements below fold still get marked.
 		if (rect.width <= 0 || rect.height <= 0) return false;
-		// Check if element is in or near viewport (skip off-screen hidden menu items)
-		var viewH = window.innerHeight || document.documentElement.clientHeight;
-		var viewW = window.innerWidth || document.documentElement.clientWidth;
-		// Allow elements within 1 viewport height above/below and within viewport width
-		if (rect.bottom < -viewH || rect.top > viewH * 2) return false;
-		if (rect.right < 0 || rect.left > viewW) return false;
 		return true;
 	}
 
 	function markElement(el) {
 		if (markedCount >= MAX_ELEMENTS) return;
 		if (el.hasAttribute('data-comet-id')) return;
-		if (!isVisible(el)) return;
-		var id = window.COMET_COUNTER++;
-		el.setAttribute('data-comet-id', id.toString());
-		el.setAttribute('data-comet-marker', id.toString());
+		if (!isRendered(el)) return;
+		var id = (window.__cometCounter++).toString();
+		el.setAttribute('data-comet-id', id);
+		el.setAttribute('data-comet-marker', id);
 		markedCount++;
 	}
 
@@ -168,11 +192,29 @@ const JS_EXTRACT_TREE = `
 	const tree = [];
     ` + JS_GET_ROBUST_SELECTOR + `
 
+	// CSS visibility check — filters mega-menu dropdowns, hidden overlays, etc.
+	// checkVisibility() (Chrome 105+) checks the element AND all ancestors for
+	// display:none, visibility:hidden, opacity:0. More reliable than getBoundingClientRect.
+	function isCSSVisible(el) {
+		if (el.checkVisibility) {
+			return el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
+		}
+		// Fallback: offsetParent is null for hidden elements (except fixed/sticky)
+		if (!el.offsetParent) {
+			var style = window.getComputedStyle(el);
+			if (style.position !== 'fixed' && style.position !== 'sticky') return false;
+		}
+		return true;
+	}
+
 	function collectMarked(root) {
 		// 1. Collect from this root
 		const elements = root.querySelectorAll('[data-comet-id]');
 		elements.forEach(el => {
 			const id = el.getAttribute('data-comet-id');
+
+			// Skip elements hidden by CSS (mega-menu dropdowns, overlays, etc.)
+			if (!isCSSVisible(el)) return;
 			
 			// Get text content (clean)
 			let text = el.innerText || el.textContent || el.value || el.placeholder || "";
@@ -398,4 +440,278 @@ const JS_GET_XPATH_FROM_COMET = `
 		text: (el.textContent || "").trim().slice(0, 50)
 	});
 })
+`
+
+// JS_FIND_AND_CLICK_SIZE finds a size button on e-commerce product detail pages and clicks it.
+// Returns JSON: {"clicked": true/false, "size": "M", "selector": "...", "strategy": "..."}
+const JS_FIND_AND_CLICK_SIZE = `
+(function() {
+	var sizeLabels = ['xs','s','m','l','xl','xxl','xxxl','2xs','3xl',
+		'6','7','8','9','10','11','12','13','14',
+		'28','30','32','34','36','38','40','42','44','46',
+		'free size','one size'];
+	
+	function isInStock(el) {
+		if (el.disabled) return false;
+		var style = window.getComputedStyle(el);
+		if (style.textDecoration && style.textDecoration.includes('line-through')) return false;
+		if (style.opacity && parseFloat(style.opacity) < 0.5) return false;
+		if (el.classList) {
+			var cls = el.className.toLowerCase();
+			if (cls.includes('disabled') || cls.includes('unavailable') || cls.includes('sold-out') || cls.includes('striked') || cls.includes('strike')) return false;
+		}
+		return true;
+	}
+	
+	function isClickable(el) {
+		var rect = el.getBoundingClientRect();
+		if (rect.width <= 0 || rect.height <= 0) return false;
+		var viewH = window.innerHeight || document.documentElement.clientHeight;
+		if (rect.bottom < 0 || rect.top > viewH) return false;
+		return true;
+	}
+
+	// No scroll — Comet MutationObserver marks elements at creation time regardless of viewport
+	
+	// Strategy 1: Myntra-specific selectors
+	var mnSelectors = [
+		'.size-buttons-size-button',
+		'.size-buttons-buttonContainer p',
+		'.size-buttons-tipAndBtnContainer button',
+		'[class*="sizeButton"]',
+		'[class*="size-button"]',
+		'[class*="SizeButton"]'
+	];
+	for (var i = 0; i < mnSelectors.length; i++) {
+		try {
+			var elems = document.querySelectorAll(mnSelectors[i]);
+			for (var j = 0; j < elems.length; j++) {
+				var txt = (elems[j].textContent || '').trim().toLowerCase();
+				if (sizeLabels.indexOf(txt) !== -1 && isInStock(elems[j]) && isClickable(elems[j])) {
+					elems[j].click();
+					return JSON.stringify({clicked: true, size: txt.toUpperCase(), selector: mnSelectors[i], strategy: 'myntra-specific'});
+				}
+			}
+		} catch(e) {}
+	}
+	
+	// Strategy 2: Find elements near a "size" heading/label
+	var allText = document.querySelectorAll('h3, h4, h5, label, span, div, p');
+	var sizeContainer = null;
+	for (var i = 0; i < allText.length; i++) {
+		var t = (allText[i].textContent || '').trim().toLowerCase();
+		if (t === 'select size' || t === 'size' || t === 'select a size' || t === 'choose size' || t === 'size:' || t === 'select your size') {
+			sizeContainer = allText[i].parentElement;
+			break;
+		}
+	}
+	if (sizeContainer) {
+		var candidates = sizeContainer.querySelectorAll('button, p, span, div, a, [role="button"], [role="radio"]');
+		for (var i = 0; i < candidates.length; i++) {
+			var txt = (candidates[i].textContent || '').trim().toLowerCase();
+			if (sizeLabels.indexOf(txt) !== -1 && isInStock(candidates[i]) && isClickable(candidates[i])) {
+				candidates[i].click();
+				return JSON.stringify({clicked: true, size: txt.toUpperCase(), selector: 'near-size-heading', strategy: 'heading-proximity'});
+			}
+		}
+	}
+	
+	// Strategy 3: Generic - class-based size buttons
+	var allClickable = document.querySelectorAll('button, [role="button"], [role="radio"], p[class*="size" i], span[class*="size" i], div[class*="size" i]');
+	for (var i = 0; i < allClickable.length; i++) {
+		var txt = (allClickable[i].textContent || '').trim().toLowerCase();
+		if (sizeLabels.indexOf(txt) !== -1 && isInStock(allClickable[i]) && isClickable(allClickable[i])) {
+			allClickable[i].click();
+			return JSON.stringify({clicked: true, size: txt.toUpperCase(), selector: 'generic-size', strategy: 'generic'});
+		}
+	}
+	
+	// Strategy 4: cursor:pointer elements with size-like short text
+	var allElements = document.querySelectorAll('p, span, div, button, a');
+	for (var i = 0; i < allElements.length; i++) {
+		var txt = (allElements[i].textContent || '').trim().toLowerCase();
+		if (sizeLabels.indexOf(txt) !== -1 && isClickable(allElements[i])) {
+			var style = window.getComputedStyle(allElements[i]);
+			if (style.cursor === 'pointer' && isInStock(allElements[i])) {
+				allElements[i].click();
+				return JSON.stringify({clicked: true, size: txt.toUpperCase(), selector: 'cursor-pointer', strategy: 'cursor-pointer'});
+			}
+		}
+	}
+	
+	return JSON.stringify({clicked: false, size: '', selector: '', strategy: 'none'});
+})()
+`
+
+// JS_FIND_AND_CLICK_ADD_TO_BAG finds and clicks the "Add to Bag" / "Add to Cart" button.
+// Returns JSON: {"clicked": true/false, "text": "ADD TO BAG", "strategy": "..."}
+const JS_FIND_AND_CLICK_ADD_TO_BAG = `
+(function() {
+	var bagPatterns = ['add to bag', 'add to cart', 'add to basket', 'buy now'];
+	
+	function isClickable(el) {
+		var rect = el.getBoundingClientRect();
+		if (rect.width <= 0 || rect.height <= 0) return false;
+		if (el.disabled) return false;
+		return true;
+	}
+	
+	// Strategy 1: Buttons with bag/cart text
+	var buttons = document.querySelectorAll('button, [role="button"], a.btn, div[class*="add-to" i], span[class*="add-to" i]');
+	for (var i = 0; i < buttons.length; i++) {
+		var txt = (buttons[i].textContent || '').trim().toLowerCase().replace(/\s+/g, ' ');
+		for (var j = 0; j < bagPatterns.length; j++) {
+			if (txt.includes(bagPatterns[j]) && isClickable(buttons[i])) {
+				buttons[i].click();
+				return JSON.stringify({clicked: true, text: txt, strategy: 'button-text'});
+			}
+		}
+	}
+	
+	// Strategy 2: Class-based selectors
+	var classSelectors = ['.pdp-add-to-bag', '.add-to-bag', '.add-to-cart', '[class*="addToBag" i]', '[class*="add-to-bag" i]', '[class*="addToCart" i]'];
+	for (var i = 0; i < classSelectors.length; i++) {
+		try {
+			var el = document.querySelector(classSelectors[i]);
+			if (el && isClickable(el)) {
+				el.click();
+				return JSON.stringify({clicked: true, text: (el.textContent || '').trim(), strategy: 'class-based'});
+			}
+		} catch(e) {}
+	}
+	
+	return JSON.stringify({clicked: false, text: '', strategy: 'none'});
+})()
+`
+
+// JS_RECORDER_INIT is injected via Page.AddScriptToEvaluateOnNewDocument
+// to capture user actions (clicks, typing, navigation) as test steps.
+// Recorded actions are stored in window.__recordedActions and polled by the backend.
+var JS_RECORDER_INIT = `
+(function() {
+	window.__recordedActions = [];
+	window.__recorderActive = true;
+	var inputTimers = {};
+
+	function getSelector(el) {
+		if (!el || el.nodeType !== 1) return '';
+		if (el.getAttribute('data-testid')) return '[data-testid="' + el.getAttribute('data-testid') + '"]';
+		if (el.getAttribute('data-test')) return '[data-test="' + el.getAttribute('data-test') + '"]';
+		if (el.id && !/^[0-9]/.test(el.id) && el.id.length < 80) return '#' + CSS.escape(el.id);
+		if (el.getAttribute('name')) return el.tagName.toLowerCase() + '[name="' + el.getAttribute('name') + '"]';
+		if (el.getAttribute('aria-label')) return '[aria-label="' + el.getAttribute('aria-label') + '"]';
+		if (el.getAttribute('data-comet-id')) return '[data-comet-id="' + el.getAttribute('data-comet-id') + '"]';
+		var tag = el.tagName.toLowerCase();
+		if (el.className && typeof el.className === 'string') {
+			var cls = el.className.trim().split(/\s+/).filter(function(c) { return c.length < 40 && !/^[0-9]/.test(c); }).slice(0, 2).join('.');
+			if (cls) return tag + '.' + cls;
+		}
+		return tag;
+	}
+
+	function getDescription(el, action) {
+		var text = (el.textContent || '').trim().substring(0, 60);
+		var label = el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('name') || '';
+		var tag = el.tagName.toLowerCase();
+		if (action === 'click') {
+			if (text) return 'Click "' + text + '"';
+			if (label) return 'Click ' + label;
+			return 'Click ' + tag + ' element';
+		}
+		if (action === 'type') {
+			if (label) return 'Type into "' + label + '"';
+			if (el.getAttribute('placeholder')) return 'Type into "' + el.getAttribute('placeholder') + '"';
+			return 'Type into ' + tag + ' field';
+		}
+		if (action === 'select') {
+			return 'Select value in "' + (label || tag) + '"';
+		}
+		return action + ' on ' + tag;
+	}
+
+	document.addEventListener('click', function(e) {
+		if (!window.__recorderActive) return;
+		var el = e.target;
+		if (el.tagName === 'INPUT' && (el.type === 'text' || el.type === 'email' || el.type === 'password' || el.type === 'search' || el.type === 'tel' || el.type === 'url' || el.type === 'number')) return;
+		if (el.tagName === 'TEXTAREA') return;
+		window.__recordedActions.push({
+			action: 'click',
+			selector: getSelector(el),
+			target: (el.textContent || '').trim().substring(0, 80),
+			value: '',
+			description: getDescription(el, 'click'),
+			timestamp: Date.now()
+		});
+	}, true);
+
+	document.addEventListener('input', function(e) {
+		if (!window.__recorderActive) return;
+		var el = e.target;
+		if (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA') return;
+		var key = getSelector(el);
+		if (inputTimers[key]) clearTimeout(inputTimers[key]);
+		inputTimers[key] = setTimeout(function() {
+			delete inputTimers[key];
+			window.__recordedActions = window.__recordedActions.filter(function(a) {
+				return !(a.action === 'type' && a.selector === key);
+			});
+			window.__recordedActions.push({
+				action: 'type',
+				selector: key,
+				target: el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('name') || '',
+				value: el.value,
+				description: getDescription(el, 'type'),
+				timestamp: Date.now()
+			});
+		}, 800);
+	}, true);
+
+	document.addEventListener('change', function(e) {
+		if (!window.__recorderActive) return;
+		var el = e.target;
+		if (el.tagName !== 'SELECT') return;
+		var selectedText = el.options[el.selectedIndex] ? el.options[el.selectedIndex].text : el.value;
+		window.__recordedActions.push({
+			action: 'select',
+			selector: getSelector(el),
+			target: el.getAttribute('aria-label') || el.getAttribute('name') || '',
+			value: el.value,
+			description: 'Select "' + selectedText + '"',
+			timestamp: Date.now()
+		});
+	}, true);
+
+	document.addEventListener('keydown', function(e) {
+		if (!window.__recorderActive) return;
+		if (e.key === 'Enter' || e.key === 'Escape' || e.key === 'Tab') {
+			window.__recordedActions.push({
+				action: 'press_key',
+				selector: getSelector(e.target),
+				target: '',
+				value: e.key,
+				description: 'Press ' + e.key + ' key',
+				timestamp: Date.now()
+			});
+		}
+	}, true);
+
+	console.log('[Assure Recorder] Recording user actions...');
+})()
+`
+
+// JS_RECORDER_POLL returns and clears the recorded actions queue.
+var JS_RECORDER_POLL = `
+(function() {
+	var actions = window.__recordedActions || [];
+	window.__recordedActions = [];
+	return JSON.stringify(actions);
+})()
+`
+
+// JS_RECORDER_STOP deactivates the recorder.
+var JS_RECORDER_STOP = `
+(function() {
+	window.__recorderActive = false;
+	console.log('[Assure Recorder] Recording stopped.');
+})()
 `

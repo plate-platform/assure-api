@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -17,6 +18,36 @@ import (
 	"github.com/plate-platform/assure-api/internal/config"
 	"github.com/plate-platform/assure-api/internal/models"
 )
+
+// isSizeValue returns true if text looks like a garment/shoe size label.
+// Covers numeric sizes (4-50), letter sizes (XS–4XL), age-based kids sizes, and free-size variants.
+func isSizeValue(text string) bool {
+	text = strings.TrimSpace(strings.ToUpper(text))
+	if text == "" {
+		return false
+	}
+
+	// Numeric sizes: "38", "40", etc.
+	if n, err := strconv.Atoi(text); err == nil {
+		if n >= 4 && n <= 50 { // shoe (6-12) + clothing (28-50)
+			return true
+		}
+	}
+
+	// Age-based kids sizes: "2-3Y", "4-5 Y", "6-7 YRS", "3-4 YEARS", "12M", "18-24M"
+	if matched, _ := regexp.MatchString(`^\d{1,2}(-\d{1,2})?\s*(Y|YRS|YEARS|M|MOS|MONTHS)$`, text); matched {
+		return true
+	}
+
+	// Letter sizes
+	sizeLabels := map[string]bool{
+		"XS": true, "S": true, "M": true, "L": true,
+		"XL": true, "XXL": true, "2XL": true, "3XL": true,
+		"XXXL": true, "XXXXL": true, "4XL": true,
+		"FREE SIZE": true, "FREESIZE": true, "ONE SIZE": true,
+	}
+	return sizeLabels[text]
+}
 
 // AIService handles AI-powered test generation and analysis
 type AIService struct {
@@ -106,6 +137,97 @@ func (s *AIService) GenerateTestTitle(ctx context.Context, steps []models.TestSt
 	}
 
 	return strings.TrimSpace(response), nil
+}
+
+// VerifyGoalCompletion performs a visual verification asking the AI whether the
+// goal was actually achieved based on the final screenshot and executed steps.
+// This is the last line of defence against false-positive completions.
+func (s *AIService) VerifyGoalCompletion(ctx context.Context, goal string, executedSteps []models.TestStep, screenshot []byte) (bool, string, error) {
+	if len(screenshot) == 0 {
+		return false, "no screenshot available for goal verification", nil
+	}
+
+	// Build step history
+	var stepsLog strings.Builder
+	for _, step := range executedSteps {
+		status := "✓"
+		if step.Status != "passed" {
+			status = "✗"
+		}
+		stepsLog.WriteString(fmt.Sprintf("%d. [%s] %s: %s\n", step.StepNumber, status, step.Action, step.Description))
+	}
+
+	prompt := fmt.Sprintf(`GOAL COMPLETION VERIFICATION
+
+You are a strict QA auditor. Look at the SCREENSHOT and determine if the goal was ACTUALLY achieved.
+
+**GOAL:** %s
+
+**EXECUTED STEPS:**
+%s
+
+**VERIFICATION RULES:**
+- For "add to bag/cart" goals: The screenshot MUST show EITHER:
+  - A success confirmation (toast, "Added to bag", "Go to Bag" button visible)
+  - OR the cart/bag page with the item listed
+  - If you only see a product page, search results, or homepage → NOT COMPLETE
+- For "search" goals: Search results must be visible on screen
+- For "login" goals: The user must be logged in (dashboard/profile visible)
+- For "checkout" goals: Checkout page or order confirmation must be visible
+- For "navigate" goals: The target page must be visible
+
+**IMPORTANT:** Be STRICT. If there is any doubt, return completed=false.
+Look at what is ACTUALLY visible in the screenshot, not what the step log says happened.
+Steps can report "passed" even if the actual browser state is wrong.
+
+Respond with JSON ONLY:
+{
+  "completed": boolean,
+  "confidence": 0.0-1.0,
+  "evidence": "What you see in the screenshot that proves/disproves completion",
+  "reason": "Why you believe the goal is/isn't complete"
+}`, goal, stepsLog.String())
+
+	b64Screenshot := base64.StdEncoding.EncodeToString(screenshot)
+	messages := []map[string]interface{}{
+		{"role": "system", "content": "You are a strict QA auditor. Verify if a test goal was completed by examining the final browser screenshot. Respond in JSON only."},
+		{"role": "user", "content": []map[string]interface{}{
+			{"type": "text", "text": prompt},
+			{"type": "image_url", "image_url": map[string]string{
+				"url": fmt.Sprintf("data:image/png;base64,%s", b64Screenshot),
+			}},
+		}},
+	}
+
+	response, err := s.callAI(ctx, messages, 0.0)
+	if err != nil {
+		return false, fmt.Sprintf("verification AI call failed: %v", err), err
+	}
+
+	// Parse response
+	var result struct {
+		Completed  bool    `json:"completed"`
+		Confidence float64 `json:"confidence"`
+		Evidence   string  `json:"evidence"`
+		Reason     string  `json:"reason"`
+	}
+
+	jsonStr := extractJSON(response)
+	if err := json.Unmarshal([]byte(jsonStr), &result); err != nil {
+		fmt.Printf("⚠️ Goal verification parse error: %v (response: %.200s)\n", err, response)
+		// If we can't parse, assume NOT completed (strict)
+		return false, "could not parse verification response", nil
+	}
+
+	fmt.Printf("🔍 Goal Verification: completed=%v confidence=%.2f evidence='%s'\n", result.Completed, result.Confidence, result.Evidence)
+
+	// Require high confidence for completion
+	if result.Completed && result.Confidence < 0.7 {
+		fmt.Printf("⚠️ Goal verification: AI says completed but confidence too low (%.2f < 0.7). Treating as NOT completed.\n", result.Confidence)
+		return false, fmt.Sprintf("low confidence (%.0f%%): %s", result.Confidence*100, result.Reason), nil
+	}
+
+	return result.Completed, result.Reason, nil
 }
 
 // GenerateTestSummary generates a natural language summary of a test run
@@ -480,8 +602,8 @@ func (s *AIService) callOpenAIWithUsage(ctx context.Context, messages []map[stri
 	var body []byte
 	var executionErr error
 
-	maxRetries := 3
-	backoff := 2 * time.Second
+	maxRetries := 5
+	backoff := 15 * time.Second
 
 	for i := 0; i <= maxRetries; i++ {
 		// Create new request context for each attempt
@@ -656,28 +778,57 @@ func (s *AIService) callGemini(ctx context.Context, messages []map[string]interf
 	}
 
 	url := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent?key=%s", model, s.config.AI.Gemini.APIKey)
-	reqCtx, reqCancel := context.WithTimeout(ctx, 25*time.Second)
-	defer reqCancel()
-	req, err := http.NewRequestWithContext(reqCtx, "POST", url, bytes.NewBuffer(jsonData))
-	if err != nil {
-		return "", err
+	var resp *http.Response
+	var body []byte
+	var executionErr error
+
+	maxRetries := 5
+	backoff := 15 * time.Second
+
+	for i := 0; i <= maxRetries; i++ {
+		reqCtx, reqCancel := context.WithTimeout(ctx, 60*time.Second)
+		defer reqCancel()
+		req, err := http.NewRequestWithContext(reqCtx, "POST", url, bytes.NewBuffer(jsonData))
+		if err != nil {
+			return "", err
+		}
+		req.Header.Set("Content-Type", "application/json")
+
+		resp, executionErr = s.httpClient.Do(req)
+		if executionErr != nil {
+			fmt.Printf("⚠️ Gemini network error (attempt %d/%d): %v\n", i+1, maxRetries+1, executionErr)
+		} else {
+			body, executionErr = io.ReadAll(resp.Body)
+			resp.Body.Close()
+
+			if executionErr == nil && resp.StatusCode == http.StatusOK {
+				executionErr = nil
+				break
+			}
+
+			if executionErr == nil {
+				if resp.StatusCode == 429 || resp.StatusCode >= 500 {
+					fmt.Printf("⚠️ Gemini API error %d (attempt %d/%d): %s\n", resp.StatusCode, i+1, maxRetries+1, string(body))
+					executionErr = fmt.Errorf("Gemini API error %d: %s", resp.StatusCode, string(body))
+				} else {
+					return "", fmt.Errorf("Gemini API error %d: %s", resp.StatusCode, string(body))
+				}
+			}
+		}
+
+		if i < maxRetries {
+			fmt.Printf("⏳ Retrying Gemini in %v...\n", backoff)
+			select {
+			case <-ctx.Done():
+				return "", ctx.Err()
+			case <-time.After(backoff):
+				backoff *= 2
+			}
+		}
 	}
 
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := s.httpClient.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", err
-	}
-
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("Gemini API error: %s", string(body))
+	if executionErr != nil {
+		return "", executionErr
 	}
 
 	var result struct {
@@ -821,12 +972,12 @@ func (s *AIService) callGeminiWithUsage(ctx context.Context, messages []map[stri
 	var body []byte
 	var executionErr error
 
-	maxRetries := 3
-	backoff := 2 * time.Second
+	maxRetries := 5
+	backoff := 15 * time.Second
 
 	for i := 0; i <= maxRetries; i++ {
 		// Create new request for each attempt (body is consumed)
-		reqCtx, reqCancel := context.WithTimeout(ctx, 25*time.Second)
+		reqCtx, reqCancel := context.WithTimeout(ctx, 60*time.Second)
 		defer reqCancel()
 		req, err := http.NewRequestWithContext(reqCtx, "POST", url, bytes.NewBuffer(jsonData))
 		if err != nil {
@@ -959,7 +1110,7 @@ func (s *AIService) callAnthropic(ctx context.Context, messages []map[string]int
 		return "", err
 	}
 
-	reqCtx, reqCancel := context.WithTimeout(ctx, 25*time.Second)
+	reqCtx, reqCancel := context.WithTimeout(ctx, 60*time.Second)
 	defer reqCancel()
 	req, err := http.NewRequestWithContext(reqCtx, "POST", "https://api.anthropic.com/v1/messages", bytes.NewBuffer(jsonData))
 	if err != nil {
@@ -1132,7 +1283,12 @@ Return JSON with:
 }
 
 // DecideNextActionWithCometTree uses the Comet architecture for smarter element selection
-func (s *AIService) DecideNextActionWithCometTree(ctx context.Context, goal string, screenshot []byte, executedSteps []models.TestStep, cometTreeJSON string, openTabsJSON string) ([]models.TestStep, bool, *models.TokenUsage, error) {
+func (s *AIService) DecideNextActionWithCometTree(ctx context.Context, goal string, screenshot []byte, executedSteps []models.TestStep, cometTreeJSON string, openTabsJSON string, currentURL ...string) ([]models.TestStep, bool, *models.TokenUsage, error) {
+	// Extract current URL (optional variadic param for backward compatibility)
+	pageURL := ""
+	if len(currentURL) > 0 {
+		pageURL = currentURL[0]
+	}
 	// Clean Comet tree to remove technical selectors (LLM doesn't need them) and reduce token usage
 	var treeNodes []map[string]interface{}
 	if err := json.Unmarshal([]byte(cometTreeJSON), &treeNodes); err == nil {
@@ -1160,7 +1316,14 @@ func (s *AIService) DecideNextActionWithCometTree(ctx context.Context, goal stri
 					strings.Contains(lowText, "buy now") ||
 					strings.Contains(lowText, "go to bag")
 
-				isSizeSelector := strings.Contains(lowText, "select size") || (tag == "button" && len(text) <= 3) // "XL", "M", "42" etc
+				// Size selector detection — tag-agnostic, uses shared isSizeValue.
+				// E-commerce sites use <button>, <p>, <div>, <span> for size tiles.
+				// Extract first word to handle "S ₹521" or "40 (2 left)" patterns.
+				firstWord := text
+				if spIdx := strings.IndexAny(text, " \n\t₹("); spIdx > 0 {
+					firstWord = text[:spIdx]
+				}
+				isSizeSel := isSizeValue(firstWord) || isSizeValue(text) || strings.Contains(lowText, "select size")
 
 				isPopupClose := strings.Contains(lowText, "close") ||
 					strings.Contains(lowText, "dismiss") ||
@@ -1177,7 +1340,7 @@ func (s *AIService) DecideNextActionWithCometTree(ctx context.Context, goal stri
 
 				if isAddToCart {
 					prioritized = append([]map[string]interface{}{node}, prioritized...) // Prepend
-				} else if isSizeSelector || isForm {
+				} else if isSizeSel || isForm {
 					prioritized = append(prioritized, node)
 				} else if isPopupClose {
 					prioritized = append(prioritized, node)
@@ -1208,11 +1371,23 @@ func (s *AIService) DecideNextActionWithCometTree(ctx context.Context, goal stri
 		if cleanBytes, err := json.Marshal(treeNodes); err == nil {
 			cometTreeJSON = string(cleanBytes)
 		}
+		fmt.Printf("DEBUG AI TREE: %d elements after prioritization. First 600 chars: %.600s\n", len(treeNodes), cometTreeJSON)
 	}
 
 	// Truncate Comet tree to avoid token limits
+	// Save full (non-truncated) tree for guard functions like findSizeButtonInTree
+	fullCometTreeJSON := cometTreeJSON
 	if len(cometTreeJSON) > 15000 {
 		cometTreeJSON = cometTreeJSON[:15000] + "...(truncated)"
+	}
+
+	// Count elements for the prompt
+	treeElementCount := 0
+	{
+		var tmpNodes []json.RawMessage
+		if err := json.Unmarshal([]byte(cometTreeJSON), &tmpNodes); err == nil {
+			treeElementCount = len(tmpNodes)
+		}
 	}
 
 	// Build executed steps summary
@@ -1261,9 +1436,13 @@ Unlike standard agents, you do NOT parse raw HTML. You receive a **Comet Tree**:
 **EXECUTED STEPS SO FAR:**
 %s
 
-**VISIBLE INTERACTABLE ELEMENTS (Comet Tree):**
+**VISIBLE INTERACTABLE ELEMENTS (Comet Tree — %d elements detected):**
 %s
 // Each element has: id, tag, role, text, label, placeholder, type
+// ⚠️ CRITICAL: This tree has %d elements — it is NOT empty. DO NOT claim the tree is empty.
+// If you see elements above, the tree IS populated. Read them carefully.
+// Look for buttons with short text (S, M, L, XL, 6, 7, 8) = SIZE selectors.
+// Look for elements with text containing "ADD TO BAG", "ADD TO CART", "BUY NOW" = purchase buttons.
 // For INPUT elements: use "placeholder" and "type" to identify purpose
 // Example: {"id":"0","tag":"input","placeholder":"Search for products","type":"search"} = search bar
 
@@ -1331,8 +1510,9 @@ LEVEL 5 - VERIFICATION:
       "target": "Semantic description",
       "selector": "[data-comet-id='YOUR_CHOSEN_ID']",
       "selector_type": "css",
-      "value": "text to type or URL",
+      "value": "YYYY-MM-DD for date clicks, otherwise text to type or URL",
       "description": "Short log summary",
+      "metadata": { "widget": "datepicker", "date": "YYYY-MM-DD" },
       "selector_candidates": [
          { "type": "testid", "value": "[data-testid='...']", "confidence": 0.95 },
          { "type": "css", "value": ".btn-primary", "confidence": 0.6 }
@@ -1340,6 +1520,16 @@ LEVEL 5 - VERIFICATION:
     }
   ]
 }
+
+**🚨 DATEPICKER / CALENDAR RULE (MANDATORY — READ BEFORE ANY DATE ACTION) 🚨**
+When you need to select a date in ANY calendar or date picker:
+1. Emit a SINGLE "click" action targeting the DATE FIELD (the input/button that opens the calendar).
+2. Set "value" to the target date in YYYY-MM-DD format (e.g., "2025-08-15").
+3. Optionally also set "metadata": {"widget": "datepicker", "date": "YYYY-MM-DD"}.
+4. The executor AUTOMATICALLY handles: opening the calendar, navigating months, and clicking the correct day.
+5. DO NOT click individual day cells. DO NOT use aria-label date selectors. DO NOT emit separate open/navigate/click steps.
+6. ONE action = ONE complete date selection. Example:
+   {"action": "click", "selector": "#dateField", "value": "2025-08-15", "description": "Select departure date Aug 15"}
 
 **BATCHING AND OPTIMIZATION:**
 - You can return MULTIPLE actions in "next_actions".
@@ -1354,9 +1544,35 @@ LEVEL 5 - VERIFICATION:
 - NEVER use CSS class selectors (e.g. ".desktop-searchBar") or XPath in the "selector" field.
 - Use "selector_candidates" for alternative CSS/XPath selectors — these are for FALLBACK only.
 - If you cannot find a matching element in the Comet Tree, set selector to a robust CSS/XPath fallback.
+- **DATEPICKER REMINDER**: For ANY date/calendar interaction, put the date in "value" as YYYY-MM-DD. Do NOT click day cells directly.
 
 **CRITICAL BEHAVIOR RULES:**
-1. **Search submission**: After typing in a search box, you MUST use a separate "press_key" action with value "Enter" to submit. The "type" action only enters text — it does NOT submit forms. IMPORTANT: provide the SAME selector you used for the "type" action in the "press_key" step, so the system can re-focus the element.
+
+**COMPLETION GUARD (HIGHEST PRIORITY — EVALUATE BEFORE EVERY RESPONSE):**
+- **FILLING A FORM FIELD IS NOT TASK COMPLETION.**
+- **TYPING TEXT IS NOT TASK COMPLETION.**
+- **SELECTING A DROPDOWN OPTION IS NOT TASK COMPLETION.**
+- **SELECTING AN AUTOCOMPLETE SUGGESTION IS NOT TASK COMPLETION.**
+- **SEARCHING FOR A PRODUCT IS NOT TASK COMPLETION.**
+- **VIEWING SEARCH RESULTS IS NOT TASK COMPLETION** (unless the goal is ONLY to search).
+- "completed" MUST be false unless the FINAL OUTCOME page is visible.
+- **MULTI-STEP GOAL ANALYSIS**: Read the goal carefully. If the goal mentions multiple actions (e.g., "add to cart AND verify cart"), ALL actions must be completed before setting completed=true. Do NOT complete early because one sub-goal was achieved.
+- For flight booking: completed=true ONLY when flight results page shows actual flight cards/options. The URL must contain /availability/ or similar results path.
+- For e-commerce / add-to-cart / add-to-bag:
+  • completed=true ONLY when you see a confirmation message ("Added to bag", "Item added", cart badge incremented, "GO TO BAG" button visible).
+  • Being on a Product Detail Page (PDP) is NOT completion — you still need to select a size and click ADD TO BAG.
+  • Clicking a product from search results is NOT completion.
+  • Seeing the product page with price/images is NOT completion.
+  • Viewing search results for a product is NOT completion — you must click a product, select size, and add to cart.
+  • You MUST have clicked ADD TO BAG/CART and seen confirmation before setting completed=true.
+- For search: completed=true ONLY when search results are displayed.
+- For forms: completed=true ONLY when a confirmation/success page is shown.
+- If you are still on the SAME PAGE where the form/search is, completed MUST be false.
+- ASK YOURSELF: "Have I completed EVERY part of the goal? Have I clicked the final action button AND seen its confirmation?" If NO → completed=false.
+- When in doubt, set completed=false and continue with the next logical action.
+
+0. **OVERLAY/DROPDOWN DETECTION (HIGHEST PRIORITY)**: Before ANY other action, visually inspect the screenshot for open overlays, dropdowns, modals, or popups. If you see ANY overlay or dropdown still open (e.g., trip-type dropdown with radio buttons and a Close button, a cookie banner, a marketing popup), your FIRST action MUST dismiss it. Use a press_key action with value Escape on body, or click the visible Close/X button. Do NOT proceed with typing or clicking other fields while an overlay is visible — the overlay will intercept those actions and cause failures.
+1. **Search submission (CRITICAL)**: After typing in a search box, you MUST use a separate "press_key" action with value "Enter" to submit. The "type" action only enters text — it does NOT submit forms. IMPORTANT: provide the SAME selector you used for the "type" action in the "press_key" step, so the system can re-focus the element. **DO NOT click autocomplete suggestions** — they often lack stable selectors, causing repeated failures. Always press Enter to submit the search.
 2. **Wait after navigation**: After any action that causes page navigation (clicking a product, submitting search, clicking a link), use a "wait" action with value "3000" to let the new page fully load before interacting with it. This is CRITICAL for single-page apps and dynamic sites.
 3. **E-commerce product flow**: On e-commerce sites, you MUST follow this exact sequence:
    a. Search for the product → press Enter → wait for results
@@ -1376,7 +1592,15 @@ LEVEL 5 - VERIFICATION:
 8. **press_key action**: Use this to send keyboard events. Set "value" to the key name ("Enter", "Tab", "Escape"). Set "selector" to the element that should receive the keypress. If no specific element, leave selector empty.
 9. **Knowledge Base Priority**: READ the Knowledge Base section above carefully. If it has rules relevant to the current page or action, FOLLOW those rules exactly.
 
-If the Comet Tree is empty, scroll.`, time.Now().Format("2006-01-02"), goal, stepsHistory.String(), cometTreeJSON, openTabsJSON, kbContent)
+**EMPTY COMET TREE HANDLING:**
+- If the Comet Tree is EMPTY or has very few elements, the page may still be loading (common for SPAs).
+- Do NOT blindly scroll. Instead: use a "wait" action with value "3000" FIRST to let the page render.
+- If you have already waited and the tree is still empty, analyze the SCREENSHOT visually:
+  - Look for a search bar, navigation links, buttons, or any interactive element in the image.
+  - Provide a CSS or XPath selector for the element you see (e.g., 'input[type="search"]', '.search-bar', '#searchBox').
+  - Use "selector_candidates" to provide multiple selector options.
+- ONLY scroll if you have already waited AND the screenshot shows content below the fold.
+- NEVER scroll more than 2 times in a row without trying a different action type.`, time.Now().Format("2006-01-02"), goal, stepsHistory.String(), treeElementCount, cometTreeJSON, treeElementCount, openTabsJSON, kbContent)
 
 	systemPrompt := `You are an autonomous browser automation agent with "Comet Architecture".
 Your task is to analyze the Comet Tree and decide the next action.
@@ -1493,6 +1717,7 @@ NEVER: Use XPath as primary strategy (use as last selectorCandidates fallback on
 		Coordinate         []int                      `json:"coordinate"`
 		Description        string                     `json:"description"`
 		SelectorCandidates []models.SelectorCandidate `json:"selector_candidates"`
+		Metadata           map[string]interface{}     `json:"metadata,omitempty"`
 	}
 
 	type DecisionResponse struct {
@@ -1514,9 +1739,433 @@ NEVER: Use XPath as primary strategy (use as last selectorCandidates fallback on
 
 	fmt.Printf("AI Decision - Completed: %v, Reasoning: %s\n", decision.Completed, decision.Reasoning)
 
+	// --- COMPLETION GUARD -------------------------------------------------
+	lowGoal := strings.ToLower(goal)
+
+	// Count consecutive guard/wait actions at the end of step history (across all goal types)
+	// Counts ANY trailing waits/scrolls (including AI-generated ones) toward the escape hatch,
+	// because an AI stuck generating waits is just as stuck as one receiving guard hints.
+	var consecutiveGuardActions int
+	for i := len(executedSteps) - 1; i >= 0; i-- {
+		act := strings.ToLower(executedSteps[i].Action)
+		desc := strings.ToLower(executedSteps[i].Description)
+		if strings.Contains(desc, "guard action") || strings.Contains(desc, "system hint") ||
+			act == "wait" || (act == "scroll" && strings.Contains(desc, "premature")) {
+			consecutiveGuardActions++
+		} else {
+			break
+		}
+	}
+
+	// Guard escape hatch — applies across all goal types
+	guardExhausted := consecutiveGuardActions >= 5
+	if guardExhausted {
+		fmt.Println("⚠️ GUARD ESCAPE: 5+ consecutive guard actions — disabling guard injection for this step")
+	}
+
+	// === Flight booking guard (unchanged) ===
+	isFlightGoal := strings.Contains(lowGoal, "flight") ||
+		(strings.Contains(lowGoal, "book") && (strings.Contains(lowGoal, "travel") || strings.Contains(lowGoal, "airline")))
+	if decision.Completed && isFlightGoal && len(executedSteps) < 8 {
+		fmt.Printf("⚠️ COMPLETION GUARD (flight min-steps): only %d steps (min 8). Overriding.\n", len(executedSteps))
+		decision.Completed = false
+		if len(decision.NextActions) == 0 && decision.NextAction == nil {
+			decision.NextActions = []AgentActionStruct{{Action: "wait", Value: "1000", Description: "Guard: flight goal not yet complete — continuing"}}
+		}
+	}
+
+	// === E-commerce guard (action-evidence based) ===
+	isEcom := strings.Contains(lowGoal, "add to bag") ||
+		strings.Contains(lowGoal, "add to cart") ||
+		strings.Contains(lowGoal, "purchase") ||
+		strings.Contains(lowGoal, "checkout") ||
+		strings.Contains(lowGoal, "buy ") ||
+		strings.Contains(lowGoal, "bag") ||
+		strings.Contains(lowGoal, "cart")
+
+	const ecomMinSteps = 6
+
+	// Inspect executed steps for hard evidence
+	var (
+		hasSizeSelect        bool
+		hasAddToBagClick     bool
+		hasCartOrBagVerify   bool
+		hasProductSearch     bool // Has the user typed a search query?
+		hasProductClick      bool // Has the user clicked a product from results?
+		consecutiveHintWaits int  // count of consecutive SYSTEM HINT waits at the end of history
+	)
+
+	for _, s := range executedSteps {
+		act := strings.ToLower(s.Action)
+		desc := strings.ToLower(s.Description)
+		target := strings.ToLower(s.Target)
+
+		// Product search: typing in a search box or pressing enter for search
+		if (act == "type" || act == "press_key") && s.Status == "passed" &&
+			(strings.Contains(desc, "search") || strings.Contains(target, "search")) {
+			hasProductSearch = true
+		}
+
+		// Product click: clicking a SPECIFIC product from search results (navigates to PDP)
+		// Must reference a concrete product ("click on the first product", "click product details")
+		// NOT triggered by category links ("click T-Shirts link") or generic "search results" nav.
+		isSearchOrCategoryClick := strings.Contains(desc, "search bar") || strings.Contains(desc, "search box") ||
+			strings.Contains(desc, "search for") || strings.Contains(desc, "begin product search") ||
+			strings.Contains(desc, "submit search") || strings.Contains(desc, "search result") ||
+			strings.Contains(desc, "view the search") || strings.Contains(desc, "link to view") ||
+			strings.Contains(desc, "category") || strings.Contains(desc, "filter")
+		if act == "click" && s.Status == "passed" && !isSearchOrCategoryClick &&
+			(strings.Contains(desc, "product detail") || strings.Contains(desc, "product page") ||
+				(strings.Contains(desc, "first product") || strings.Contains(desc, "click on the") && strings.Contains(desc, "product")) ||
+				strings.Contains(desc, "click on product") || strings.Contains(desc, "view product") ||
+				strings.Contains(desc, "open product") || strings.Contains(desc, "select a product")) {
+			hasProductClick = true
+		}
+
+		// Size selection: click on size tiles/buttons (must have passed)
+		if act == "click" && s.Status == "passed" && (strings.Contains(desc, "size") || strings.Contains(target, "size")) {
+			hasSizeSelect = true
+		}
+
+		// Add-to-bag/cart click (must have passed)
+		if act == "click" && s.Status == "passed" &&
+			(strings.Contains(desc, "add to bag") || strings.Contains(desc, "add to cart") ||
+				strings.Contains(desc, "go to bag") ||
+				strings.Contains(target, "add to bag") || strings.Contains(target, "add to cart")) {
+			hasAddToBagClick = true
+		}
+
+		// Cart/bag visible or verification step (must have passed)
+		if s.Status == "passed" &&
+			(strings.Contains(desc, "shopping bag") || strings.Contains(desc, "cart page") ||
+				strings.Contains(desc, "bag page") || strings.Contains(desc, "verify item in bag") ||
+				strings.Contains(target, "shopping bag") || strings.Contains(target, "cart page")) {
+			hasCartOrBagVerify = true
+		}
+
+		// Track trailing SYSTEM HINT waits
+		if act == "wait" && strings.Contains(desc, "system hint") {
+			consecutiveHintWaits++
+		} else {
+			consecutiveHintWaits = 0
+		}
+	}
+
+	// === Helper: find size buttons in Comet tree ===
+	// Tag-agnostic: accepts button, p, div, span, li, a — Myntra uses <p> for sizes.
+	// Uses shared isSizeValue helper for consistent detection.
+	findSizeButtonInTree := func() *AgentActionStruct {
+		var treeEntries []map[string]interface{}
+		if err := json.Unmarshal([]byte(fullCometTreeJSON), &treeEntries); err != nil {
+			return nil
+		}
+		acceptedTags := map[string]bool{
+			"button": true, "p": true, "div": true, "span": true, "li": true, "a": true,
+		}
+		// Words that indicate a node is NOT a size button (e.g. "8 Ratings", "4 Stars")
+		rejectWords := []string{"rating", "review", "star", "item", "product",
+			"men", "women", "boy", "girl", "shirt", "pant", "cotton",
+			"brand", "printed", "striped", "solid", "casual", "wear",
+			"fit", "highlander", "discount", "offer", "measurement",
+			"model", "chest", "chart", "select", "similar", "view"}
+
+		scanned := 0
+		for _, node := range treeEntries {
+			text, _ := node["text"].(string)
+			id, _ := node["id"].(string)
+			tag, _ := node["tag"].(string)
+			if id == "" || text == "" {
+				continue
+			}
+			// Only accept known clickable-ish tags
+			if !acceptedTags[tag] {
+				continue
+			}
+			scanned++
+			// Reject overly long text — real size buttons are short
+			trimText := strings.TrimSpace(text)
+			if len(trimText) > 30 {
+				continue
+			}
+			// Extract first token (handles "S ₹521", "40 (2 left)", "M (Out of Stock)")
+			firstWord := trimText
+			if spIdx := strings.IndexAny(trimText, " \n\t₹("); spIdx > 0 {
+				firstWord = trimText[:spIdx]
+			}
+			if !isSizeValue(firstWord) && !isSizeValue(trimText) {
+				continue
+			}
+			// Reject false positives: remaining text must not contain non-size words
+			rest := strings.ToLower(strings.TrimSpace(trimText[len(firstWord):]))
+			rejected := false
+			for _, w := range rejectWords {
+				if strings.Contains(rest, w) {
+					rejected = true
+					break
+				}
+			}
+			if rejected {
+				continue
+			}
+			sizeLabel := strings.ToUpper(firstWord)
+			fmt.Printf("🎯 GUARD: Found size button in Comet tree: id=%s tag=%s text='%s' match='%s'\n", id, tag, text, sizeLabel)
+			return &AgentActionStruct{
+				Action:      "click",
+				Target:      fmt.Sprintf("Select size %s", sizeLabel),
+				Selector:    fmt.Sprintf("[data-comet-id='%s']", id),
+				Description: fmt.Sprintf("GUARD ACTION: Clicking size '%s' (prerequisite before Add to Bag)", sizeLabel),
+			}
+		}
+		fmt.Printf("⚠️ findSizeButtonInTree: scanned %d nodes (of %d total), no size found\n", scanned, len(treeEntries))
+		return nil
+	}
+
+	// === Helper: find Add to Bag button in Comet tree ===
+	findAddToBagInTree := func() *AgentActionStruct {
+		var treeEntries []map[string]interface{}
+		if err := json.Unmarshal([]byte(fullCometTreeJSON), &treeEntries); err != nil {
+			return nil
+		}
+		for _, node := range treeEntries {
+			text, _ := node["text"].(string)
+			id, _ := node["id"].(string)
+			lowText := strings.ToLower(strings.TrimSpace(text))
+			if id != "" && (strings.Contains(lowText, "add to bag") || strings.Contains(lowText, "add to cart") || strings.Contains(lowText, "buy now")) {
+				fmt.Printf("🎯 GUARD: Found Add-to-Bag button in Comet tree: id=%s text='%s'\n", id, text)
+				return &AgentActionStruct{
+					Action:      "click",
+					Target:      text,
+					Selector:    fmt.Sprintf("[data-comet-id='%s']", id),
+					Description: fmt.Sprintf("GUARD ACTION: Clicking '%s'", text),
+				}
+			}
+		}
+		return nil
+	}
+
+	// Track whether we're on a Product Detail Page (used by ecom guard and done-strip)
+	onProductPage := false
+
+	if isEcom {
+		stepCount := len(executedSteps)
+
+		// === CONTEXT CHECK: determine page type BEFORE applying completion rules ===
+		// PDP URLs typically contain /buy, /product/, etc.
+		// Listing/search URLs contain ?rawQuery=, /search, etc.
+		lowURL := strings.ToLower(pageURL)
+		isListingURL := strings.Contains(lowURL, "rawquery=") || strings.Contains(lowURL, "/search") ||
+			strings.HasSuffix(lowURL, "/t-shirt") || strings.HasSuffix(lowURL, "/shoes") ||
+			strings.Contains(lowURL, "?q=") || strings.Contains(lowURL, "?query=")
+		isPDPURL := strings.Contains(lowURL, "/buy") || strings.Contains(lowURL, "/product/") ||
+			strings.Contains(lowURL, "/dp/") || strings.Contains(lowURL, "/p/")
+
+		if isPDPURL {
+			onProductPage = true
+			fmt.Printf("🔍 PDP detected from URL: %s\n", pageURL)
+		} else if isListingURL {
+			onProductPage = false
+			fmt.Printf("📋 Listing/search page detected from URL: %s (NOT PDP)\n", pageURL)
+		} else {
+			// URL is ambiguous (e.g. category page like /tshirts). Default to NOT PDP.
+			// The Comet tree content check below will upgrade to PDP if "ADD TO BAG" is found.
+			onProductPage = false
+			fmt.Printf("❓ Ambiguous URL (not PDP/listing): %s — defaulting to non-PDP\n", pageURL)
+		}
+
+		// Also detect PDP from Comet tree content (size buttons or "ADD TO BAG" present = PDP)
+		if !onProductPage {
+			var treeEntries []map[string]interface{}
+			if err := json.Unmarshal([]byte(fullCometTreeJSON), &treeEntries); err == nil {
+				for _, node := range treeEntries {
+					text, _ := node["text"].(string)
+					lowText := strings.ToLower(strings.TrimSpace(text))
+					if strings.Contains(lowText, "add to bag") || strings.Contains(lowText, "add to cart") ||
+						strings.Contains(lowText, "select size") {
+						onProductPage = true
+						fmt.Println("🔍 PDP detected from Comet tree content (found add-to-bag/size selector)")
+						break
+					}
+				}
+			}
+		}
+
+		fmt.Printf("📍 E-com context: search=%v productClick=%v onPDP=%v sizeSelect=%v addToBag=%v guardStreak=%d\n",
+			hasProductSearch, hasProductClick, onProductPage, hasSizeSelect, hasAddToBagClick, consecutiveGuardActions)
+
+		// === COMPLETION EVIDENCE CHECK (context-aware) ===
+		// Only enforce size requirement when actually on a PDP where sizes exist.
+		// Always enforce add-to-bag evidence since the goal requires cart interaction.
+		if decision.Completed {
+			if stepCount < ecomMinSteps || !hasAddToBagClick {
+				fmt.Printf("⚠️ COMPLETION GUARD (ecom): blocking completion. steps=%d addToBag=%v onPDP=%v\n",
+					stepCount, hasAddToBagClick, onProductPage)
+				decision.Completed = false
+			} else if onProductPage && !hasSizeSelect {
+				fmt.Printf("⚠️ COMPLETION GUARD (ecom): blocking completion — on PDP but no size selected. steps=%d\n", stepCount)
+				decision.Completed = false
+			}
+		}
+
+		// === PRE-ACTION GUARD: Block premature bag/cart clicks ===
+		// Only applies when on a PDP (product detail page)
+		if !guardExhausted && onProductPage && !hasSizeSelect && len(decision.NextActions) > 0 {
+			hasPrematureBagClick := false
+			for _, act := range decision.NextActions {
+				lowDesc := strings.ToLower(act.Description)
+				lowTarget := strings.ToLower(act.Target)
+				if act.Action == "click" &&
+					(strings.Contains(lowDesc, "bag") || strings.Contains(lowDesc, "cart") ||
+						strings.Contains(lowTarget, "bag") || strings.Contains(lowTarget, "cart") ||
+						strings.Contains(lowDesc, "buy now") || strings.Contains(lowTarget, "buy now")) {
+					hasPrematureBagClick = true
+					break
+				}
+			}
+			if hasPrematureBagClick {
+				fmt.Println("🚫 PRE-ACTION GUARD: AI tried to click bag/cart WITHOUT selecting size first. Replacing with size selection.")
+				if sizeAction := findSizeButtonInTree(); sizeAction != nil {
+					decision.NextActions = []AgentActionStruct{*sizeAction}
+				} else {
+					// No size button found — hint AI to look for sizes (no scroll needed, MutationObserver marks all elements)
+					decision.NextActions = []AgentActionStruct{{
+						Action:      "wait",
+						Value:       "500",
+						Description: "SYSTEM HINT: Select a size before adding to bag. Look in the Comet Tree for elements with text like S/M/L/XL or numbers 28-50.",
+					}}
+				}
+			}
+		}
+
+		// === PRE-ACTION GUARD: Block bag/cart clicks on LISTING page ===
+		// When still on search results (no product clicked), prevent AI from clicking bag icon
+		// and instead encourage it to click a product from the results.
+		if !guardExhausted && !onProductPage && hasProductSearch && !hasProductClick && len(decision.NextActions) > 0 {
+			hasListingBagClick := false
+			for _, act := range decision.NextActions {
+				lowDesc := strings.ToLower(act.Description)
+				lowTarget := strings.ToLower(act.Target)
+				if act.Action == "click" &&
+					(strings.Contains(lowDesc, "bag") || strings.Contains(lowDesc, "cart") ||
+						strings.Contains(lowTarget, "bag") || strings.Contains(lowTarget, "cart") ||
+						strings.Contains(lowDesc, "bag icon") || strings.Contains(lowTarget, "useraction")) {
+					hasListingBagClick = true
+					break
+				}
+			}
+			if hasListingBagClick {
+				fmt.Println("🚫 LISTING GUARD: AI tried to click bag/cart on search results page. Replacing with product click.")
+				// Try to find a product link in the Comet tree
+				var treeEntries []map[string]interface{}
+				productAction := (*AgentActionStruct)(nil)
+				if err := json.Unmarshal([]byte(fullCometTreeJSON), &treeEntries); err == nil {
+					for _, node := range treeEntries {
+						tag, _ := node["tag"].(string)
+						text, _ := node["text"].(string)
+						href, _ := node["href"].(string)
+						lowHref := strings.ToLower(href)
+						// Look for product links (Myntra product links contain /buy or product names)
+						if tag == "a" && len(text) > 5 && (strings.Contains(lowHref, "/buy") || strings.Contains(lowHref, "/product")) {
+							sel := ""
+							if id, ok := node["id"].(string); ok && id != "" {
+								sel = fmt.Sprintf("[data-comet-id='%s']", id)
+							}
+							productAction = &AgentActionStruct{
+								Action:      "click",
+								Selector:    sel,
+								Target:      text,
+								Description: fmt.Sprintf("Click on product: %s", text),
+							}
+							break
+						}
+					}
+				}
+				if productAction != nil {
+					fmt.Printf("🎯 LISTING GUARD: Found product to click: %s\n", productAction.Target)
+					decision.NextActions = []AgentActionStruct{*productAction}
+				} else {
+					// No product link found in tree — inject a scroll + hint
+					decision.NextActions = []AgentActionStruct{{
+						Action:      "scroll",
+						Value:       "down",
+						Description: "GUARD ACTION: On search results page — scroll to see product listings. Click a product to view its details before adding to cart.",
+					}}
+				}
+			}
+		}
+
+		// === SMART ACTION INJECTION (replaces passive wait hints) ===
+		// When the AI returned no actions (completion blocked), try to inject REAL clickable
+		// actions from the Comet tree instead of passive wait hints.
+		// Only inject size/bag hints when on a PDP. On homepage/search results, let AI decide.
+		// Skip if guard is exhausted — let AI choose its own path.
+		if !guardExhausted && !decision.Completed && len(decision.NextActions) == 0 && decision.NextAction == nil {
+			if onProductPage && !hasSizeSelect {
+				// Try to find a size button in the tree and click it directly
+				if sizeAction := findSizeButtonInTree(); sizeAction != nil {
+					fmt.Println("🎯 COMPLETION GUARD (ecom): injecting DIRECT size click from Comet tree")
+					decision.NextActions = []AgentActionStruct{*sizeAction}
+				} else if consecutiveHintWaits >= 2 {
+					// After 2+ failed hint waits and no size in tree, let AI decide freely
+					fmt.Println("⚠️ COMPLETION GUARD (ecom): no size in tree after repeated hints → letting AI decide")
+					// Don't inject scroll — MutationObserver already marks all elements
+					// Fall through to let AI make its own choice
+				} else {
+					fmt.Println("⚠️ COMPLETION GUARD (ecom): injecting hint → select size first")
+					decision.NextActions = []AgentActionStruct{{
+						Action:      "wait",
+						Value:       "500",
+						Description: "SYSTEM HINT: You have NOT selected a size yet. Look at the Comet Tree for button elements with text like S/M/L/XL or numbers. Click one of them.",
+					}}
+				}
+			} else if onProductPage && !hasAddToBagClick {
+				if addAction := findAddToBagInTree(); addAction != nil {
+					fmt.Println("🎯 COMPLETION GUARD (ecom): injecting DIRECT Add-to-Bag click from Comet tree")
+					decision.NextActions = []AgentActionStruct{*addAction}
+				} else {
+					fmt.Println("⚠️ COMPLETION GUARD (ecom): injecting hint → click Add to Bag")
+					decision.NextActions = []AgentActionStruct{{
+						Action:      "wait",
+						Value:       "500",
+						Description: "SYSTEM HINT: Size was selected but you have NOT clicked 'ADD TO BAG' yet. Click the ADD TO BAG / ADD TO CART button.",
+					}}
+				}
+			} else if onProductPage && !hasCartOrBagVerify {
+				fmt.Println("⚠️ COMPLETION GUARD (ecom): injecting hint → verify bag/cart")
+				decision.NextActions = []AgentActionStruct{{
+					Action:      "wait",
+					Value:       "500",
+					Description: "SYSTEM HINT: Item was added to bag but not verified. Open the Shopping Bag / Cart page and confirm the item is listed.",
+				}}
+			} else if onProductPage {
+				fmt.Println("⚠️ COMPLETION GUARD (ecom): injecting wait to re-evaluate state")
+				decision.NextActions = []AgentActionStruct{{
+					Action:      "wait",
+					Value:       "1500",
+					Description: "SYSTEM HINT: re-evaluating page state",
+				}}
+			} else {
+				// NOT on PDP yet (still on homepage/search/listing). Don't inject anything —
+				// let the AI freely choose its next action (e.g. click a product).
+				fmt.Println("ℹ️ COMPLETION GUARD (ecom): not on PDP yet, letting AI decide freely")
+			}
+		}
+	}
+
+	// === Generic search-only guard ===
+	isSearchGoal := strings.Contains(lowGoal, "search") && !isFlightGoal && !isEcom
+	if decision.Completed && isSearchGoal && len(executedSteps) < 3 {
+		fmt.Printf("⚠️ COMPLETION GUARD (search min-steps): only %d steps (min 3). Overriding.\n", len(executedSteps))
+		decision.Completed = false
+		if len(decision.NextActions) == 0 && decision.NextAction == nil {
+			decision.NextActions = []AgentActionStruct{{Action: "wait", Value: "1000", Description: "Guard: search goal not yet complete — continuing"}}
+		}
+	}
+
+	// If all guards passed and decision is still completed, return it
 	if decision.Completed {
 		return nil, true, usage, nil
 	}
+	// --- END COMPLETION GUARD ---------------------------------------------
 
 	var actionsToProcess []AgentActionStruct
 	if len(decision.NextActions) > 0 {
@@ -1525,10 +2174,60 @@ NEVER: Use XPath as primary strategy (use as last selectorCandidates fallback on
 		actionsToProcess = append(actionsToProcess, *decision.NextAction)
 	}
 
-	// Handle "done" action in list
+	// Handle "done" action in list — BUT respect completion guards.
+	// If the guard already blocked completion (decision.Completed was set to false),
+	// a "done" action must NOT bypass it. Strip "done" actions and inject hints instead.
+	hasDoneAction := false
 	for _, act := range actionsToProcess {
 		if act.Action == "done" {
-			return nil, true, usage, nil
+			hasDoneAction = true
+			break
+		}
+	}
+	if hasDoneAction {
+		// Only allow "done" if the completion guard didn't block it.
+		// Since we're past the guard and decision.Completed is false, the guard blocked it.
+		fmt.Println("⚠️ AI returned 'done' action but completion guard blocked it. Stripping 'done' and continuing.")
+		// Remove done actions and keep remaining non-done actions
+		var filtered []AgentActionStruct
+		for _, act := range actionsToProcess {
+			if act.Action != "done" {
+				filtered = append(filtered, act)
+			}
+		}
+		actionsToProcess = filtered
+		// If no actions remain after stripping, inject DIRECT actions from the Comet tree
+		// Skip guard injection if guard is exhausted
+		if len(actionsToProcess) == 0 && !guardExhausted {
+			if isEcom && onProductPage {
+				if !hasSizeSelect {
+					if sizeAction := findSizeButtonInTree(); sizeAction != nil {
+						fmt.Println("🎯 DONE-STRIP: Injecting direct size click from Comet tree")
+						actionsToProcess = []AgentActionStruct{*sizeAction}
+					} else {
+						// No scroll — MutationObserver marks all elements. Hint AI to look for sizes.
+						actionsToProcess = []AgentActionStruct{{Action: "wait", Value: "500", Description: "SYSTEM HINT: You MUST select a size before Add to Bag. Look in the Comet Tree for size buttons (S/M/L/XL, numbers 28-50, or age sizes like 2-3Y)."}}
+					}
+				} else if !hasAddToBagClick {
+					if addAction := findAddToBagInTree(); addAction != nil {
+						fmt.Println("🎯 DONE-STRIP: Injecting direct Add-to-Bag click from Comet tree")
+						actionsToProcess = []AgentActionStruct{*addAction}
+					} else {
+						// No scroll — hint AI to find the Add to Bag button.
+						actionsToProcess = []AgentActionStruct{{Action: "wait", Value: "500", Description: "SYSTEM HINT: You MUST click ADD TO BAG. Look for a button with that text in the Comet Tree."}}
+					}
+				} else {
+					actionsToProcess = []AgentActionStruct{{Action: "wait", Value: "500", Description: "SYSTEM HINT: Goal NOT complete. Verify the item in the shopping bag/cart."}}
+				}
+			} else if isEcom && !onProductPage {
+				// Not on PDP — don't inject hints. Leave actionsToProcess empty so AI error
+				// triggers a fresh decision next loop iteration.
+				fmt.Println("ℹ️ DONE-STRIP: not on PDP — letting AI pick next action freely")
+			} else if isFlightGoal {
+				actionsToProcess = []AgentActionStruct{{Action: "wait", Value: "500", Description: "SYSTEM HINT: Goal NOT complete. Flight results must be visible before task is done."}}
+			} else {
+				actionsToProcess = []AgentActionStruct{{Action: "wait", Value: "500", Description: "SYSTEM HINT: Goal NOT yet achieved. Continue with the next logical action."}}
+			}
 		}
 	}
 
@@ -1554,6 +2253,7 @@ NEVER: Use XPath as primary strategy (use as last selectorCandidates fallback on
 			Description:        description,
 			Reasoning:          decision.Reasoning,
 			SelectorCandidates: act.SelectorCandidates,
+			Metadata:           act.Metadata,
 		}
 		steps = append(steps, step)
 	}
@@ -1602,6 +2302,14 @@ IF action was "Close Popup":
   - Popup still visible
   - Backdrop still present
 
+IF action was "click" and description contains "open" and "dropdown" (e.g., "Open Trip Type dropdown"):
+  SUCCESS signals:
+  - Dropdown/listbox/popover/menu IS NOW visible in AFTER screenshot (it was not visible before)
+  - New options/items have appeared (radio buttons, menu items, list options)
+  FAILURE signals:
+  - No dropdown/popover appeared — screenshots look identical
+  - Dropdown was already open before and nothing changed
+
 IF action was "click" and description contains "one-way", "round trip", "trip type", or any dropdown option selection:
   SUCCESS signals:
   - Dropdown/listbox/popover is NO LONGER visible in AFTER screenshot
@@ -1620,8 +2328,28 @@ IF action was "click" and description contains autocomplete suggestion (e.g., "S
   - Dropdown still showing suggestions
   - Field is empty or shows wrong value
 
+IF action was "type" on a flight booking site (airline, travel):
+  SUCCESS signals:
+  - Text now appears in the target input field
+  - Autocomplete dropdown may have appeared
+  FAILURE signals:
+  - Field is still empty
+  - Text went into wrong field
+  CRITICAL: A successful type action is NEVER task completion. The field being filled is step success, NOT goal completion. Do NOT confuse these.
+
+IF action was "click" and description contains "Search" or "Find Flights" on a flight booking site:
+  SUCCESS signals:
+  - URL changed to contain /availability/ or /results/
+  - Flight cards/rows are now visible with times and prices
+  - The search form is no longer the primary content
+  FAILURE signals:
+  - Still on the same search form page
+  - Error message appeared (e.g., "Please fill in all fields")
+  - Loading spinner appeared but no results loaded
+
 RULE: If NOTHING changed between screenshots = FAILURE
 RULE: Never assume success without visual evidence
+RULE: Step verification checks if the ACTION succeeded, NOT if the overall GOAL is complete. These are different things.
 
 IMAGE 1: BEFORE
 IMAGE 2: AFTER
@@ -1670,7 +2398,9 @@ IMAGE 2: AFTER
 
 	response, err := s.callAI(ctx, messages, 0.0)
 	if err != nil {
-		return false, fmt.Sprintf("AI validation skipped (API error), marking as unverified: %v", err), nil
+		// API error (rate limit, network, etc.) — return error so caller can decide
+		// whether to fail the step or treat as unverified pass
+		return false, "", fmt.Errorf("AI validation skipped (API error): %v", err)
 	}
 
 	// Parse response

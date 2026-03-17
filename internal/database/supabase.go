@@ -12,6 +12,11 @@ import (
 	"github.com/plate-platform/assure-api/internal/models"
 )
 
+// testRunListColumns lists all test_run columns EXCEPT the heavy ones (results, steps_executed)
+// that contain base64 screenshots and can be several MB per row.
+// The full data is fetched only via GetTestRun when a user expands a specific run.
+const testRunListColumns = "id,scenario_id,suite_id,project_id,status,error_message,duration_ms,session_replay,execution_mode,environment,session_id,started_at,completed_at,token_usage"
+
 // SupabaseClient handles all database operations via Supabase REST API
 type SupabaseClient struct {
 	baseURL    string
@@ -685,7 +690,8 @@ func (c *SupabaseClient) DeleteTestScenario(id string) error {
 func (c *SupabaseClient) ListTestRuns(suiteIDOrScenarioID string, page, limit int) ([]models.TestRun, error) {
 	offset := (page - 1) * limit
 	// Try suite_id first, then fall back to scenario_id
-	endpoint := fmt.Sprintf("test_runs?suite_id=eq.%s&select=*&order=started_at.desc&limit=%d&offset=%d", suiteIDOrScenarioID, limit, offset)
+	// Use specific columns to avoid fetching heavy results/screenshots
+	endpoint := fmt.Sprintf("test_runs?suite_id=eq.%s&select=%s&order=started_at.desc&limit=%d&offset=%d", suiteIDOrScenarioID, testRunListColumns, limit, offset)
 	resp, err := c.makeRequest("GET", endpoint, nil)
 	if err != nil {
 		return nil, err
@@ -713,7 +719,8 @@ func (c *SupabaseClient) ListTestRuns(suiteIDOrScenarioID string, page, limit in
 
 func (c *SupabaseClient) ListAllTestRuns(page, limit int) ([]models.TestRun, error) {
 	offset := (page - 1) * limit
-	endpoint := fmt.Sprintf("test_runs?select=*&order=started_at.desc&limit=%d&offset=%d", limit, offset)
+	// Use specific columns to avoid fetching heavy results/screenshots
+	endpoint := fmt.Sprintf("test_runs?select=%s&order=started_at.desc&limit=%d&offset=%d", testRunListColumns, limit, offset)
 	resp, err := c.makeRequest("GET", endpoint, nil)
 	if err != nil {
 		return nil, err
@@ -734,10 +741,10 @@ func (c *SupabaseClient) ListAllTestRuns(page, limit int) ([]models.TestRun, err
 }
 
 func (c *SupabaseClient) ListTestRunsByProject(projectID string, page, limit int) ([]models.TestRun, error) {
-	// To paginate correctly across suites, scenarios, and orphans, we gather IDs first
-	// and then execute a single query with filters.
+	// Use OR filter: project_id directly on test_runs (new runs) + suite_id join (old runs)
+	// This handles both old runs (project_id=null, linked via suite) and new runs (project_id set)
 
-	// 1. Get Suite IDs
+	// Get Suite IDs for this project (for backward compat with old runs)
 	var suiteIDs []string
 	suiteQuery := fmt.Sprintf("test_suites?project_id=eq.%s&select=id", projectID)
 	if resp, err := c.makeRequest("GET", suiteQuery, nil); err == nil && resp.StatusCode == http.StatusOK {
@@ -751,37 +758,15 @@ func (c *SupabaseClient) ListTestRunsByProject(projectID string, page, limit int
 		}
 	}
 
-	// 2. Get Scenario IDs
-	var scenarioIDs []string
-	scenarioQuery := fmt.Sprintf("test_scenarios?project_id=eq.%s&select=id", projectID)
-	if resp, err := c.makeRequest("GET", scenarioQuery, nil); err == nil && resp.StatusCode == http.StatusOK {
-		var scenarios []struct {
-			ID string `json:"id"`
-		}
-		json.NewDecoder(resp.Body).Decode(&scenarios)
-		resp.Body.Close()
-		for _, s := range scenarios {
-			scenarioIDs = append(scenarioIDs, s.ID)
-		}
-	}
-
-	// 3. Build compound query
-	// filtering by: suite_id IN (...) OR scenario_id IN (...) OR results->>project_id eq ...
-
-	orConditions := []string{}
-
+	// Build OR conditions: project_id match OR suite_id in project's suites
+	orConditions := []string{fmt.Sprintf("project_id.eq.%s", projectID)}
 	if len(suiteIDs) > 0 {
 		orConditions = append(orConditions, fmt.Sprintf("suite_id.in.(%s)", strings.Join(suiteIDs, ",")))
 	}
-	if len(scenarioIDs) > 0 {
-		orConditions = append(orConditions, fmt.Sprintf("scenario_id.in.(%s)", strings.Join(scenarioIDs, ",")))
-	}
-	// Add explicit project_id match (for orphans/ad-hoc runs associated with project)
-	orConditions = append(orConditions, fmt.Sprintf("results->>project_id.eq.%s", projectID))
 
 	offset := (page - 1) * limit
-	endpoint := fmt.Sprintf("test_runs?select=*&order=started_at.desc&or=(%s)&limit=%d&offset=%d",
-		strings.Join(orConditions, ","), limit, offset)
+	endpoint := fmt.Sprintf("test_runs?select=%s&order=started_at.desc&or=(%s)&limit=%d&offset=%d",
+		testRunListColumns, strings.Join(orConditions, ","), limit, offset)
 
 	resp, err := c.makeRequest("GET", endpoint, nil)
 	if err != nil {
@@ -1238,7 +1223,12 @@ func (c *SupabaseClient) DeleteProjectTestRuns(projectID string) error {
 	if len(scenarioIDs) > 0 {
 		orConditions = append(orConditions, fmt.Sprintf("scenario_id.in.(%s)", strings.Join(scenarioIDs, ",")))
 	}
-	orConditions = append(orConditions, fmt.Sprintf("results->>project_id.eq.%s", projectID))
+
+	// If no suites or scenarios found, nothing to delete
+	if len(orConditions) == 0 {
+		fmt.Println("DEBUG: No suites or scenarios found for project. Nothing to delete.")
+		return nil
+	}
 
 	fmt.Printf("DEBUG: OR conditions: %v\n", orConditions)
 

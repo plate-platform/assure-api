@@ -91,6 +91,7 @@ type TestStep struct {
 	ClickResults         []ClickResult          `json:"click_results,omitempty"`         // Results from robust click attempts
 	Coordinate           []int                  `json:"coordinate,omitempty"`            // [x, y] for coordinate-based actions
 	Metadata             map[string]interface{} `json:"metadata,omitempty"`
+	Screenshot           []byte                 `json:"-"` // Post-action screenshot (not serialized to JSON)
 }
 
 // SelectorCandidate represents a possible selector for an element with confidence score
@@ -138,6 +139,7 @@ type TestRun struct {
 	ID            string                 `json:"id,omitempty"`
 	ScenarioID    string                 `json:"scenario_id,omitempty"`
 	SuiteID       string                 `json:"suite_id,omitempty"`
+	ProjectID     string                 `json:"project_id,omitempty"`
 	TestCaseID    string                 `json:"test_case_id,omitempty"` // Derived from suite/test case relationship
 	Status        string                 `json:"status,omitempty"`       // pending, running, passed, failed, cancelled
 	ErrorMessage  string                 `json:"error_message,omitempty"`

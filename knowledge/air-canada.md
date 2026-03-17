@@ -5,6 +5,9 @@ The site has an unstable Comet Tree (IDs sometimes point to header search or log
 - **MANDATORY**: Use the specific CSS IDs provided below as your PRIMARY selector.
 - **DO NOT** use elements in the header area (Logo, Site Search, Menu) for flight inputs.
 - **IGNORE** Comet IDs 0-50 for flight search actions.
+- **SEARCH BUTTON**: The flight search button selector is `#bkmg-desktop_findButton`. 
+  DO NOT use `.abc-input-field-control` (header search icon) or any Comet ID for Search.
+  The element at ~(769, 32) is the HEADER search icon — it is NOT the flight Search button.
 
 ## RULE 10: Stuck State Recovery — "From" field open with placeholder
 
@@ -40,21 +43,28 @@ is still open — but if the AI is generating the batch manually, it MUST includ
 This step must immediately follow ANY trip-type option click in the batch.
 Without it, the dropdown stays open, intercepts subsequent clicks, and causes repeated failures.
 
-## RULE 1: Calendar State Detection (HIGHEST PRIORITY)
+## RULE 1: Date Selection — USE DATEPICKER CONVENTION (HIGHEST PRIORITY)
 
-IF the screenshot shows a calendar overlay:
-- The date picker is ALREADY OPEN.
-- **IMMEDIATE ACTION**: Click the target date tile (Selector: `[aria-label*='March 6, 2026']`).
-- Do NOT click the date field again.
+DO NOT click individual day cells. DO NOT use aria-label date selectors like `[aria-label*='March 6']`.
+The executor has a built-in datepicker helper that handles calendar navigation automatically.
+
+**To select a date, emit ONE click action:**
+```json
+{"action": "click", "selector": "#bkmgFlights-travelDates_1", "value": "YYYY-MM-DD", "description": "Select departure date"}
+```
+- Set "selector" to the date FIELD (the button/input that opens the calendar): `#bkmgFlights-travelDates_1`
+- Set "value" to the target date in YYYY-MM-DD format (e.g., "2025-08-15")
+- The system will: open the calendar → navigate to the correct month → click the day → close
+
+IF the calendar is already open in the screenshot, STILL emit the same action. The system handles it.
 
 ## RULE 2: Date Calculation
-March 6, 2026 is 2 weeks from today (Feb 20).
+Calculate the departure date as exactly 2 weeks (14 days) from today's date. Use YYYY-MM-DD format.
 
-## RULE 3: Date Selection (MANDATORY SEQUENCE)
-
-1. IF calendar CLOSED: Click `[data-comet-id='138']` or `#bkmgFlights-travelDates_1`
-2. IF calendar OPEN: Click `[aria-label*='March 6, 2026']`
-   Coordinate fallback: `[921, 539]`
+## RULE 3: Date Field Selector
+The departure date field selector is: `#bkmgFlights-travelDates_1`
+Alternative Comet selector: `[data-comet-id='138']`
+ALWAYS use "click" action with "value" set to the YYYY-MM-DD date string. NEVER click day cells directly.
 
 ## RULE 4: Departing From / Arriving To Fields
 
@@ -111,9 +121,8 @@ Recommended Batch for AI:
   {"action": "wait", "value": "1500"},
   {"action": "click", "selector": "#flightsDestinationLocationSearchResult0", "description": "Select Vancouver suggestion"},
   {"action": "wait", "value": "500"},
-  {"action": "click", "selector": "#bkmgFlights-travelDates_1", "description": "Open Calendar"},
-  {"action": "click", "selector": "[aria-label*='March 6, 2026']", "description": "Select March 6 date"},
-  {"action": "click", "selector": ".container__find-btn", "description": "Click Search"}
+  {"action": "click", "selector": "#bkmgFlights-travelDates_1", "value": "YYYY-MM-DD", "description": "Select departure date (use datepicker helper)"},
+  {"action": "click", "selector": "#bkmg-desktop_findButton", "description": "Click Search flights button"}
 ]
 ```
 
@@ -121,8 +130,41 @@ Recommended Batch for AI:
 Only click Search when:
 ✓ Departing says "Toronto YYZ"
 ✓ Arriving says "Vancouver YVR"
-✓ Calendar is CLOSED (date selected)
+✓ Date field shows the selected date
 ✓ Trip Type is "One-way"
+
+**Search Button Selector**: `#bkmg-desktop_findButton`
+**DO NOT** use Comet IDs or `.abc-input-field-control` (that is the HEADER search icon, not the booking form Search button).
+If `#bkmg-desktop_findButton` is not found, use fallback: `button.abc-button[class*="find"]` or text search for the "Search" button inside the booking form (below the date field, NOT in the header).
+
+## RULE 11: COMPLETION CRITERIA (CRITICAL — READ BEFORE EVERY DECISION)
+
+The goal is ONLY completed when the **flight results page** is visible. This means:
+- The URL contains `/availability/` (e.g., `/availability/rt/outbound`)
+- Flight cards/rows are visible listing departure times, prices, airlines
+- The search form is NO LONGER the primary content on screen
+
+**THESE ARE NOT COMPLETION — DO NOT SET completed=true:**
+- ❌ Typing a city name into the Departing or Arriving field
+- ❌ Selecting an autocomplete suggestion (e.g., "YTO Toronto")
+- ❌ Selecting One-way trip type
+- ❌ Opening or closing the calendar
+- ❌ Selecting a date on the calendar
+- ❌ The search form is filled out but Search has NOT been clicked
+- ❌ The Search button has been clicked but results have NOT loaded yet
+
+**THE ONLY VALID COMPLETION STATE:**
+- ✅ Flight results page is showing with actual flight options/cards
+- ✅ OR an explicit error page says "no flights available" (task is done, no more actions possible)
+
+**MANDATORY STEP SEQUENCE (every step is required before completion):**
+1. Select One-way trip type
+2. Type origin city → Select autocomplete suggestion
+3. Type destination city → Select autocomplete suggestion  
+4. Open calendar → Navigate to correct month → Select date
+5. Click Search/Find Flights button
+6. Wait for results page to load
+7. ONLY NOW can completed=true
 
 ## RULE 8: Pre-Type Field State — MANDATORY
 

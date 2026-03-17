@@ -346,12 +346,15 @@ func (s *Server) ExecuteAutonomous(ctx context.Context, input *ExecuteAutonomous
 		}
 
 		// Create initial test run
+		now := time.Now()
 		initialRun := &models.TestRun{
 			Status:        "running",
 			Environment:   "autonomous",
 			ExecutionMode: "autonomous",
 			SuiteID:       suiteID,
+			ProjectID:     input.Body.ProjectID,
 			TestCaseID:    input.Body.TestCaseID,
+			StartedAt:     &now,
 			Results: map[string]interface{}{
 				"goal":         input.Body.Goal,
 				"steps":        []map[string]interface{}{},
@@ -464,6 +467,19 @@ func (s *Server) ExecuteAutonomous(ctx context.Context, input *ExecuteAutonomous
 				// Update test run in DB
 				s.services.DB.UpdateTestRun(capturedTestRunID, run)
 				fmt.Printf("Updated test run %s with step %d (status: %s)\n", capturedTestRunID, action.StepNumber, stepResult["status"])
+
+				// Publish SSE event for real-time UI updates
+				s.sseHub.Publish(SSEEvent{
+					Type:  "step_complete",
+					RunID: capturedTestRunID,
+					Data: map[string]interface{}{
+						"step":         stepResult,
+						"total_steps":  len(steps),
+						"passed_steps": passed,
+						"failed_steps": failed,
+						"status":       "running",
+					},
+				})
 			}
 		}
 
@@ -478,41 +494,95 @@ func (s *Server) ExecuteAutonomous(ctx context.Context, input *ExecuteAutonomous
 				}
 				s.services.DB.UpdateTestRun(capturedTestRunID, failedRun)
 			}
+			// Notify SSE subscribers of failure
+			if capturedTestRunID != "" {
+				s.sseHub.Publish(SSEEvent{
+					Type:  "run_failed",
+					RunID: capturedTestRunID,
+					Data: map[string]interface{}{
+						"status": "failed",
+						"error":  err.Error(),
+					},
+				})
+			}
 			return
 		}
 
 		// IMMEDIATELY update DB status so the UI stops showing "running"
 		// This must happen before any slow operations (scenario creation, summary generation)
-		// Use retry logic to handle transient network/DNS failures
+		// CRITICAL: Use time.Sleep (NOT bgCtx) for retry delays — we MUST persist final
+		// status even if the context was cancelled (e.g. user clicked Stop).
+		//
+		// IMPORTANT: Strip screenshots from the immediate status payload.
+		// The full results with screenshots can be several MB, causing Supabase timeouts.
+		// The lightweight status-only update MUST succeed. Full data goes in the final update.
 		if capturedTestRunID != "" && s.services.DB != nil {
+			now := time.Now()
+
+			// Build lightweight results (steps without screenshots)
+			lightResults := make(map[string]interface{})
+			for k, v := range testRun.Results {
+				if k == "steps" {
+					// Strip screenshots from steps for the lightweight update
+					if rawSteps, ok := v.([]map[string]interface{}); ok {
+						cleanSteps := make([]map[string]interface{}, len(rawSteps))
+						for i, step := range rawSteps {
+							cleanStep := make(map[string]interface{})
+							for sk, sv := range step {
+								if sk != "screenshot" {
+									cleanStep[sk] = sv
+								}
+							}
+							cleanSteps[i] = cleanStep
+						}
+						lightResults[k] = cleanSteps
+					} else {
+						lightResults[k] = v // fallback: include as-is
+					}
+				} else {
+					lightResults[k] = v
+				}
+			}
+
 			immediateUpdate := &models.TestRun{
-				Status:  testRun.Status,
-				Results: testRun.Results,
+				Status:      testRun.Status,
+				Results:     lightResults,
+				CompletedAt: &now,
 			}
 			var updateErr error
-			for attempt := 1; attempt <= 3; attempt++ {
+			for attempt := 1; attempt <= 5; attempt++ {
 				updateErr = s.services.DB.UpdateTestRun(capturedTestRunID, immediateUpdate)
 				if updateErr == nil {
 					fmt.Printf("✓ Test run %s status updated to '%s' immediately\n", capturedTestRunID, testRun.Status)
 					break
 				}
-				fmt.Printf("⚠️  Attempt %d/3: failed to update test run status: %v\n", attempt, updateErr)
-				if attempt < 3 {
-					retryDelay := time.Duration(attempt*2+1) * time.Second
+				fmt.Printf("⚠️  Attempt %d/5: failed to update test run status: %v\n", attempt, updateErr)
+				if attempt < 5 {
+					retryDelay := time.Duration(attempt*2) * time.Second
 					fmt.Printf("   Retrying in %v...\n", retryDelay)
-					// Fix: Non-blocking sleep with context support
-					select {
-					case <-bgCtx.Done():
-						fmt.Printf("   Abort retry: context cancelled\n")
-						return
-					case <-time.After(retryDelay):
-						// Continue to next attempt
-					}
+					time.Sleep(retryDelay) // Do NOT use bgCtx here — must persist regardless
 				}
 			}
 			if updateErr != nil {
-				fmt.Printf("❌ CRITICAL: Could not update test run %s status to '%s' after 3 attempts. Run will remain as 'running' until server restart cleanup.\n", capturedTestRunID, testRun.Status)
+				fmt.Printf("❌ CRITICAL: Could not update test run %s status to '%s' after 5 attempts. Run will remain as 'running' until server restart cleanup.\n", capturedTestRunID, testRun.Status)
 			}
+
+			// ALWAYS publish SSE event for run completion — even if DB update failed.
+			// This ensures the frontend gets notified in real-time regardless of DB state.
+			eventType := "run_complete"
+			if testRun.Status == "failed" {
+				eventType = "run_failed"
+			} else if testRun.Status == "cancelled" {
+				eventType = "run_cancelled"
+			}
+			s.sseHub.Publish(SSEEvent{
+				Type:  eventType,
+				RunID: capturedTestRunID,
+				Data: map[string]interface{}{
+					"status":       testRun.Status,
+					"completed_at": now.Format(time.RFC3339),
+				},
+			})
 		}
 
 		// Use the ID we created earlier
@@ -573,11 +643,22 @@ func (s *Server) ExecuteAutonomous(ctx context.Context, input *ExecuteAutonomous
 			}
 
 			// Update the test run with final data (whether we created a scenario or not)
+			// Use retry logic — this is the final chance to persist data
 			if capturedTestRunID != "" {
-				if err := s.services.DB.UpdateTestRun(capturedTestRunID, testRun); err != nil {
-					fmt.Printf("Warning: failed to update test run: %v\n", err)
-				} else {
-					fmt.Printf("Updated test run %s with final results (Status: %s)\n", capturedTestRunID, testRun.Status)
+				var finalErr error
+				for attempt := 1; attempt <= 3; attempt++ {
+					finalErr = s.services.DB.UpdateTestRun(capturedTestRunID, testRun)
+					if finalErr == nil {
+						fmt.Printf("Updated test run %s with final results (Status: %s)\n", capturedTestRunID, testRun.Status)
+						break
+					}
+					fmt.Printf("⚠️  Final update attempt %d/3 failed: %v\n", attempt, finalErr)
+					if attempt < 3 {
+						time.Sleep(time.Duration(attempt*2) * time.Second)
+					}
+				}
+				if finalErr != nil {
+					fmt.Printf("❌ Final update for test run %s completely failed: %v\n", capturedTestRunID, finalErr)
 				}
 			}
 		}
@@ -659,6 +740,59 @@ func (s *Server) StopRecording(ctx context.Context, input *StopRecordingInput) (
 
 	output := &StopRecordingOutput{}
 	output.Body.Steps = steps
+	return output, nil
+}
+
+// PollRecordingActionsInput for polling captured actions from an active recording session
+type PollRecordingActionsInput struct {
+	SessionID string `path:"sessionId" doc:"Recording session ID"`
+}
+
+// PollRecordingActionsOutput returns newly captured actions
+type PollRecordingActionsOutput struct {
+	Body struct {
+		Actions []RecordedActionDTO `json:"actions"`
+	}
+}
+
+// RecordedActionDTO is the JSON-friendly representation of a recorded action
+type RecordedActionDTO struct {
+	Action      string `json:"action"`
+	Selector    string `json:"selector"`
+	Target      string `json:"target"`
+	Value       string `json:"value"`
+	Description string `json:"description"`
+	Timestamp   string `json:"timestamp"`
+}
+
+func (s *Server) PollRecordingActions(ctx context.Context, input *PollRecordingActionsInput) (*PollRecordingActionsOutput, error) {
+	if s.services.Recorder == nil {
+		return nil, fmt.Errorf("recorder service not configured")
+	}
+
+	events, err := s.services.Recorder.PollRecordedActions(input.SessionID)
+	if err != nil {
+		return nil, err
+	}
+
+	output := &PollRecordingActionsOutput{}
+	for _, ev := range events {
+		desc := ""
+		if ev.Metadata != nil {
+			if d, ok := ev.Metadata["description"].(string); ok {
+				desc = d
+			}
+		}
+		output.Body.Actions = append(output.Body.Actions, RecordedActionDTO{
+			Action:      ev.Type,
+			Selector:    ev.Selector,
+			Target:      ev.URL,
+			Value:       ev.Value,
+			Description: desc,
+			Timestamp:   ev.Timestamp.Format(time.RFC3339Nano),
+		})
+	}
+
 	return output, nil
 }
 
@@ -757,21 +891,28 @@ type StopTestRunOutput struct {
 }
 
 func (s *Server) StopTestRun(ctx context.Context, input *StopTestRunInput) (*StopTestRunOutput, error) {
+	fmt.Printf("🛑 StopTestRun API called for run: %s\n", input.ID)
+
 	s.runMu.Lock()
 	cancelFn, exists := s.runningTests[input.ID]
 	if exists {
 		cancelFn()
 		delete(s.runningTests, input.ID)
+		fmt.Printf("🛑 Cancelled context for test run %s\n", input.ID)
+	} else {
+		fmt.Printf("⚠️  Test run %s not found in active runs map\n", input.ID)
 	}
 	s.runMu.Unlock()
 
 	// Update test run status in DB regardless
 	if s.services.DB != nil {
 		run, err := s.services.DB.GetTestRun(input.ID)
-		if err == nil && run != nil && run.Status == "running" {
+		if err == nil && run != nil && (run.Status == "running" || run.Status == "pending") {
 			run.Status = "cancelled"
+			now := time.Now()
+			run.CompletedAt = &now
 			s.services.DB.UpdateTestRun(input.ID, run)
-			fmt.Printf("🛑 Test run %s cancelled via stop API\n", input.ID)
+			fmt.Printf("🛑 Test run %s marked as cancelled in DB\n", input.ID)
 		}
 	}
 

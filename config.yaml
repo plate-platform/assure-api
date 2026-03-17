@@ -33,11 +33,11 @@ browserbase:
 ai:
   provider: "gemini"
   openai:
-    api_key: "${OPENAI_API_KEY}"
+    api_key: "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"
     model: "gpt-4o"
   anthropic:
     api_key: "${ANTHROPIC_API_KEY}"
     model: "claude-3-5-sonnet-20241022"
   gemini:
     api_key: "AIzaSyDC9ox26B734z9nYoDdUx1J1bXgGUkfc4c"
-    model: "gemini-3-pro-preview"
+    model: "gemini-2.0-flash"

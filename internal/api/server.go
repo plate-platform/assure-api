@@ -2,10 +2,12 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/danielgtaylor/huma/v2/adapters/humagin"
@@ -16,6 +18,62 @@ import (
 	"github.com/plate-platform/plate-auth-common/permissions"
 )
 
+// SSEEvent represents a Server-Sent Event for real-time test run updates
+type SSEEvent struct {
+	Type  string      `json:"type"` // "step_complete", "run_complete", "run_failed", "run_cancelled"
+	RunID string      `json:"run_id"`
+	Data  interface{} `json:"data"`
+}
+
+// SSEHub manages SSE client connections
+type SSEHub struct {
+	mu      sync.RWMutex
+	clients map[string]map[chan SSEEvent]struct{} // runID -> set of channels
+}
+
+func NewSSEHub() *SSEHub {
+	return &SSEHub{
+		clients: make(map[string]map[chan SSEEvent]struct{}),
+	}
+}
+
+func (h *SSEHub) Subscribe(runID string) chan SSEEvent {
+	ch := make(chan SSEEvent, 32)
+	h.mu.Lock()
+	if h.clients[runID] == nil {
+		h.clients[runID] = make(map[chan SSEEvent]struct{})
+	}
+	h.clients[runID][ch] = struct{}{}
+	h.mu.Unlock()
+	return ch
+}
+
+func (h *SSEHub) Unsubscribe(runID string, ch chan SSEEvent) {
+	h.mu.Lock()
+	if subs, ok := h.clients[runID]; ok {
+		delete(subs, ch)
+		if len(subs) == 0 {
+			delete(h.clients, runID)
+		}
+	}
+	h.mu.Unlock()
+	close(ch)
+}
+
+func (h *SSEHub) Publish(event SSEEvent) {
+	h.mu.RLock()
+	subs := h.clients[event.RunID]
+	h.mu.RUnlock()
+
+	for ch := range subs {
+		select {
+		case ch <- event:
+		default:
+			// Drop if channel is full (slow client)
+		}
+	}
+}
+
 type Server struct {
 	config       *config.Config
 	services     *services.Manager
@@ -23,6 +81,7 @@ type Server struct {
 	api          huma.API
 	runningTests map[string]context.CancelFunc // test run ID -> cancel function
 	runMu        sync.Mutex                    // protects runningTests
+	sseHub       *SSEHub                       // SSE event hub for real-time updates
 }
 
 func NewServer(cfg *config.Config, serviceManager *services.Manager) *Server {
@@ -122,6 +181,7 @@ func NewServer(cfg *config.Config, serviceManager *services.Manager) *Server {
 		router:       router,
 		api:          api,
 		runningTests: make(map[string]context.CancelFunc),
+		sseHub:       NewSSEHub(),
 	}
 
 	server.setupRoutes()
@@ -154,10 +214,70 @@ func (s *Server) cleanupOrphanedRuns() {
 	}
 }
 
+// handleSSE is a raw Gin handler for Server-Sent Events.
+// Clients connect to /api/v1/test-runs/:id/events to receive real-time updates.
+func (s *Server) handleSSE(c *gin.Context) {
+	runID := c.Param("id")
+	if runID == "" {
+		c.JSON(400, gin.H{"error": "run ID required"})
+		return
+	}
+
+	// Set SSE headers
+	c.Header("Content-Type", "text/event-stream")
+	c.Header("Cache-Control", "no-cache")
+	c.Header("Connection", "keep-alive")
+	c.Header("Access-Control-Allow-Origin", "*")
+	c.Header("X-Accel-Buffering", "no") // Disable nginx buffering
+
+	// Subscribe to events for this run
+	ch := s.sseHub.Subscribe(runID)
+	defer s.sseHub.Unsubscribe(runID, ch)
+
+	// Notify client of successful connection
+	connectData, _ := json.Marshal(map[string]string{"status": "connected", "run_id": runID})
+	fmt.Fprintf(c.Writer, "event: connected\ndata: %s\n\n", connectData)
+	c.Writer.Flush()
+
+	// Send keepalive every 15 seconds and forward events
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+
+	clientGone := c.Request.Context().Done()
+	for {
+		select {
+		case <-clientGone:
+			fmt.Printf("SSE client disconnected for run %s\n", runID)
+			return
+		case event, ok := <-ch:
+			if !ok {
+				return // channel closed
+			}
+			data, err := json.Marshal(event.Data)
+			if err != nil {
+				continue
+			}
+			fmt.Fprintf(c.Writer, "event: %s\ndata: %s\n\n", event.Type, data)
+			c.Writer.Flush()
+
+			// If this is a terminal event, close after sending
+			if event.Type == "run_complete" || event.Type == "run_failed" || event.Type == "run_cancelled" {
+				return
+			}
+		case <-ticker.C:
+			fmt.Fprintf(c.Writer, ": keepalive\n\n")
+			c.Writer.Flush()
+		}
+	}
+}
+
 func (s *Server) setupRoutes() {
 	// Permissions endpoints
 	s.router.GET("/api/v1/permissions", permissions.PermissionsHandler())
 	s.router.GET("/api/v1/permissions/can", permissions.CanHandler())
+
+	// SSE endpoint for real-time test run updates (raw Gin, not Huma — requires streaming)
+	s.router.GET("/api/v1/test-runs/:id/events", s.handleSSE)
 
 	// Health check
 	huma.Register(s.api, huma.Operation{
@@ -343,6 +463,15 @@ func (s *Server) setupRoutes() {
 		Tags:        []string{"Test Cases"},
 	}, s.ExecuteTestCase)
 
+	huma.Register(s.api, huma.Operation{
+		OperationID: "replay-test-steps",
+		Method:      "POST",
+		Path:        "/api/v1/test-cases/{id}/replay-steps",
+		Summary:     "Replay Test Steps",
+		Description: "Replay a range of steps from a test case (step-by-step execution)",
+		Tags:        []string{"Test Cases"},
+	}, s.ReplayTestSteps)
+
 	// === Test Scenarios ===
 	huma.Register(s.api, huma.Operation{
 		OperationID: "list-test-scenarios",
@@ -490,6 +619,15 @@ func (s *Server) setupRoutes() {
 		Description: "Stop a recording session and get recorded steps",
 		Tags:        []string{"Recording"},
 	}, s.StopRecording)
+
+	huma.Register(s.api, huma.Operation{
+		OperationID: "poll-recording-actions",
+		Method:      "GET",
+		Path:        "/api/v1/recording/{sessionId}/actions",
+		Summary:     "Poll Recording Actions",
+		Description: "Poll for newly recorded user actions from the browser",
+		Tags:        []string{"Recording"},
+	}, s.PollRecordingActions)
 
 	// === Browser Sessions ===
 	huma.Register(s.api, huma.Operation{

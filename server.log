@@ -1,0 +1,201 @@
+[GIN-debug] [WARNING] Creating an Engine instance with the Logger and Recovery middleware already attached.
+
+[GIN-debug] [WARNING] Running in "debug" mode. Switch to "release" mode in production.
+ - using env:	export GIN_MODE=release
+ - using code:	gin.SetMode(gin.ReleaseMode)
+
+[GIN-debug] GET    /openapi.json             --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
+[GIN-debug] GET    /openapi-3.0.json         --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
+[GIN-debug] GET    /openapi.yaml             --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
+[GIN-debug] GET    /openapi-3.0.yaml         --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
+[GIN-debug] GET    /docs                     --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
+[GIN-debug] GET    /schemas/:schema          --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
+[GIN-debug] GET    /openapi                  --> github.com/plate-platform/assure-api/internal/api.NewServer.func2 (4 handlers)
+[GIN-debug] GET    /api/v1/permissions       --> github.com/plate-platform/assure-api/internal/api.(*Server).setupRoutes.PermissionsHandler.func1 (4 handlers)
+[GIN-debug] GET    /api/v1/permissions/can   --> github.com/plate-platform/assure-api/internal/api.(*Server).setupRoutes.CanHandler.func2 (4 handlers)
+[GIN-debug] GET    /health                   --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
+[GIN-debug] GET    /api/v1/test-projects     --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
+[GIN-debug] POST   /api/v1/test-projects     --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
+[GIN-debug] GET    /api/v1/test-projects/:id --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
+[GIN-debug] PUT    /api/v1/test-projects/:id --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
+[GIN-debug] DELETE /api/v1/test-projects/:id --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
+[GIN-debug] DELETE /api/v1/test-projects/:id/runs --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
+[GIN-debug] GET    /api/v1/test-suites       --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
+[GIN-debug] POST   /api/v1/test-suites       --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
+[GIN-debug] GET    /api/v1/test-suites/:id   --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
+[GIN-debug] PUT    /api/v1/test-suites/:id   --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
+[GIN-debug] DELETE /api/v1/test-suites/:id   --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
+[GIN-debug] GET    /api/v1/test-suites/:id/export --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
+[GIN-debug] POST   /api/v1/test-suites/:id/run --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
+[GIN-debug] GET    /api/v1/test-cases        --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
+[GIN-debug] POST   /api/v1/test-cases        --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
+[GIN-debug] GET    /api/v1/test-cases/:id    --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
+[GIN-debug] PUT    /api/v1/test-cases/:id    --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
+[GIN-debug] DELETE /api/v1/test-cases/:id    --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
+[GIN-debug] POST   /api/v1/test-cases/:id/execute --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
+[GIN-debug] GET    /api/v1/test-scenarios    --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
+[GIN-debug] POST   /api/v1/test-scenarios    --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
+[GIN-debug] GET    /api/v1/test-scenarios/:id --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
+[GIN-debug] PUT    /api/v1/test-scenarios/:id --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
+[GIN-debug] DELETE /api/v1/test-scenarios/:id --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
+[GIN-debug] POST   /api/v1/test-scenarios/:id/execute --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
+[GIN-debug] GET    /api/v1/test-scenarios/:id/export --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
+[GIN-debug] GET    /api/v1/test-runs         --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
+[GIN-debug] GET    /api/v1/test-runs/:id     --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
+[GIN-debug] POST   /api/v1/test-runs         --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
+[GIN-debug] POST   /api/v1/generate-test     --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
+[GIN-debug] POST   /api/v1/analyze-app       --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
+[GIN-debug] POST   /api/v1/ai-chat           --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
+[GIN-debug] POST   /api/v1/execute-autonomous --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
+[GIN-debug] POST   /api/v1/recording/start   --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
+[GIN-debug] POST   /api/v1/recording/:sessionId/stop --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
+[GIN-debug] POST   /api/v1/browser-session/start --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
+[GIN-debug] POST   /api/v1/browser-session/stop --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
+[GIN-debug] POST   /api/v1/browser-session/:id/stop --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
+[GIN-debug] POST   /api/v1/test-runs/:id/stop --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
+[GIN-debug] GET    /api/v1/rag-sources       --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
+[GIN-debug] POST   /api/v1/rag-sources       --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
+[GIN-debug] DELETE /api/v1/rag-sources/:id   --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
+[GIN-debug] GET    /api/v1/cost/metrics      --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
+[GIN-debug] DELETE /api/v1/test-runs/orphans --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
+[GIN-debug] PUT    /api/v1/test-scenarios/:id/feature-toggles --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
+[GIN-debug] GET    /api/v1/click-strategies  --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
+[GIN-debug] PUT    /api/v1/click-strategies/:type --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
+Assure Service started on port 8085
+API Documentation: http://localhost:8085/docs
+[GIN] 2026/02/21 - 10:04:01 | 404 |      21.125µs |             ::1 | POST     "/api/v1/test-runs/execute-autonomous"
+Starting AUTONOMOUS execution for goal: Book a one-way flight from Toronto to Vancouver departing 2 weeks from today at URL: https://www.aircanada.com/ca/en/aco/home.html
+Created test run 9ddb6072-6eaa-4113-9130-67ad4a9105f4 in 'running' state
+Returning test run 9ddb6072-6eaa-4113-9130-67ad4a9105f4 immediately, execution continues in background
+Starting AUTONOMOUS execution for goal: Book a one-way flight from Toronto to Vancouver departing 2 weeks from today
+Creating LOCAL browser session (visible Chrome window)
+[GIN] 2026/02/21 - 10:04:09 | 200 |  424.615458ms |             ::1 | POST     "/api/v1/execute-autonomous"
+✓ Anti-bot-detection measures applied (persistent across navigations)
+Local browser session created: local-1771686249253218000
+Navigating to base URL: https://www.aircanada.com/ca/en/aco/home.html
+Updated test run 9ddb6072-6eaa-4113-9130-67ad4a9105f4 with step 1 (status: passed)
+
+=== AI Agent Decision Loop - Step 2 ===
+DEBUG: Loaded 0 nodes from Up-Front Tree.
+AI Raw Response (first 500 chars): {
+  "completed": false,
+  "reasoning": "The website returned an access denied error. I will try to navigate to the website again.",
+  "next_actions": [
+    {
+      "action": "navigate",
+      "target": "https://www.aircanada.com/ca/en/aco/home.html",
+      "description": "Navigate to the Air Canada website again.",
+      "value": "https://www.aircanada.com/ca/en/aco/home.html"
+    }
+  ]
+}
+Extracted JSON: {
+  "completed": false,
+  "reasoning": "The website returned an access denied error. I will try to navigate to the website again.",
+  "next_actions": [
+    {
+      "action": "navigate",
+      "target": "https://www.aircanada.com/ca/en/aco/home.html",
+      "description": "Navigate to the Air Canada website again.",
+      "value": "https://www.aircanada.com/ca/en/aco/home.html"
+    }
+  ]
+}
+AI Decision - Completed: false, Reasoning: The website returned an access denied error. I will try to navigate to the website again.
+AI Decided: Navigate to the Air Canada website again. (Action: navigate, Selector: )
+⏱️  Waiting 1.5s for page to fully load after navigation...
+⏱️ Waiting 3s for UI/network state to settle before snapshot...
+📸 Post-action snapshot captured (URL: https://www.aircanada.com/ca/en/aco/home.html)
+🔍 Verifying step: Navigate to the Air Canada website again. (before: 61138 bytes, after: 62121 bytes, same: false)
+❌ Verification Failed: The screenshots are nearly identical. The only difference is the reference number, indicating the navigation failed and the page remained on the "Access Denied" screen.
+Step 2 FAILED: visual verification failed: The screenshots are nearly identical. The only difference is the reference number, indicating the navigation failed and the page remained on the "Access Denied" screen.
+Updated test run 9ddb6072-6eaa-4113-9130-67ad4a9105f4 with step 2 (status: failed)
+
+=== AI Agent Decision Loop - Step 3 ===
+DEBUG: Loaded 0 nodes from Up-Front Tree.
+AI Raw Response (first 500 chars): {
+  "completed": false,
+  "reasoning": "The website is showing an access denied error. I need to navigate to the correct URL again.",
+  "next_actions": [
+    {
+      "action": "navigate",
+      "target": "Air Canada website",
+      "description": "Navigate to the Air Canada website again.",
+      "value": "https://www.aircanada.com/ca/en/aco/home.html"
+    }
+  ]
+}
+Extracted JSON: {
+  "completed": false,
+  "reasoning": "The website is showing an access denied error. I need to navigate to the correct URL again.",
+  "next_actions": [
+    {
+      "action": "navigate",
+      "target": "Air Canada website",
+      "description": "Navigate to the Air Canada website again.",
+      "value": "https://www.aircanada.com/ca/en/aco/home.html"
+    }
+  ]
+}
+AI Decision - Completed: false, Reasoning: The website is showing an access denied error. I need to navigate to the correct URL again.
+AI Decided: Navigate to the Air Canada website again. (Action: navigate, Selector: )
+⏱️  Waiting 1.5s for page to fully load after navigation...
+⏱️ Waiting 3s for UI/network state to settle before snapshot...
+📸 Post-action snapshot captured (URL: https://www.aircanada.com/ca/en/aco/home.html)
+🔍 Verifying step: Navigate to the Air Canada website again. (before: 62121 bytes, after: 62467 bytes, same: false)
+❌ Verification Failed: The page still shows an "Access Denied" error. The reference number changed slightly, but the navigation failed to load the Air Canada website.
+Step 3 FAILED: visual verification failed: The page still shows an "Access Denied" error. The reference number changed slightly, but the navigation failed to load the Air Canada website.
+Updated test run 9ddb6072-6eaa-4113-9130-67ad4a9105f4 with step 3 (status: failed)
+
+=== AI Agent Decision Loop - Step 4 ===
+DEBUG: Loaded 0 nodes from Up-Front Tree.
+AI Raw Response (first 500 chars): {
+  "completed": false,
+  "reasoning": "The website is showing an access denied error. I need to navigate to the Air Canada website again to try and resolve the issue.",
+  "next_actions": [
+    {
+      "action": "navigate",
+      "target": "Air Canada website",
+      "description": "Navigate to the Air Canada website again.",
+      "value": "https://www.aircanada.com/ca/en/aco/home.html"
+    }
+  ]
+}
+Extracted JSON: {
+  "completed": false,
+  "reasoning": "The website is showing an access denied error. I need to navigate to the Air Canada website again to try and resolve the issue.",
+  "next_actions": [
+    {
+      "action": "navigate",
+      "target": "Air Canada website",
+      "description": "Navigate to the Air Canada website again.",
+      "value": "https://www.aircanada.com/ca/en/aco/home.html"
+    }
+  ]
+}
+AI Decision - Completed: false, Reasoning: The website is showing an access denied error. I need to navigate to the Air Canada website again to try and resolve the issue.
+AI Decided: Navigate to the Air Canada website again. (Action: navigate, Selector: )
+⏱️  Waiting 1.5s for page to fully load after navigation...
+⏱️ Waiting 3s for UI/network state to settle before snapshot...
+📸 Post-action snapshot captured (URL: https://www.aircanada.com/ca/en/aco/home.html)
+🔍 Verifying step: Navigate to the Air Canada website again. (before: 62467 bytes, after: 62022 bytes, same: false)
+❌ Verification Failed: The content of the page is the same in both screenshots. The "Access Denied" message is still present, indicating that the navigation to the Air Canada website was not successful.
+Step 4 FAILED: visual verification failed: The content of the page is the same in both screenshots. The "Access Denied" message is still present, indicating that the navigation to the Air Canada website was not successful.
+Updated test run 9ddb6072-6eaa-4113-9130-67ad4a9105f4 with step 4 (status: failed)
+
+=== AI Agent Decision Loop - Step 5 ===
+❌ Too many consecutive failures. Stopping execution.
+Generating autonomous execution summary...
+Summary: The test failed because the Air Canada website returned an "Access Denied" error after the first navigation. Subsequent attempts to navigate to the site also failed with the same error. This suggests a potential issue with website access or server configuration.
+Autonomous execution completed with 4 steps
+Cleaning up browser session: local-1771686249253218000
+Stopping browser session: local-1771686249253218000 (IsLocal: true)
+✓ Browser session stopped and removed: local-1771686249253218000
+Ensuring all Chrome processes are closed for local session...
+✓ Test run 9ddb6072-6eaa-4113-9130-67ad4a9105f4 status updated to 'failed' immediately
+ExecuteAutonomous completed with 4 steps
+  Step 1: action=navigate, desc=Navigate to https://www.aircanada.com/ca/en/aco/home.html, selector=, status=passed
+  Step 2: action=navigate, desc=Navigate to the Air Canada website again., selector=https://www.aircanada.com/ca/en/aco/home.html, status=failed
+  Step 3: action=navigate, desc=Navigate to the Air Canada website again., selector=https://www.aircanada.com/ca/en/aco/home.html, status=failed
+  Step 4: action=navigate, desc=Navigate to the Air Canada website again., selector=https://www.aircanada.com/ca/en/aco/home.html, status=failed
+Updated test run 9ddb6072-6eaa-4113-9130-67ad4a9105f4 with final results (Status: failed)

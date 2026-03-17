@@ -87,6 +87,7 @@ func (r *RobustClickService) AttemptClick(ctx context.Context, target, selector,
 		if err != nil {
 			result.Error = err.Error()
 			lastError = err
+			fmt.Printf("⚠️  Strategy '%s' failed: %s\n", strategy.Name, err.Error())
 		} else {
 			result.FallbackUsed = len(results) > 0 // If we used previous strategies
 			results = append(results, result)
@@ -781,8 +782,10 @@ func (r *RobustClickService) sandwichClick(ctx context.Context, selector, target
 	}
 
 	// Fix: The JS_ROBUST_CLICK is an IIFE definition (function(selector, cometID, clickType) { ... })
-	// So we can just call it:
-	jsScript := fmt.Sprintf("%s('%s', '%s', '%s')", JS_ROBUST_CLICK, selector, cometID, clickType)
+	// Properly escape single quotes in selector and cometID to avoid JS syntax errors
+	escapedSelector := strings.ReplaceAll(selector, `'`, `\'`)
+	escapedCometID := strings.ReplaceAll(cometID, `'`, `\'`)
+	jsScript := fmt.Sprintf("%s('%s', '%s', '%s')", JS_ROBUST_CLICK, escapedSelector, escapedCometID, clickType)
 
 	var jsResult map[string]interface{}
 	err := chromedp.Run(ctx, chromedp.Evaluate(jsScript, &jsResult))

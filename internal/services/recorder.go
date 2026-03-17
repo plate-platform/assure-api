@@ -2,6 +2,7 @@ package services
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"sync"
 	"time"
@@ -23,18 +24,18 @@ type RecorderService struct {
 
 // RecordingSession represents an active recording session
 type RecordingSession struct {
-	SessionID   string
-	ProjectID   string
-	URL         string
-	Events      []RecordedEvent
-	EventChan   chan RecordedEvent
-	StartedAt   time.Time
-	StopChan    chan struct{}
+	SessionID string
+	ProjectID string
+	URL       string
+	Events    []RecordedEvent
+	EventChan chan RecordedEvent
+	StartedAt time.Time
+	StopChan  chan struct{}
 }
 
 // RecordedEvent represents a recorded browser event
 type RecordedEvent struct {
-	Type      string                 `json:"type"`      // click, input, navigate, scroll
+	Type      string                 `json:"type"` // click, input, navigate, scroll
 	Timestamp time.Time              `json:"timestamp"`
 	Selector  string                 `json:"selector,omitempty"`
 	Value     string                 `json:"value,omitempty"`
@@ -52,25 +53,35 @@ func NewRecorderService(bb *BrowserbaseService, ai *AIService, db *database.Supa
 	}
 }
 
-// StartRecording starts a new recording session
+// StartRecording opens a visible Chrome browser, navigates to the URL,
+// and injects JS_RECORDER_INIT to capture user clicks/types/selects/keypresses.
+// The frontend polls PollRecordedActions to retrieve captured actions.
 func (r *RecorderService) StartRecording(ctx context.Context, projectID, url string) (string, string, error) {
-	// Create browser session
-	session, err := r.browserbase.CreateSession(ctx)
+	// Always use a local (visible) browser for recording
+	session, err := r.browserbase.CreateSessionWithType(ctx, "local")
 	if err != nil {
-		return "", "", fmt.Errorf("failed to create browser session: %w", err)
+		return "", "", fmt.Errorf("failed to create local browser session: %w", err)
 	}
 
-	// Connect to browser
-	if err := r.browserbase.ConnectToSession(ctx, session); err != nil {
+	// Inject the recorder script — persists across navigations
+	if err := chromedp.Run(session.ChromeCtx, chromedp.ActionFunc(func(ctx context.Context) error {
+		_, err := page.AddScriptToEvaluateOnNewDocument(JS_RECORDER_INIT).Do(ctx)
+		return err
+	})); err != nil {
 		r.browserbase.StopSession(session.ID)
-		return "", "", fmt.Errorf("failed to connect to browser: %w", err)
+		return "", "", fmt.Errorf("failed to inject recorder script: %w", err)
 	}
+	fmt.Printf("✓ Recorder script injected for session %s\n", session.ID)
 
-	// Navigate to URL
+	// Navigate to the starting URL
 	if err := chromedp.Run(session.ChromeCtx, chromedp.Navigate(url)); err != nil {
 		r.browserbase.StopSession(session.ID)
-		return "", "", fmt.Errorf("failed to navigate: %w", err)
+		return "", "", fmt.Errorf("failed to navigate to %s: %w", url, err)
 	}
+
+	// Also evaluate the recorder init on the current page (since AddScriptToEvaluateOnNewDocument
+	// only fires on subsequent navigations in some chromedp versions)
+	chromedp.Run(session.ChromeCtx, chromedp.Evaluate(JS_RECORDER_INIT, nil))
 
 	recording := &RecordingSession{
 		SessionID: session.ID,
@@ -93,25 +104,69 @@ func (r *RecorderService) StartRecording(ctx context.Context, projectID, url str
 	r.recordings[session.ID] = recording
 	r.mu.Unlock()
 
-	// Start listening for events (simplified - in production would use CDP events)
-	go r.listenForEvents(session, recording)
-
+	fmt.Printf("✓ Recording session started: %s → %s\n", session.ID, url)
 	return session.ID, session.LiveViewURL, nil
 }
 
-func (r *RecorderService) listenForEvents(session *BrowserSession, recording *RecordingSession) {
-	// Enable page lifecycle events
-	chromedp.Run(session.ChromeCtx, page.Enable())
+// PollRecordedActions evaluates JS_RECORDER_POLL in the browser to drain the
+// captured-actions queue and returns them as RecordedEvent structs.
+func (r *RecorderService) PollRecordedActions(sessionID string) ([]RecordedEvent, error) {
+	r.mu.RLock()
+	recording, ok := r.recordings[sessionID]
+	r.mu.RUnlock()
+	if !ok {
+		return nil, fmt.Errorf("recording session not found: %s", sessionID)
+	}
 
-	// In a full implementation, we would:
-	// 1. Inject a JavaScript snippet to capture DOM events
-	// 2. Use CDP to listen for network/navigation events
-	// 3. Process and store events
+	// Look up the browser session
+	session, found := r.browserbase.GetSession(sessionID)
+	if !found || session == nil || session.ChromeCtx == nil {
+		return nil, fmt.Errorf("browser session not available: %s", sessionID)
+	}
 
-	<-recording.StopChan
+	var raw string
+	if err := chromedp.Run(session.ChromeCtx, chromedp.Evaluate(JS_RECORDER_POLL, &raw)); err != nil {
+		return nil, fmt.Errorf("failed to poll recorded actions: %w", err)
+	}
+
+	var jsActions []struct {
+		Action      string `json:"action"`
+		Selector    string `json:"selector"`
+		Target      string `json:"target"`
+		Value       string `json:"value"`
+		Description string `json:"description"`
+		Timestamp   int64  `json:"timestamp"`
+	}
+	if err := json.Unmarshal([]byte(raw), &jsActions); err != nil {
+		return nil, fmt.Errorf("failed to parse recorded actions: %w", err)
+	}
+
+	if len(jsActions) == 0 {
+		return nil, nil
+	}
+
+	var events []RecordedEvent
+	for _, a := range jsActions {
+		ev := RecordedEvent{
+			Type:      a.Action,
+			Selector:  a.Selector,
+			Value:     a.Value,
+			URL:       a.Target,
+			Timestamp: time.UnixMilli(a.Timestamp),
+			Metadata: map[string]interface{}{
+				"description": a.Description,
+				"target":      a.Target,
+			},
+		}
+		events = append(events, ev)
+		recording.Events = append(recording.Events, ev)
+	}
+
+	fmt.Printf("📹 Polled %d recorded actions from session %s\n", len(events), sessionID)
+	return events, nil
 }
 
-// StopRecording stops a recording session and returns recorded steps
+// StopRecording stops a recording session and returns all recorded steps
 func (r *RecorderService) StopRecording(sessionID string) ([]models.TestStep, error) {
 	r.mu.Lock()
 	recording, ok := r.recordings[sessionID]
@@ -122,40 +177,97 @@ func (r *RecorderService) StopRecording(sessionID string) ([]models.TestStep, er
 	delete(r.recordings, sessionID)
 	r.mu.Unlock()
 
-	// Signal stop
-	close(recording.StopChan)
+	// Deactivate the recorder in the browser
+	session, found := r.browserbase.GetSession(sessionID)
+	if found && session != nil && session.ChromeCtx != nil {
+		chromedp.Run(session.ChromeCtx, chromedp.Evaluate(JS_RECORDER_STOP, nil))
+		// Final poll to capture any remaining actions
+		var raw string
+		if err := chromedp.Run(session.ChromeCtx, chromedp.Evaluate(JS_RECORDER_POLL, &raw)); err == nil {
+			var jsActions []struct {
+				Action      string `json:"action"`
+				Selector    string `json:"selector"`
+				Target      string `json:"target"`
+				Value       string `json:"value"`
+				Description string `json:"description"`
+				Timestamp   int64  `json:"timestamp"`
+			}
+			if json.Unmarshal([]byte(raw), &jsActions) == nil {
+				for _, a := range jsActions {
+					recording.Events = append(recording.Events, RecordedEvent{
+						Type:      a.Action,
+						Selector:  a.Selector,
+						Value:     a.Value,
+						URL:       a.Target,
+						Timestamp: time.UnixMilli(a.Timestamp),
+						Metadata:  map[string]interface{}{"description": a.Description, "target": a.Target},
+					})
+				}
+			}
+		}
+	}
+
+	// Signal stop (for any goroutines waiting)
+	select {
+	case <-recording.StopChan:
+	default:
+		close(recording.StopChan)
+	}
 
 	// Stop browser session
 	r.browserbase.StopSession(sessionID)
 
 	// Convert events to test steps
 	steps := r.eventsToSteps(recording.Events)
-
+	fmt.Printf("✓ Recording stopped: %s — %d steps captured\n", sessionID, len(steps))
 	return steps, nil
 }
 
 func (r *RecorderService) eventsToSteps(events []RecordedEvent) []models.TestStep {
 	var steps []models.TestStep
 
-	for _, event := range events {
+	for i, event := range events {
+		desc := ""
+		if event.Metadata != nil {
+			if d, ok := event.Metadata["description"].(string); ok && d != "" {
+				desc = d
+			}
+		}
+
 		step := models.TestStep{
-			Type: event.Type,
+			StepNumber: i + 1,
+			Type:       event.Type,
+			Action:     event.Type,
+			Selector:   event.Selector,
+			Value:      event.Value,
 		}
 
 		switch event.Type {
 		case "navigate":
 			step.URL = event.URL
-			step.Description = fmt.Sprintf("Navigate to %s", event.URL)
+			if desc == "" {
+				desc = fmt.Sprintf("Navigate to %s", event.URL)
+			}
 		case "click":
-			step.Selector = event.Selector
-			step.Description = fmt.Sprintf("Click on %s", event.Selector)
-		case "input", "fill":
-			step.Type = "fill"
-			step.Selector = event.Selector
-			step.Value = event.Value
-			step.Description = fmt.Sprintf("Enter '%s' in %s", event.Value, event.Selector)
+			if desc == "" {
+				desc = fmt.Sprintf("Click on %s", event.Selector)
+			}
+		case "type":
+			step.Type = "type"
+			if desc == "" {
+				desc = fmt.Sprintf("Type '%s' in %s", event.Value, event.Selector)
+			}
+		case "select":
+			if desc == "" {
+				desc = fmt.Sprintf("Select '%s' in %s", event.Value, event.Selector)
+			}
+		case "press_key":
+			if desc == "" {
+				desc = fmt.Sprintf("Press %s key", event.Value)
+			}
 		}
 
+		step.Description = desc
 		steps = append(steps, step)
 	}
 
