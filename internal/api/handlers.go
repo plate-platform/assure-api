@@ -769,6 +769,8 @@ type ReplayTestStepsInput struct {
 		FromStep    int    `json:"from_step" doc:"Start step index (0-based, inclusive)"`
 		ToStep      int    `json:"to_step" doc:"End step index (0-based, inclusive). -1 means last step."`
 		BrowserType string `json:"browser_type,omitempty" doc:"Browser type: local, cloud, headless"`
+		SessionID   string `json:"session_id,omitempty" doc:"Existing session ID to reuse (for step-by-step replay)"`
+		KeepSession bool   `json:"keep_session,omitempty" doc:"If true, keep the browser session open after execution"`
 	}
 }
 
@@ -780,6 +782,7 @@ type ReplayTestStepsOutput struct {
 		FailedSteps int                      `json:"failed_steps"`
 		DurationMs  int64                    `json:"duration_ms"`
 		Steps       []map[string]interface{} `json:"steps"`
+		SessionID   string                   `json:"session_id,omitempty"`
 	}
 }
 
@@ -831,19 +834,40 @@ func (s *Server) ReplayTestSteps(ctx context.Context, input *ReplayTestStepsInpu
 			browserType = "local"
 		}
 
-		onStepComplete := func(stepResult map[string]interface{}) {
-			stepResults = append(stepResults, stepResult)
-		}
+		// Step-by-step session reuse: if session_id provided, reuse existing session
+		if input.Body.SessionID != "" || input.Body.KeepSession {
+			result, execErr := s.services.Browserbase.ExecuteStepsOnSession(
+				ctx, stepsToReplay, browserType,
+				input.Body.SessionID, input.Body.KeepSession,
+				func(stepResult map[string]interface{}) {
+					stepResults = append(stepResults, stepResult)
+				},
+			)
+			if execErr != nil {
+				output.Body.Status = "failed"
+				output.Body.FailedSteps = len(stepsToReplay)
+			} else if result != nil {
+				output.Body.Status = result.Status
+				output.Body.PassedSteps = result.PassedSteps
+				output.Body.FailedSteps = result.FailedSteps
+				output.Body.DurationMs = result.DurationMs
+				output.Body.SessionID = result.SessionID
+			}
+		} else {
+			onStepComplete := func(stepResult map[string]interface{}) {
+				stepResults = append(stepResults, stepResult)
+			}
 
-		result, execErr := s.services.Browserbase.ExecuteTestCase(ctx, replayCase, browserType, onStepComplete)
-		if execErr != nil {
-			output.Body.Status = "failed"
-			output.Body.FailedSteps = len(stepsToReplay)
-		} else if result != nil {
-			output.Body.Status = result.Status
-			output.Body.PassedSteps = result.PassedSteps
-			output.Body.FailedSteps = result.FailedSteps
-			output.Body.DurationMs = result.DurationMs
+			result, execErr := s.services.Browserbase.ExecuteTestCase(ctx, replayCase, browserType, onStepComplete)
+			if execErr != nil {
+				output.Body.Status = "failed"
+				output.Body.FailedSteps = len(stepsToReplay)
+			} else if result != nil {
+				output.Body.Status = result.Status
+				output.Body.PassedSteps = result.PassedSteps
+				output.Body.FailedSteps = result.FailedSteps
+				output.Body.DurationMs = result.DurationMs
+			}
 		}
 	} else {
 		output.Body.Status = "passed"
@@ -853,7 +877,7 @@ func (s *Server) ReplayTestSteps(ctx context.Context, input *ReplayTestStepsInpu
 	output.Body.TotalSteps = len(stepsToReplay)
 	output.Body.Steps = stepResults
 
-	fmt.Printf("ReplayTestSteps completed: status=%s, steps=%d\n", output.Body.Status, len(stepsToReplay))
+	fmt.Printf("ReplayTestSteps completed: status=%s, steps=%d, session_id=%s\n", output.Body.Status, len(stepsToReplay), output.Body.SessionID)
 	return output, nil
 }
 

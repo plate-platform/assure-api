@@ -1827,8 +1827,9 @@ NEVER: Use XPath as primary strategy (use as last selectorCandidates fallback on
 			hasSizeSelect = true
 		}
 
-		// Add-to-bag/cart click (must have passed)
-		if act == "click" && s.Status == "passed" &&
+		// Add-to-bag/cart click (must have passed, must NOT be a size selection step)
+		isSizeClick := strings.Contains(desc, "size") || strings.Contains(target, "size")
+		if act == "click" && s.Status == "passed" && !isSizeClick &&
 			(strings.Contains(desc, "add to bag") || strings.Contains(desc, "add to cart") ||
 				strings.Contains(desc, "go to bag") ||
 				strings.Contains(target, "add to bag") || strings.Contains(target, "add to cart")) {
@@ -1884,7 +1885,19 @@ NEVER: Use XPath as primary strategy (use as last selectorCandidates fallback on
 			scanned++
 			// Reject overly long text — real size buttons are short
 			trimText := strings.TrimSpace(text)
-			if len(trimText) > 30 {
+			if len(trimText) > 20 {
+				continue
+			}
+			// Reject container elements that list multiple sizes (e.g. "XS S M L XL XXL")
+			// Count how many valid size tokens appear in the text
+			sizeTokenCount := 0
+			for _, tok := range strings.Fields(trimText) {
+				if isSizeValue(tok) {
+					sizeTokenCount++
+				}
+			}
+			if sizeTokenCount > 1 {
+				fmt.Printf("  ⏭️ Skipping container node id=%s text='%s' (%d size tokens)\n", id, trimText, sizeTokenCount)
 				continue
 			}
 			// Extract first token (handles "S ₹521", "40 (2 left)", "M (Out of Stock)")
@@ -1913,7 +1926,7 @@ NEVER: Use XPath as primary strategy (use as last selectorCandidates fallback on
 				Action:      "click",
 				Target:      fmt.Sprintf("Select size %s", sizeLabel),
 				Selector:    fmt.Sprintf("[data-comet-id='%s']", id),
-				Description: fmt.Sprintf("GUARD ACTION: Clicking size '%s' (prerequisite before Add to Bag)", sizeLabel),
+				Description: fmt.Sprintf("GUARD ACTION: Clicking size '%s' (size selection step)", sizeLabel),
 			}
 		}
 		fmt.Printf("⚠️ findSizeButtonInTree: scanned %d nodes (of %d total), no size found\n", scanned, len(treeEntries))
@@ -2130,12 +2143,18 @@ NEVER: Use XPath as primary strategy (use as last selectorCandidates fallback on
 					}}
 				}
 			} else if onProductPage && !hasCartOrBagVerify {
-				fmt.Println("⚠️ COMPLETION GUARD (ecom): injecting hint → verify bag/cart")
-				decision.NextActions = []AgentActionStruct{{
-					Action:      "wait",
-					Value:       "500",
-					Description: "SYSTEM HINT: Item was added to bag but not verified. Open the Shopping Bag / Cart page and confirm the item is listed.",
-				}}
+				// Try injecting a real Add-to-Bag click if the button is visible (handles false-positive addToBag detection)
+				if addAction := findAddToBagInTree(); addAction != nil {
+					fmt.Println("🎯 COMPLETION GUARD (ecom): injecting DIRECT Add-to-Bag click (verify path)")
+					decision.NextActions = []AgentActionStruct{*addAction}
+				} else {
+					fmt.Println("⚠️ COMPLETION GUARD (ecom): injecting hint → verify bag/cart")
+					decision.NextActions = []AgentActionStruct{{
+						Action:      "wait",
+						Value:       "500",
+						Description: "SYSTEM HINT: Item was added to bag but not verified. Open the Shopping Bag / Cart page and confirm the item is listed.",
+					}}
+				}
 			} else if onProductPage {
 				fmt.Println("⚠️ COMPLETION GUARD (ecom): injecting wait to re-evaluate state")
 				decision.NextActions = []AgentActionStruct{{
@@ -2220,9 +2239,43 @@ NEVER: Use XPath as primary strategy (use as last selectorCandidates fallback on
 					actionsToProcess = []AgentActionStruct{{Action: "wait", Value: "500", Description: "SYSTEM HINT: Goal NOT complete. Verify the item in the shopping bag/cart."}}
 				}
 			} else if isEcom && !onProductPage {
-				// Not on PDP — don't inject hints. Leave actionsToProcess empty so AI error
-				// triggers a fresh decision next loop iteration.
-				fmt.Println("ℹ️ DONE-STRIP: not on PDP — letting AI pick next action freely")
+				// On search results / listing page — try to find a product to click
+				fmt.Println("ℹ️ DONE-STRIP: not on PDP — searching for a product to click in Comet tree")
+				var treeEntries []map[string]interface{}
+				productFound := false
+				if err := json.Unmarshal([]byte(fullCometTreeJSON), &treeEntries); err == nil {
+					for _, node := range treeEntries {
+						tag, _ := node["tag"].(string)
+						text, _ := node["text"].(string)
+						id, _ := node["id"].(string)
+						href, _ := node["href"].(string)
+						lowHref := strings.ToLower(href)
+						lowText := strings.ToLower(text)
+						// Product links on Myntra contain /buy in href, or are anchor tags with product-like text
+						if tag == "a" && id != "" && len(text) > 5 &&
+							(strings.Contains(lowHref, "/buy") || strings.Contains(lowHref, "/product") ||
+								strings.Contains(lowHref, "/dp/")) &&
+							!strings.Contains(lowText, "search") && !strings.Contains(lowText, "filter") {
+							fmt.Printf("🎯 DONE-STRIP: Found product link: id=%s text='%s'\n", id, text)
+							actionsToProcess = []AgentActionStruct{{
+								Action:      "click",
+								Selector:    fmt.Sprintf("[data-comet-id='%s']", id),
+								Target:      text,
+								Description: fmt.Sprintf("Click on product: %s", text),
+							}}
+							productFound = true
+							break
+						}
+					}
+				}
+				if !productFound {
+					// No product link found — inject hint to click a product
+					actionsToProcess = []AgentActionStruct{{
+						Action:      "wait",
+						Value:       "500",
+						Description: "SYSTEM HINT: You are on a search results page. You MUST click on a product to view its details before you can add it to the bag. DO NOT declare completion.",
+					}}
+				}
 			} else if isFlightGoal {
 				actionsToProcess = []AgentActionStruct{{Action: "wait", Value: "500", Description: "SYSTEM HINT: Goal NOT complete. Flight results must be visible before task is done."}}
 			} else {

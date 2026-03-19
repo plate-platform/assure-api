@@ -62,6 +62,110 @@ func NewBrowserbaseService(cfg *config.Config, db *database.SupabaseClient, ai *
 	}
 }
 
+// JS_DISMISS_OVERLAYS is an enhanced popup/overlay dismissal script that handles
+// cookie consent dialogs, image lightboxes, product photo galleries, modals,
+// and any fixed/absolute overlays covering the viewport.
+const JS_DISMISS_OVERLAYS = `(function(){
+	// 1. Cookie/notification popups — match common dismiss button text
+	var btns = document.querySelectorAll('button, a, div[role="button"], span[role="button"]');
+	for (var j = 0; j < btns.length; j++) {
+		var t = btns[j].textContent.trim().toLowerCase();
+		if (/^(block|not now|no thanks|later|deny|dismiss|got it|accept|okay|ok|close|cancel)$/i.test(t) && btns[j].offsetParent !== null) {
+			var r = btns[j].getBoundingClientRect();
+			if (r.width > 0 && r.height > 0 && r.width < 300) { btns[j].click(); return 'text: ' + t; }
+		}
+	}
+
+	// 2. Close buttons via aria-label
+	var ariaClose = document.querySelectorAll('[aria-label="Close"], [aria-label="Dismiss"], [aria-label="close"], [aria-label="dismiss"]');
+	for (var j = 0; j < ariaClose.length; j++) {
+		var r2 = ariaClose[j].getBoundingClientRect();
+		if (r2.width > 0 && r2.height > 0) { ariaClose[j].click(); return 'aria-close'; }
+	}
+
+	// 3. Generic close buttons (X text, × character, class-based)
+	var closeSelectors = [
+		'button.close', '.modal-close', '.lightbox-close', '.popup-close',
+		'.close-button', '.btn-close', '[data-dismiss="modal"]',
+		'.overlay-close', '.gallery-close', '.viewer-close'
+	];
+	for (var k = 0; k < closeSelectors.length; k++) {
+		var els = document.querySelectorAll(closeSelectors[k]);
+		for (var j = 0; j < els.length; j++) {
+			var r3 = els[j].getBoundingClientRect();
+			if (r3.width > 0 && r3.height > 0) { els[j].click(); return 'class-close: ' + closeSelectors[k]; }
+		}
+	}
+
+	// 4. Detect fixed/absolute overlays covering >40% of viewport and find their close button
+	var vw = window.innerWidth, vh = window.innerHeight;
+	var overlays = document.querySelectorAll('div, section, aside, dialog');
+	for (var j = overlays.length - 1; j >= 0; j--) {
+		var el = overlays[j];
+		var cs = window.getComputedStyle(el);
+		if (cs.position !== 'fixed' && cs.position !== 'absolute') continue;
+		var zi = parseInt(cs.zIndex) || 0;
+		if (zi < 10) continue;
+		var r4 = el.getBoundingClientRect();
+		var coverage = (r4.width * r4.height) / (vw * vh);
+		if (coverage < 0.4) continue;
+
+		// Found a large overlay — look for close buttons inside it
+		var closeBtn = el.querySelector('[aria-label="Close"], [aria-label="close"], button.close, .close, .modal-close');
+		if (!closeBtn) {
+			// Look for buttons/elements with X or × text
+			var innerBtns = el.querySelectorAll('button, span, div, a, svg');
+			for (var m = 0; m < innerBtns.length; m++) {
+				var txt = innerBtns[m].textContent.trim();
+				if (/^[x×✕✖]$/i.test(txt) || txt === '') {
+					var btnR = innerBtns[m].getBoundingClientRect();
+					// Close buttons are typically small and in the top portion
+					if (btnR.width > 0 && btnR.width < 80 && btnR.height < 80 && btnR.top < r4.top + r4.height * 0.3) {
+						closeBtn = innerBtns[m]; break;
+					}
+				}
+			}
+		}
+		if (closeBtn) { closeBtn.click(); return 'overlay-close (z:' + zi + ' coverage:' + Math.round(coverage*100) + '%)'; }
+
+		// No close button found — try pressing Escape
+		document.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape', code:'Escape', keyCode:27, bubbles:true}));
+		return 'overlay-escape (z:' + zi + ' coverage:' + Math.round(coverage*100) + '%)';
+	}
+
+	// 5. Check for backdrop/scrim overlays (semi-transparent overlays)
+	for (var j = overlays.length - 1; j >= 0; j--) {
+		var el2 = overlays[j];
+		var cs2 = window.getComputedStyle(el2);
+		if (cs2.position !== 'fixed' && cs2.position !== 'absolute') continue;
+		var r5 = el2.getBoundingClientRect();
+		var coverage2 = (r5.width * r5.height) / (vw * vh);
+		if (coverage2 < 0.8) continue;
+		var bg = cs2.backgroundColor;
+		if (bg && (bg.indexOf('rgba') !== -1 && bg.indexOf(', 0)') === -1)) {
+			// Semi-transparent backdrop — click it to dismiss
+			el2.click();
+			return 'backdrop-click';
+		}
+	}
+
+	return '';
+})()`
+
+// dismissOverlays runs the enhanced overlay dismissal JS on the current page.
+// Returns the dismissal result string (empty if nothing was dismissed).
+func (s *BrowserbaseService) dismissOverlays(chromeCtx context.Context) string {
+	var result string
+	dismissCtx, dismissCancel := context.WithTimeout(chromeCtx, 5*time.Second)
+	defer dismissCancel()
+	_ = chromedp.Run(dismissCtx, chromedp.Evaluate(JS_DISMISS_OVERLAYS, &result))
+	if result != "" {
+		fmt.Printf("🔔 Dismissed overlay: '%s'\n", result)
+		time.Sleep(500 * time.Millisecond)
+	}
+	return result
+}
+
 // CreateSession creates a new browser session (local or cloud)
 func (s *BrowserbaseService) CreateSession(ctx context.Context) (*BrowserSession, error) {
 	return s.CreateSessionWithType(ctx, "")
@@ -930,6 +1034,14 @@ func (s *BrowserbaseService) ExecuteAutonomously(ctx context.Context, url string
 	failedConsecutiveSteps := 0
 	prematureCompletionCount := 0
 
+	// Stuck/loop detection: track recent action descriptions to detect repeated identical actions
+	var recentActionDescriptions []string
+	const stuckThreshold = 2 // if same action description appears this many consecutive times, force coordinate mode
+
+	// Goal augmentation: when visual verification disagrees with AI completion,
+	// feed the failure reason into the next AI decision so it can take corrective action.
+	goalOverride := ""
+
 	// ── 2. NAVIGATE TO URL ─────────────────────────────────────────────────
 	if !strings.HasPrefix(strings.ToLower(url), "http://") && !strings.HasPrefix(strings.ToLower(url), "https://") {
 		url = "https://" + url
@@ -1055,27 +1167,8 @@ func (s *BrowserbaseService) ExecuteAutonomously(ctx context.Context, url string
 			break
 		}
 
-		// Dismiss any popup overlays before observing (prevents AI wasting steps on popups)
-		var popupResult string
-		_ = chromedp.Run(session.ChromeCtx, chromedp.Evaluate(`(function(){
-			var btns = document.querySelectorAll('button, a, div[role="button"], span[role="button"]');
-			for (var j = 0; j < btns.length; j++) {
-				var t = btns[j].textContent.trim().toLowerCase();
-				if (/^(block|not now|no thanks|later|deny|dismiss)$/i.test(t) && btns[j].offsetParent !== null) {
-					btns[j].click(); return 'text: ' + t;
-				}
-			}
-			var closeEls = document.querySelectorAll('[aria-label="Close"], [aria-label="Dismiss"]');
-			for (var j = 0; j < closeEls.length; j++) {
-				var r2 = closeEls[j].getBoundingClientRect();
-				if (r2.width > 0 && r2.height > 0) { closeEls[j].click(); return 'aria-close'; }
-			}
-			return '';
-		})()`, &popupResult))
-		if popupResult != "" {
-			fmt.Printf("🔔 Auto-dismissed popup at loop start: '%s'\n", popupResult)
-			time.Sleep(500 * time.Millisecond)
-		}
+		// Dismiss any popup/overlay before observing (prevents AI wasting steps on popups)
+		s.dismissOverlays(session.ChromeCtx)
 
 		// ── 3a. OBSERVE — screenshot + DOM tree ────────────────────────────
 		// Wait for page readiness
@@ -1154,8 +1247,14 @@ func (s *BrowserbaseService) ExecuteAutonomously(ctx context.Context, url string
 
 		// ── 3b. AI DECISION ────────────────────────────────────────────────
 		aiCtx, aiCancel := context.WithTimeout(ctx, 90*time.Second)
+		// Use goalOverride if set (contains failure context from visual verification)
+		aiGoal := goal
+		if goalOverride != "" {
+			aiGoal = goalOverride
+			goalOverride = "" // Reset after use
+		}
 		nextSteps, completed, usage, aiErr := s.aiService.DecideNextActionWithCometTree(
-			aiCtx, goal, screenshot, executedSteps, cometTreeJSON, openTabsJSON, pageURL,
+			aiCtx, aiGoal, screenshot, executedSteps, cometTreeJSON, openTabsJSON, pageURL,
 		)
 		aiCancel()
 
@@ -1197,12 +1296,39 @@ func (s *BrowserbaseService) ExecuteAutonomously(ctx context.Context, url string
 					testRun.ErrorMessage = fmt.Sprintf("AI claimed goal complete 3 times but visual verification disagreed each time. Last reason: %s", reason)
 					break
 				}
-				// AI was wrong, keep going. If no actions returned, inject a scroll to keep exploring.
-				if len(nextSteps) == 0 {
-					nextSteps = []models.TestStep{{
-						Action:      "scroll",
-						Description: "Scroll to explore after premature completion claim",
-					}}
+				// Feed the verification failure reason back to the AI so it knows what to fix.
+				goalOverride = fmt.Sprintf("%s\n\nIMPORTANT: You previously declared this goal COMPLETE, but visual verification FAILED with reason: \"%s\". "+
+					"The goal is NOT yet achieved. You MUST take a corrective action to actually complete it. "+
+					"DO NOT declare completion again until the action succeeds. "+
+					"Look at the current screenshot carefully and determine what action is still needed.", goal, reason)
+				fmt.Printf("📝 Set goal override with verification failure context for next AI decision\n")
+
+				// Instead of a passive wait, check the Comet tree for constructive actions.
+				// E.g., if "GO TO BAG" is visible, the item was likely added — click it to navigate to cart.
+				injectedAction := false
+				if len(cometTreeJSON) > 0 {
+					var treeEntries []map[string]interface{}
+					if err := json.Unmarshal([]byte(cometTreeJSON), &treeEntries); err == nil {
+						for _, node := range treeEntries {
+							text, _ := node["text"].(string)
+							id, _ := node["id"].(string)
+							lowText := strings.ToLower(strings.TrimSpace(text))
+							if id != "" && (lowText == "go to bag" || lowText == "go to cart" || lowText == "view bag" || lowText == "view cart") {
+								fmt.Printf("🎯 Goal verification injecting '%s' click to confirm cart state\n", text)
+								nextSteps = []models.TestStep{{
+									Action:      "click",
+									Target:      text,
+									Selector:    fmt.Sprintf("[data-comet-id='%s']", id),
+									Description: fmt.Sprintf("Clicking '%s' to verify cart contents", text),
+								}}
+								injectedAction = true
+								break
+							}
+						}
+					}
+				}
+				if !injectedAction && len(nextSteps) == 0 {
+					nextSteps = []models.TestStep{{Action: "wait", Value: "1000", Description: "Waiting before re-evaluation after verification failure"}}
 				}
 			}
 		}
@@ -1305,10 +1431,59 @@ func (s *BrowserbaseService) ExecuteAutonomously(ctx context.Context, url string
 					executionErr = s.SetDatepickerDate(session.ChromeCtx, nextStep.Selector, chromedp.ByQuery, t)
 				}
 			} else {
-				// Standard click with multi-strategy retry
-				executionErr = s.ValidateAndEnrichStep(nextStep, 1280, 720)
-				if executionErr == nil {
-					executionErr = s.ExecuteWithRetry(stepCtx, nextStep, "left", session, beforeScreenshot)
+				// Stuck detection: if this exact action was attempted recently and failed/had no effect,
+				// skip DOM strategies entirely and go straight to AI screenshot coordinate detection.
+				isStuck := false
+				actionKey := strings.ToLower(nextStep.Action + ":" + nextStep.Description)
+				consecutiveSame := 0
+				for i := len(recentActionDescriptions) - 1; i >= 0; i-- {
+					if recentActionDescriptions[i] == actionKey {
+						consecutiveSame++
+					} else {
+						break
+					}
+				}
+				if consecutiveSame >= stuckThreshold {
+					isStuck = true
+					fmt.Printf("🔄 Stuck detection: action '%s' repeated %d times — forcing screenshot coordinate mode\n", nextStep.Description, consecutiveSame+1)
+				}
+
+				if isStuck && s.aiService != nil && len(beforeScreenshot) > 0 {
+					// Force AI to determine coordinates from the screenshot
+					coordCtx, coordCancel := context.WithTimeout(context.Background(), 60*time.Second)
+					coords, coordErr := s.aiService.GenerateCoordinates(
+						coordCtx,
+						nextStep.Target,
+						nextStep.Description,
+						beforeScreenshot,
+					)
+					coordCancel()
+					if coordErr == nil && len(coords) == 2 {
+						fmt.Printf("🎯 Screenshot coordinate fallback: clicking at (%d, %d)\n", coords[0], coords[1])
+						nextStep.Coordinate = coords
+						nextStep.Selector = "visual-fallback-coords"
+						// Direct coordinate click — bypass DOM strategies
+						clickX := float64(coords[0])
+						clickY := float64(coords[1])
+						executionErr = chromedp.Run(stepCtx,
+							input.DispatchMouseEvent(input.MouseMoved, clickX, clickY),
+							input.DispatchMouseEvent(input.MousePressed, clickX, clickY).WithButton(input.Left).WithClickCount(1),
+							chromedp.Sleep(50*time.Millisecond),
+							input.DispatchMouseEvent(input.MouseReleased, clickX, clickY).WithButton(input.Left).WithClickCount(1),
+						)
+					} else {
+						fmt.Printf("⚠️ Screenshot coordinate generation failed: %v — falling back to standard click\n", coordErr)
+						executionErr = s.ValidateAndEnrichStep(nextStep, 1280, 720)
+						if executionErr == nil {
+							executionErr = s.ExecuteWithRetry(stepCtx, nextStep, "left", session, beforeScreenshot)
+						}
+					}
+				} else {
+					// Standard click with multi-strategy retry
+					executionErr = s.ValidateAndEnrichStep(nextStep, 1280, 720)
+					if executionErr == nil {
+						executionErr = s.ExecuteWithRetry(stepCtx, nextStep, "left", session, beforeScreenshot)
+					}
 				}
 			}
 			time.Sleep(500 * time.Millisecond)
@@ -1475,6 +1650,62 @@ func (s *BrowserbaseService) ExecuteAutonomously(ctx context.Context, url string
 
 				if verifyErr == nil && !success {
 					fmt.Printf("  ⚠️ Step verification failed: %s\n", reason)
+
+					// For click actions that visually failed, immediately try screenshot coordinate fallback
+					// before falling through to generic self-heal. This addresses the case where DOM click
+					// dispatched without error but didn't actually interact with the intended element.
+					if actionLower == "click" && s.aiService != nil && len(afterScreenshot) > 0 {
+						// First, dismiss any overlay/popup that may have appeared (e.g., image lightbox)
+						if dismissed := s.dismissOverlays(session.ChromeCtx); dismissed != "" {
+							// Re-capture screenshot after dismissal for accurate coordinate generation
+							time.Sleep(500 * time.Millisecond)
+							chromedp.Run(session.ChromeCtx, chromedp.CaptureScreenshot(&afterScreenshot))
+						}
+						fmt.Println("  🎯 Attempting screenshot coordinate click after visual verification failure...")
+						coordCtx, coordCancel := context.WithTimeout(context.Background(), 60*time.Second)
+						coords, coordErr := s.aiService.GenerateCoordinates(
+							coordCtx,
+							nextStep.Target,
+							nextStep.Description,
+							afterScreenshot,
+						)
+						coordCancel()
+						if coordErr == nil && len(coords) == 2 {
+							fmt.Printf("  🎯 Coordinate fallback: clicking at (%d, %d)\n", coords[0], coords[1])
+							clickX := float64(coords[0])
+							clickY := float64(coords[1])
+							coordClickErr := chromedp.Run(session.ChromeCtx,
+								input.DispatchMouseEvent(input.MouseMoved, clickX, clickY),
+								input.DispatchMouseEvent(input.MousePressed, clickX, clickY).WithButton(input.Left).WithClickCount(1),
+								chromedp.Sleep(50*time.Millisecond),
+								input.DispatchMouseEvent(input.MouseReleased, clickX, clickY).WithButton(input.Left).WithClickCount(1),
+							)
+							if coordClickErr == nil {
+								// Re-verify after coordinate click
+								time.Sleep(1 * time.Second)
+								var reVerifyScreenshot []byte
+								chromedp.Run(session.ChromeCtx, chromedp.CaptureScreenshot(&reVerifyScreenshot))
+								if len(reVerifyScreenshot) > 0 {
+									reVerifyCtx, reVerifyCancel := context.WithTimeout(ctx, 30*time.Second)
+									reSuccess, reReason, reErr := s.aiService.VerifyStepCompletion(
+										reVerifyCtx, nextStep.Description, nextStep.Action,
+										urlBeforeAction, urlAfterAction, beforeScreenshot, reVerifyScreenshot,
+									)
+									reVerifyCancel()
+									if reErr == nil && reSuccess {
+										fmt.Printf("  ✅ Coordinate click succeeded: %s\n", reReason)
+										afterScreenshot = reVerifyScreenshot
+										nextStep.Screenshot = reVerifyScreenshot
+										screenshot = reVerifyScreenshot
+										executionErr = nil // Clear the verification failure
+										goto skipSelfHeal
+									}
+									fmt.Printf("  ⚠️ Coordinate click also failed verification: %s\n", reReason)
+								}
+							}
+						}
+					}
+
 					executionErr = fmt.Errorf("visual verification failed: %s", reason)
 				}
 			}
@@ -1484,12 +1715,16 @@ func (s *BrowserbaseService) ExecuteAutonomously(ctx context.Context, url string
 		}
 
 		// ── 3f. SELF-HEAL (on failure) ─────────────────────────────────────
+	skipSelfHeal:
 		if executionErr != nil {
 			fmt.Printf("Step %d FAILED: %v — attempting self-heal...\n", stepNum, executionErr)
 			healed := false
 
 			for healAttempt := 1; healAttempt <= 3; healAttempt++ {
 				fmt.Printf("  🔧 Heal attempt %d/3\n", healAttempt)
+
+				// Dismiss any overlay/popup before re-observing (e.g., image lightbox that caused the failure)
+				s.dismissOverlays(session.ChromeCtx)
 
 				// Re-observe page state
 				var healScreenshot []byte
@@ -1571,21 +1806,59 @@ func (s *BrowserbaseService) ExecuteAutonomously(ctx context.Context, url string
 				healExecCancel()
 
 				if healExecErr == nil {
-					fmt.Printf("  ✅ Self-heal succeeded on attempt %d\n", healAttempt)
-					executionErr = nil
-					nextStep = healStep
+					fmt.Printf("  ✅ Self-heal CDP succeeded on attempt %d — verifying visually...\n", healAttempt)
+
 					// Capture post-heal screenshot
+					time.Sleep(1 * time.Second)
 					chromedp.Run(session.ChromeCtx, chromedp.CaptureScreenshot(&afterScreenshot))
-					nextStep.Screenshot = afterScreenshot
-					screenshot = afterScreenshot
-					healed = true
-					break
+
+					// Visual verification: confirm the heal actually worked, not just CDP success
+					healVerified := true
+					if s.aiService != nil && len(beforeScreenshot) > 0 && len(afterScreenshot) > 0 {
+						healVerifyCtx, healVerifyCancel := context.WithTimeout(ctx, 30*time.Second)
+						var healURL string
+						chromedp.Run(session.ChromeCtx, chromedp.Location(&healURL))
+						hvSuccess, hvReason, hvErr := s.aiService.VerifyStepCompletion(
+							healVerifyCtx, nextStep.Description, healStep.Action,
+							urlBeforeAction, healURL, beforeScreenshot, afterScreenshot,
+						)
+						healVerifyCancel()
+						if hvErr == nil && !hvSuccess {
+							fmt.Printf("  ⚠️ Self-heal visual verification failed: %s\n", hvReason)
+							healVerified = false
+							// Try dismissing overlay and re-attempt on next heal iteration
+							s.dismissOverlays(session.ChromeCtx)
+						} else if hvErr == nil && hvSuccess {
+							fmt.Printf("  ✅ Self-heal visually verified: %s\n", hvReason)
+						}
+					}
+
+					if healVerified {
+						executionErr = nil
+						nextStep = healStep
+						nextStep.Screenshot = afterScreenshot
+						screenshot = afterScreenshot
+						healed = true
+						break
+					}
+					fmt.Printf("  🔧 Heal attempt %d: CDP succeeded but visual verification failed\n", healAttempt)
+					continue
 				}
 				fmt.Printf("  🔧 Heal attempt %d failed: %v\n", healAttempt, healExecErr)
 			}
 
 			if !healed {
 				fmt.Printf("Step %d FAILED after 3 heal attempts: %v\n", stepNum, executionErr)
+			}
+		}
+
+		// ── Track action for stuck detection ───────────────────────────────
+		if !silentStep {
+			actionKey := strings.ToLower(nextStep.Action + ":" + nextStep.Description)
+			recentActionDescriptions = append(recentActionDescriptions, actionKey)
+			// Keep only the last 10 entries
+			if len(recentActionDescriptions) > 10 {
+				recentActionDescriptions = recentActionDescriptions[len(recentActionDescriptions)-10:]
 			}
 		}
 
@@ -2932,6 +3205,97 @@ type TestCaseResult struct {
 	StepResults []map[string]interface{}
 	SessionID   string
 	StreamURL   string
+}
+
+// ExecuteStepsOnSession runs steps with session reuse support for step-by-step replay.
+// If sessionID is provided, reuse that session. Otherwise create a new one.
+// If keepSession is true, the session is NOT closed after execution.
+func (s *BrowserbaseService) ExecuteStepsOnSession(ctx context.Context, steps []models.TestStep, browserType string, sessionID string, keepSession bool, onStepComplete func(map[string]interface{})) (*TestCaseResult, error) {
+	var session *BrowserSession
+	var err error
+
+	if sessionID != "" {
+		var ok bool
+		session, ok = s.GetSession(sessionID)
+		if !ok || session == nil {
+			return nil, fmt.Errorf("session %s not found or already closed", sessionID)
+		}
+		fmt.Printf("Reusing existing session for step-by-step replay: %s\n", sessionID)
+	} else {
+		session, err = s.CreateSessionWithType(ctx, browserType)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create browser session: %w", err)
+		}
+		fmt.Printf("Created new session for step-by-step replay: %s\n", session.ID)
+
+		if session.ChromeCtx == nil {
+			return nil, fmt.Errorf("session ChromeCtx is nil after creation (ID: %s)", session.ID)
+		}
+
+		if err := s.ConnectToSession(ctx, session); err != nil {
+			return nil, fmt.Errorf("failed to connect to browser: %w", err)
+		}
+
+		if err := chromedp.Run(session.ChromeCtx); err != nil {
+			s.StopSession(session.ID)
+			return nil, fmt.Errorf("chromedp.Run validation failed: %w", err)
+		}
+	}
+
+	// If NOT keeping session, clean up on exit
+	if !keepSession {
+		defer func() {
+			if session != nil && session.ID != "" {
+				fmt.Printf("Cleaning up browser session after replay: %s\n", session.ID)
+				s.StopSession(session.ID)
+			}
+		}()
+	}
+
+	startedAt := time.Now()
+	passedSteps := 0
+	failedSteps := 0
+	status := "passed"
+
+	for i, step := range steps {
+		if ctx.Err() != nil {
+			status = "cancelled"
+			break
+		}
+
+		stepResult := map[string]interface{}{
+			"step_number": i + 1,
+			"description": step.Description,
+			"type":        step.Type,
+			"action":      step.Action,
+			"selector":    step.Selector,
+			"status":      "running",
+		}
+
+		err := s.executeStep(session.ChromeCtx, &step)
+		if err != nil {
+			stepResult["status"] = "failed"
+			stepResult["error"] = err.Error()
+			failedSteps++
+			status = "failed"
+		} else {
+			stepResult["status"] = "passed"
+			passedSteps++
+		}
+
+		if onStepComplete != nil {
+			onStepComplete(stepResult)
+		}
+	}
+
+	return &TestCaseResult{
+		Status:      status,
+		PassedSteps: passedSteps,
+		FailedSteps: failedSteps,
+		DurationMs:  time.Since(startedAt).Milliseconds(),
+		SessionID:   session.ID,
+		StreamURL:   session.LiveViewURL,
+	}, nil
 }
 
 func (s *BrowserbaseService) ExecuteTestCase(ctx context.Context, testCase *models.TestCase, browserType string, onStepComplete func(map[string]interface{})) (*TestCaseResult, error) {
