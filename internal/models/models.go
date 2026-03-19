@@ -148,10 +148,12 @@ type TestRun struct {
 	TotalTests    int                    `json:"total_tests,omitempty"`
 	PassedTests   int                    `json:"passed_tests,omitempty"`
 	FailedTests   int                    `json:"failed_tests,omitempty"`
-	SessionReplay string                 `json:"session_replay,omitempty"` // Browserbase replay URL
-	ExecutionMode string                 `json:"execution_mode,omitempty"` // real_browser, simulation
-	Environment   string                 `json:"environment,omitempty"`    // browserbase, local
-	SessionID     string                 `json:"session_id,omitempty"`     // Browserbase session ID
+	SessionReplay string                 `json:"session_replay,omitempty"`  // Browserbase replay URL
+	ExecutionMode string                 `json:"execution_mode,omitempty"`  // real_browser, simulation
+	TestSuiteName string                 `json:"test_suite_name,omitempty"` // Enriched at API layer
+	TestCaseName  string                 `json:"test_case_name,omitempty"`  // Enriched at API layer
+	Environment   string                 `json:"environment,omitempty"`     // browserbase, local
+	SessionID     string                 `json:"session_id,omitempty"`      // Browserbase session ID
 	StepsExecuted []TestStep             `json:"steps_executed,omitempty"`
 	Results       map[string]interface{} `json:"results,omitempty"`
 	Changes       []TestStepChange       `json:"changes,omitempty"` // Auto-fix changes

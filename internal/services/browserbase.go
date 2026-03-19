@@ -19,6 +19,7 @@ import (
 	"github.com/chromedp/cdproto/browser"
 	"github.com/chromedp/cdproto/input"
 	"github.com/chromedp/cdproto/page"
+	"github.com/chromedp/cdproto/target"
 	"github.com/chromedp/chromedp"
 	"github.com/plate-platform/assure-api/internal/config"
 	"github.com/plate-platform/assure-api/internal/database"
@@ -304,8 +305,8 @@ func (s *BrowserbaseService) createLocalSession(ctx context.Context) (*BrowserSe
 
 		// === Suppress Notification/Permission Prompts ===
 		// Myntra and other sites show browser notification prompts that block test execution
-		chromedp.Flag("disable-notifications", true),   // Suppress "Allow notifications?" prompts
-		chromedp.Flag("disable-popup-blocking", false), // Keep popup blocking on
+		chromedp.Flag("disable-notifications", true),  // Suppress "Allow notifications?" prompts
+		chromedp.Flag("disable-popup-blocking", true), // Allow popups — we redirect them to same tab via JS
 
 		// Rotate user-agent from a pool of realistic modern Chrome UA strings
 		// This reduces WAF fingerprint-based blocking across repeated sessions
@@ -399,6 +400,51 @@ func (s *BrowserbaseService) createLocalSession(ctx context.Context) (*BrowserSe
 	} else {
 		fmt.Println("✓ Comet MutationObserver injected (persistent across navigations)")
 	}
+
+	// Intercept new tab/window creation via CDP and redirect to the same tab.
+	// When a site opens a new tab (e.g. target="_blank" on Myntra product links),
+	// we capture the URL, close the new tab, and navigate the original tab there.
+	// Track pending new tabs whose URL wasn't available at creation time.
+	pendingTabs := &sync.Map{}
+	chromedp.ListenBrowser(chromeCtx, func(ev interface{}) {
+		switch e := ev.(type) {
+		case *target.EventTargetCreated:
+			if e.TargetInfo.Type == "page" && e.TargetInfo.OpenerID != "" {
+				targetURL := e.TargetInfo.URL
+				targetID := e.TargetInfo.TargetID
+				fmt.Printf("🔀 New tab created: id=%s url=%q\n", targetID, targetURL)
+				if targetURL != "" && targetURL != "about:blank" {
+					// URL available immediately — close new tab, navigate original
+					go func() {
+						chromedp.Run(chromeCtx, chromedp.ActionFunc(func(ctx context.Context) error {
+							return target.CloseTarget(targetID).Do(ctx)
+						}))
+						fmt.Printf("🔀 Navigating original tab to: %s\n", targetURL)
+						chromedp.Run(chromeCtx, chromedp.Navigate(targetURL))
+					}()
+				} else {
+					// URL not yet available — track it and wait for EventTargetInfoChanged
+					pendingTabs.Store(string(targetID), true)
+				}
+			}
+		case *target.EventTargetInfoChanged:
+			tid := string(e.TargetInfo.TargetID)
+			if _, pending := pendingTabs.LoadAndDelete(tid); pending {
+				targetURL := e.TargetInfo.URL
+				targetID := e.TargetInfo.TargetID
+				if targetURL != "" && targetURL != "about:blank" {
+					fmt.Printf("🔀 Pending tab resolved: id=%s url=%s\n", targetID, targetURL)
+					go func() {
+						chromedp.Run(chromeCtx, chromedp.ActionFunc(func(ctx context.Context) error {
+							return target.CloseTarget(targetID).Do(ctx)
+						}))
+						fmt.Printf("🔀 Navigating original tab to: %s\n", targetURL)
+						chromedp.Run(chromeCtx, chromedp.Navigate(targetURL))
+					}()
+				}
+			}
+		}
+	})
 
 	session := &BrowserSession{
 		ID:        sessionID,
@@ -902,6 +948,32 @@ func (s *BrowserbaseService) executeStep(ctx context.Context, step *models.TestS
 		}
 
 		// Use robust click with fallbacks - pass the Chrome context directly
+		// But first verify the element actually exists on the page to avoid false positives
+		// from text-based and spatial fallback strategies clicking wrong elements
+		if selector != "" {
+			checkJS := fmt.Sprintf(`(function(){
+				var sel = %q;
+				var el = null;
+				if (sel.startsWith("//") || sel.startsWith("/")) {
+					el = document.evaluate(sel, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
+				} else {
+					el = document.querySelector(sel);
+				}
+				if (!el) return 'not-found';
+				var rect = el.getBoundingClientRect();
+				if (rect.width === 0 && rect.height === 0) return 'hidden';
+				return 'found';
+			})()`, selector)
+			var checkResult string
+			if err := chromedp.Run(ctx, chromedp.Evaluate(checkJS, &checkResult)); err == nil {
+				if checkResult == "not-found" {
+					return fmt.Errorf("element not found on page: %s — the element may not exist on this page. Update the selector or step", selector)
+				}
+				if checkResult == "hidden" {
+					return fmt.Errorf("element exists but is hidden (zero size): %s — it may not be visible yet. Try adding a wait step before this", selector)
+				}
+			}
+		}
 		return s.executeRobustClick(ctx, selector, step.Target, clickType)
 
 	case "fill", "type":
@@ -953,6 +1025,41 @@ func (s *BrowserbaseService) executeStep(ctx context.Context, step *models.TestS
 			chromedp.WaitVisible(selector, selectorOption),
 			chromedp.SetValue(selector, step.Value, selectorOption),
 		)
+
+	case "press_key":
+		keyName := strings.TrimSpace(step.Value)
+		if keyName == "" {
+			keyName = "Enter"
+		}
+
+		// Focus the target element first
+		if selector != "" {
+			focusJS := fmt.Sprintf(`(function(){
+				var el = document.querySelector('%s');
+				if (el) { el.focus(); return 'focused'; }
+				return 'not-found';
+			})()`, strings.ReplaceAll(selector, "'", "\\'"))
+			var focusResult string
+			chromedp.Run(ctx, chromedp.Evaluate(focusJS, &focusResult))
+		}
+
+		switch strings.ToLower(keyName) {
+		case "enter":
+			err := chromedp.Run(ctx,
+				input.DispatchKeyEvent(input.KeyRawDown).WithKey("Enter").WithCode("Enter").WithWindowsVirtualKeyCode(13).WithNativeVirtualKeyCode(13),
+				input.DispatchKeyEvent(input.KeyUp).WithKey("Enter").WithCode("Enter").WithWindowsVirtualKeyCode(13).WithNativeVirtualKeyCode(13),
+			)
+			time.Sleep(2 * time.Second)
+			return err
+		case "tab":
+			return chromedp.Run(ctx, chromedp.KeyEvent("\t"))
+		case "escape":
+			return chromedp.Run(ctx, chromedp.KeyEvent("\x1b"))
+		case "backspace":
+			return chromedp.Run(ctx, chromedp.KeyEvent("\b"))
+		default:
+			return chromedp.Run(ctx, chromedp.KeyEvent(keyName))
+		}
 
 	case "done":
 		// No-op, just marks completion

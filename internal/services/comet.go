@@ -6,6 +6,42 @@ package services
 const JS_COMET_INIT = `
 (function() {
 	window.__cometCounter = 0;
+
+	// === NUCLEAR OPTION: Override target property on HTMLAnchorElement prototype ===
+	// This prevents ANY code from setting target="_blank" on anchor elements.
+	// The browser never sees "_blank" so it can never open a new tab.
+	var targetDesc = Object.getOwnPropertyDescriptor(HTMLAnchorElement.prototype, 'target');
+	Object.defineProperty(HTMLAnchorElement.prototype, 'target', {
+		get: function() {
+			var val = this.getAttribute('target');
+			return (val === '_blank' || val === '_new') ? '_self' : (val || '');
+		},
+		set: function(val) {
+			if (val === '_blank' || val === '_new') val = '_self';
+			this.setAttribute('target', val);
+		},
+		configurable: true
+	});
+
+	// Also override setAttribute to catch direct attribute manipulation
+	var origSetAttr = Element.prototype.setAttribute;
+	Element.prototype.setAttribute = function(name, value) {
+		if (name === 'target' && (value === '_blank' || value === '_new') && this.tagName === 'A') {
+			return origSetAttr.call(this, name, '_self');
+		}
+		return origSetAttr.call(this, name, value);
+	};
+
+	// Override window.open to navigate in the same tab (non-overridable)
+	Object.defineProperty(window, 'open', {
+		value: function(url) {
+			if (url) window.location.href = url;
+			return window;
+		},
+		writable: false,
+		configurable: false
+	});
+
 	function cometMark(el) {
 		if (el.nodeType === 1 && !el.hasAttribute('data-comet-id')) {
 			var id = (window.__cometCounter++).toString();
@@ -24,6 +60,9 @@ const JS_COMET_INIT = `
 			}
 		}
 	}).observe(document.documentElement, { childList: true, subtree: true });
+
+	// Force same-tab on any existing links (belt-and-suspenders)
+	document.querySelectorAll('a[target="_blank"]').forEach(function(el) { el.target = '_self'; });
 })()
 `
 
@@ -180,9 +219,151 @@ function getRobustSelector(el) {
 		}
 	}
 
-	// 7. Fallback: Path
+	// 7. Fallback: walk up to nearest identifiable ancestor and build a CSS path
+	var path = [];
+	var current = el;
+	while (current && current !== document.body && current !== document.documentElement) {
+		var seg = current.tagName.toLowerCase();
+		if (current.id && !/\d{5,}/.test(current.id)) {
+			// Found an ancestor with a good ID — anchor the path here
+			path.unshift("#" + CSS.escape(current.id));
+			return path.join(" > ");
+		}
+		// Add nth-child for disambiguation if needed
+		var parent = current.parentElement;
+		if (parent) {
+			var siblings = Array.from(parent.children).filter(function(c) { return c.tagName === current.tagName; });
+			if (siblings.length > 1) {
+				var idx = siblings.indexOf(current) + 1;
+				seg += ":nth-of-type(" + idx + ")";
+			}
+		}
+		path.unshift(seg);
+		current = current.parentElement;
+	}
+
+	// No ID found up the tree — return the full path from body
+	if (path.length > 0) {
+		return path.join(" > ");
+	}
+
 	return "";
 }
+`
+
+// JS_PICK_ELEMENT_START injects an element picker overlay into the page.
+// Highlights elements on hover and captures the clicked element's selector.
+const JS_PICK_ELEMENT_START = `
+(function() {
+	` + JS_GET_ROBUST_SELECTOR + `
+
+	// Cleanup any previous picker
+	if (window.__pickerCleanup) window.__pickerCleanup();
+
+	window.__pickedElement = null;
+	var highlight = document.createElement('div');
+	highlight.id = '__comet_picker_highlight';
+	highlight.style.cssText = 'position:fixed;pointer-events:none;z-index:2147483647;border:2px solid #7c3aed;background:rgba(124,58,237,0.12);border-radius:4px;transition:all 0.1s ease;display:none;';
+	document.body.appendChild(highlight);
+
+	var label = document.createElement('div');
+	label.id = '__comet_picker_label';
+	label.style.cssText = 'position:fixed;z-index:2147483647;pointer-events:none;background:#7c3aed;color:#fff;font-size:11px;font-family:monospace;padding:2px 6px;border-radius:3px;white-space:nowrap;max-width:400px;overflow:hidden;text-overflow:ellipsis;display:none;';
+	document.body.appendChild(label);
+
+	// Track hovered element from mousemove so we can capture it on mousedown
+	// even if the site removes the element before click fires
+	var hoveredEl = null;
+
+	function onMove(e) {
+		var el = document.elementFromPoint(e.clientX, e.clientY);
+		if (!el || el === highlight || el === label) return;
+		hoveredEl = el;
+		var rect = el.getBoundingClientRect();
+		highlight.style.left = rect.left + 'px';
+		highlight.style.top = rect.top + 'px';
+		highlight.style.width = rect.width + 'px';
+		highlight.style.height = rect.height + 'px';
+		highlight.style.display = 'block';
+		var sel = getRobustSelector(el);
+		label.textContent = sel || el.tagName.toLowerCase();
+		label.style.left = rect.left + 'px';
+		label.style.top = Math.max(0, rect.top - 22) + 'px';
+		label.style.display = 'block';
+	}
+
+	function captureElement(e) {
+		e.preventDefault();
+		e.stopPropagation();
+		e.stopImmediatePropagation();
+		// Use the element under cursor, falling back to last hovered element
+		var el = document.elementFromPoint(e.clientX, e.clientY);
+		if (!el || el === highlight || el === label) el = hoveredEl;
+		if (!el || el === highlight || el === label) return;
+		var sel = getRobustSelector(el);
+		var cometId = el.getAttribute('data-comet-id') || '';
+		var text = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().substring(0, 100);
+		var picked = {
+			selector: sel,
+			comet_id: cometId,
+			tag: el.tagName.toLowerCase(),
+			text: text,
+			placeholder: el.getAttribute('placeholder') || '',
+			aria_label: el.getAttribute('aria-label') || ''
+		};
+		// Store in both window and sessionStorage for resilience against page changes
+		window.__pickedElement = picked;
+		try { sessionStorage.setItem('__comet_picked', JSON.stringify(picked)); } catch(e) {}
+		cleanup();
+	}
+
+	function cleanup() {
+		document.removeEventListener('mousemove', onMove, true);
+		document.removeEventListener('mousedown', captureElement, true);
+		document.removeEventListener('click', blockClick, true);
+		if (highlight.parentNode) highlight.parentNode.removeChild(highlight);
+		if (label.parentNode) label.parentNode.removeChild(label);
+		document.body.style.cursor = '';
+		window.__pickerCleanup = null;
+	}
+
+	// Block the click that follows mousedown so the page doesn't react
+	function blockClick(e) {
+		e.preventDefault();
+		e.stopPropagation();
+		e.stopImmediatePropagation();
+	}
+
+	document.addEventListener('mousemove', onMove, true);
+	document.addEventListener('mousedown', captureElement, true);
+	document.addEventListener('click', blockClick, true);
+	document.body.style.cursor = 'crosshair';
+	window.__pickerCleanup = cleanup;
+
+	return 'picker_started';
+})()
+`
+
+// JS_PICK_ELEMENT_POLL checks if the user has clicked an element in picker mode.
+const JS_PICK_ELEMENT_POLL = `
+(function() {
+	if (window.__pickedElement) return JSON.stringify(window.__pickedElement);
+	try {
+		var s = sessionStorage.getItem('__comet_picked');
+		if (s) { sessionStorage.removeItem('__comet_picked'); return s; }
+	} catch(e) {}
+	return '';
+})()
+`
+
+// JS_PICK_ELEMENT_STOP removes the picker overlay without selecting.
+const JS_PICK_ELEMENT_STOP = `
+(function() {
+	if (window.__pickerCleanup) window.__pickerCleanup();
+	window.__pickedElement = null;
+	try { sessionStorage.removeItem('__comet_picked'); } catch(e) {}
+	return 'picker_stopped';
+})()
 `
 
 // JS_EXTRACT_TREE returns a simplified JSON tree of the marked elements
@@ -587,11 +768,31 @@ const JS_FIND_AND_CLICK_ADD_TO_BAG = `
 // JS_RECORDER_INIT is injected via Page.AddScriptToEvaluateOnNewDocument
 // to capture user actions (clicks, typing, navigation) as test steps.
 // Recorded actions are stored in window.__recordedActions and polled by the backend.
+// Actions are also persisted to sessionStorage before page unloads so that
+// Enter-key-triggered navigations don't lose queued events.
 var JS_RECORDER_INIT = `
 (function() {
-	window.__recordedActions = [];
+	// Recover actions saved before the previous page unloaded (e.g. Enter → navigation)
+	try {
+		var saved = JSON.parse(sessionStorage.getItem('__assure_pending_actions') || '[]');
+		// Deduplicate consecutive press_key events that may have been double-recorded
+		var deduped = [];
+		for (var i = 0; i < saved.length; i++) {
+			var cur = saved[i];
+			var prev = deduped[deduped.length - 1];
+			if (prev && cur.action === 'press_key' && prev.action === 'press_key' && cur.value === prev.value && cur.selector === prev.selector && Math.abs(cur.timestamp - prev.timestamp) < 500) {
+				continue; // skip duplicate
+			}
+			deduped.push(cur);
+		}
+		window.__recordedActions = deduped;
+		sessionStorage.removeItem('__assure_pending_actions');
+	} catch(_) {
+		window.__recordedActions = [];
+	}
 	window.__recorderActive = true;
 	var inputTimers = {};
+	var inputElements = {}; // track element refs for flushing debounced inputs
 
 	function getSelector(el) {
 		if (!el || el.nodeType !== 1) return '';
@@ -629,6 +830,36 @@ var JS_RECORDER_INIT = `
 		return action + ' on ' + tag;
 	}
 
+	// Flush a pending debounced input timer for a given selector key,
+	// recording the type action immediately.
+	function flushInputTimer(key) {
+		if (!inputTimers[key]) return;
+		clearTimeout(inputTimers[key]);
+		delete inputTimers[key];
+		var el = inputElements[key];
+		delete inputElements[key];
+		if (!el) return;
+		window.__recordedActions = window.__recordedActions.filter(function(a) {
+			return !(a.action === 'type' && a.selector === key);
+		});
+		window.__recordedActions.push({
+			action: 'type',
+			selector: key,
+			target: el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('name') || '',
+			value: el.value,
+			description: getDescription(el, 'type'),
+			timestamp: Date.now()
+		});
+	}
+
+	// Flush ALL pending input timers (used before page unload)
+	function flushAllInputTimers() {
+		var keys = Object.keys(inputTimers);
+		for (var i = 0; i < keys.length; i++) {
+			flushInputTimer(keys[i]);
+		}
+	}
+
 	document.addEventListener('click', function(e) {
 		if (!window.__recorderActive) return;
 		var el = e.target;
@@ -650,8 +881,10 @@ var JS_RECORDER_INIT = `
 		if (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA') return;
 		var key = getSelector(el);
 		if (inputTimers[key]) clearTimeout(inputTimers[key]);
+		inputElements[key] = el; // track element ref for flushing
 		inputTimers[key] = setTimeout(function() {
 			delete inputTimers[key];
+			delete inputElements[key];
 			window.__recordedActions = window.__recordedActions.filter(function(a) {
 				return !(a.action === 'type' && a.selector === key);
 			});
@@ -684,9 +917,18 @@ var JS_RECORDER_INIT = `
 	document.addEventListener('keydown', function(e) {
 		if (!window.__recorderActive) return;
 		if (e.key === 'Enter' || e.key === 'Escape' || e.key === 'Tab') {
+			var sel = getSelector(e.target);
+			// Deduplicate: skip if last action is the same press_key within 500ms
+			var last = window.__recordedActions[window.__recordedActions.length - 1];
+			if (last && last.action === 'press_key' && last.value === e.key && last.selector === sel && (Date.now() - last.timestamp) < 500) {
+				return;
+			}
+			// Flush any pending debounced input for this element first,
+			// so the type action is recorded BEFORE the press_key action
+			flushInputTimer(sel);
 			window.__recordedActions.push({
 				action: 'press_key',
-				selector: getSelector(e.target),
+				selector: sel,
 				target: '',
 				value: e.key,
 				description: 'Press ' + e.key + ' key',
@@ -694,6 +936,20 @@ var JS_RECORDER_INIT = `
 			});
 		}
 	}, true);
+
+	// Before page unloads (e.g. Enter submitting a form and navigating),
+	// flush pending input timers and persist queued actions to sessionStorage
+	// so the next page can recover them.
+	window.addEventListener('beforeunload', function() {
+		if (!window.__recorderActive) return;
+		flushAllInputTimers();
+		if (window.__recordedActions && window.__recordedActions.length > 0) {
+			try {
+				sessionStorage.setItem('__assure_pending_actions', JSON.stringify(window.__recordedActions));
+				window.__recordedActions = [];
+			} catch(_) {}
+		}
+	});
 
 	console.log('[Assure Recorder] Recording user actions...');
 })()

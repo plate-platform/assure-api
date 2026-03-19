@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/chromedp/chromedp"
 	"github.com/plate-platform/assure-api/internal/models"
+	"github.com/plate-platform/assure-api/internal/services"
 )
 
 // generateScenarioTitle creates a clean title from description
@@ -874,6 +876,144 @@ func (s *Server) StopBrowserSessionByID(ctx context.Context, input *StopBrowserS
 
 	output := &StopBrowserSessionByIDOutput{}
 	output.Body.Success = true
+	return output, nil
+}
+
+// === Element Picker Handlers ===
+
+type StartPickElementInput struct {
+	ID string `path:"id" doc:"Browser session ID"`
+}
+
+type StartPickElementOutput struct {
+	Body struct {
+		Status string `json:"status"`
+	}
+}
+
+func (s *Server) StartPickElement(ctx context.Context, input *StartPickElementInput) (*StartPickElementOutput, error) {
+	if s.services.Browserbase == nil {
+		return nil, fmt.Errorf("browser service not configured")
+	}
+
+	session, ok := s.services.Browserbase.GetSession(input.ID)
+	if !ok {
+		return nil, fmt.Errorf("session not found: %s", input.ID)
+	}
+
+	var result string
+	if err := chromedp.Run(session.ChromeCtx, chromedp.Evaluate(services.JS_PICK_ELEMENT_START, &result)); err != nil {
+		return nil, fmt.Errorf("failed to start element picker: %w", err)
+	}
+	fmt.Printf("[PickElement] Start result: %q\n", result)
+
+	output := &StartPickElementOutput{}
+	output.Body.Status = "picking"
+	return output, nil
+}
+
+type PollPickElementInput struct {
+	ID string `path:"id" doc:"Browser session ID"`
+}
+
+type PollPickElementOutput struct {
+	Body struct {
+		Status    string `json:"status"`
+		Selector  string `json:"selector,omitempty"`
+		CometID   string `json:"comet_id,omitempty"`
+		Tag       string `json:"tag,omitempty"`
+		Text      string `json:"text,omitempty"`
+		AriaLabel string `json:"aria_label,omitempty"`
+	}
+}
+
+func (s *Server) PollPickElement(ctx context.Context, input *PollPickElementInput) (*PollPickElementOutput, error) {
+	if s.services.Browserbase == nil {
+		return nil, fmt.Errorf("browser service not configured")
+	}
+
+	session, ok := s.services.Browserbase.GetSession(input.ID)
+	if !ok {
+		return nil, fmt.Errorf("session not found: %s", input.ID)
+	}
+
+	// Use a more robust check — evaluate and get raw interface
+	var rawResult interface{}
+	if err := chromedp.Run(session.ChromeCtx, chromedp.Evaluate(services.JS_PICK_ELEMENT_POLL, &rawResult)); err != nil {
+		fmt.Printf("[PickElement] Poll error: %v\n", err)
+		return nil, fmt.Errorf("failed to poll element picker: %w", err)
+	}
+
+	output := &PollPickElementOutput{}
+
+	// Handle various return types from chromedp
+	var jsonStr string
+	switch v := rawResult.(type) {
+	case string:
+		jsonStr = v
+	case map[string]interface{}:
+		// chromedp may return parsed object directly
+		if b, err := json.Marshal(v); err == nil {
+			jsonStr = string(b)
+		}
+	case nil:
+		jsonStr = ""
+	default:
+		fmt.Printf("[PickElement] Poll unexpected type: %T = %v\n", rawResult, rawResult)
+		jsonStr = ""
+	}
+
+	if jsonStr == "" {
+		output.Body.Status = "picking"
+		return output, nil
+	}
+
+	fmt.Printf("[PickElement] Poll got data: %s\n", jsonStr)
+	output.Body.Status = "picked"
+	// Parse the JSON result
+	var picked struct {
+		Selector  string `json:"selector"`
+		CometID   string `json:"comet_id"`
+		Tag       string `json:"tag"`
+		Text      string `json:"text"`
+		AriaLabel string `json:"aria_label"`
+	}
+	if err := json.Unmarshal([]byte(jsonStr), &picked); err == nil {
+		output.Body.Selector = picked.Selector
+		output.Body.CometID = picked.CometID
+		output.Body.Tag = picked.Tag
+		output.Body.Text = picked.Text
+		output.Body.AriaLabel = picked.AriaLabel
+	}
+
+	return output, nil
+}
+
+type StopPickElementInput struct {
+	ID string `path:"id" doc:"Browser session ID"`
+}
+
+type StopPickElementOutput struct {
+	Body struct {
+		Status string `json:"status"`
+	}
+}
+
+func (s *Server) StopPickElement(ctx context.Context, input *StopPickElementInput) (*StopPickElementOutput, error) {
+	if s.services.Browserbase == nil {
+		return nil, fmt.Errorf("browser service not configured")
+	}
+
+	session, ok := s.services.Browserbase.GetSession(input.ID)
+	if !ok {
+		return nil, fmt.Errorf("session not found: %s", input.ID)
+	}
+
+	var result string
+	chromedp.Run(session.ChromeCtx, chromedp.Evaluate(services.JS_PICK_ELEMENT_STOP, &result))
+
+	output := &StopPickElementOutput{}
+	output.Body.Status = "stopped"
 	return output, nil
 }
 

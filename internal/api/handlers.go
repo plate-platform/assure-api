@@ -660,15 +660,17 @@ func (s *Server) ExecuteTestCase(ctx context.Context, input *ExecuteTestCaseInpu
 	startTime := time.Now()
 	testRun := &models.TestRun{
 		SuiteID:       testCase.SuiteID,
+		ProjectID:     projectID,
 		TestCaseID:    testCase.ID,
 		Status:        "running",
 		ExecutionMode: "manual",
 		StartedAt:     &startTime,
 		CreatedAt:     &startTime,
 		Results: map[string]interface{}{
-			"project_id": projectID,
-			"goal":       testCase.Name,
-			"steps":      []map[string]interface{}{},
+			"project_id":   projectID,
+			"test_case_id": testCase.ID,
+			"goal":         testCase.Name,
+			"steps":        []map[string]interface{}{},
 		},
 	}
 
@@ -927,6 +929,37 @@ func (s *Server) ListTestRuns(ctx context.Context, input *ListTestRunsInput) (*L
 	}
 
 	fmt.Printf("ListTestRuns returning %d runs\n", len(runs))
+
+	// Enrich runs with suite and test case names
+	suiteNameCache := map[string]string{}
+	caseNameCache := map[string]string{}
+	for i := range runs {
+		if runs[i].SuiteID != "" {
+			if name, ok := suiteNameCache[runs[i].SuiteID]; ok {
+				runs[i].TestSuiteName = name
+			} else if suite, err := s.services.DB.GetTestSuite(runs[i].SuiteID); err == nil && suite != nil {
+				suiteNameCache[runs[i].SuiteID] = suite.Name
+				runs[i].TestSuiteName = suite.Name
+			}
+		}
+		// Extract test case ID and name from results JSON
+		if runs[i].Results != nil {
+			if goal, ok := runs[i].Results["goal"].(string); ok && goal != "" {
+				runs[i].TestCaseName = goal
+			}
+			if tcID, ok := runs[i].Results["test_case_id"].(string); ok && tcID != "" {
+				runs[i].TestCaseID = tcID
+				if name, ok := caseNameCache[tcID]; ok {
+					runs[i].TestCaseName = name
+				} else if tc, err := s.services.DB.GetTestCase(tcID); err == nil && tc != nil {
+					caseNameCache[tcID] = tc.Name
+					runs[i].TestCaseName = tc.Name
+				}
+			}
+		}
+		// Clear results from list response to keep payload small
+		runs[i].Results = nil
+	}
 
 	// Auto-fix any stale "running" runs that have no active goroutine
 	for i := range runs {

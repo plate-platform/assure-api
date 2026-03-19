@@ -15,7 +15,7 @@ import (
 // testRunListColumns lists all test_run columns EXCEPT the heavy ones (results, steps_executed)
 // that contain base64 screenshots and can be several MB per row.
 // The full data is fetched only via GetTestRun when a user expands a specific run.
-const testRunListColumns = "id,scenario_id,suite_id,project_id,status,error_message,duration_ms,session_replay,execution_mode,environment,session_id,started_at,completed_at,token_usage"
+const testRunListColumns = "id,scenario_id,suite_id,project_id,status,error_message,duration_ms,session_replay,execution_mode,environment,session_id,started_at,completed_at,token_usage,results"
 
 // SupabaseClient handles all database operations via Supabase REST API
 type SupabaseClient struct {
@@ -821,6 +821,9 @@ func (c *SupabaseClient) CreateTestRun(run *models.TestRun) error {
 	// Support both suite_id and scenario_id
 	if run.SuiteID != "" {
 		payload["suite_id"] = run.SuiteID
+	}
+	if run.ProjectID != "" {
+		payload["project_id"] = run.ProjectID
 	}
 	if run.ScenarioID != "" {
 		payload["scenario_id"] = run.ScenarioID

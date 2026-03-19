@@ -657,6 +657,34 @@ func (s *Server) setupRoutes() {
 		Tags:        []string{"Browser"},
 	}, s.StopBrowserSessionByID)
 
+	// === Element Picker ===
+	huma.Register(s.api, huma.Operation{
+		OperationID: "start-pick-element",
+		Method:      "POST",
+		Path:        "/api/v1/browser-session/{id}/pick-element",
+		Summary:     "Start Element Picker",
+		Description: "Inject element picker into a browser session. User can click on an element to capture its selector.",
+		Tags:        []string{"Browser"},
+	}, s.StartPickElement)
+
+	huma.Register(s.api, huma.Operation{
+		OperationID: "poll-pick-element",
+		Method:      "GET",
+		Path:        "/api/v1/browser-session/{id}/pick-element",
+		Summary:     "Poll Element Picker",
+		Description: "Check if the user has picked an element. Returns the selector when picked.",
+		Tags:        []string{"Browser"},
+	}, s.PollPickElement)
+
+	huma.Register(s.api, huma.Operation{
+		OperationID: "stop-pick-element",
+		Method:      "DELETE",
+		Path:        "/api/v1/browser-session/{id}/pick-element",
+		Summary:     "Stop Element Picker",
+		Description: "Cancel the element picker without selecting an element.",
+		Tags:        []string{"Browser"},
+	}, s.StopPickElement)
+
 	huma.Register(s.api, huma.Operation{
 		OperationID: "stop-test-run",
 		Method:      "POST",
