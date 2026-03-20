@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/plate-platform/assure-api/internal/models"
+	"github.com/plate-platform/assure-api/internal/parser"
 )
 
 // === Test Project Handlers ===
@@ -25,6 +26,15 @@ func (s *Server) ListTestProjects(ctx context.Context, input *struct{}) (*ListTe
 	if err != nil {
 		fmt.Printf("ERROR ListTestProjects: %v\n", err)
 		return nil, err
+	}
+
+	// Enrich projects with suite count and run stats using bulk queries (2 calls total)
+	suiteCounts, _ := s.services.DB.CountSuitesByProject()
+	passedCounts, failedCounts, _ := s.services.DB.CountRunStatusesByProject()
+	for i, p := range projects {
+		projects[i].SuiteCount = suiteCounts[p.ID]
+		projects[i].PassedRuns = passedCounts[p.ID]
+		projects[i].FailedRuns = failedCounts[p.ID]
 	}
 
 	fmt.Printf("ListTestProjects returning %d projects\n", len(projects))
@@ -1069,6 +1079,89 @@ func (s *Server) TriggerTestRun(ctx context.Context, input *TriggerTestRunInput)
 	}
 
 	return &TriggerTestRunOutput{Body: *run}, nil
+}
+
+// === Import Playwright Script ===
+
+type ImportPlaywrightInput struct {
+	Body struct {
+		ProjectID string `json:"project_id" required:"true" doc:"Project ID to import into"`
+		Filename  string `json:"filename,omitempty" doc:"Original filename"`
+		Content   string `json:"content" required:"true" doc:"Playwright script content"`
+	}
+}
+
+type ImportPlaywrightOutput struct {
+	Body struct {
+		Suites    []models.TestSuite `json:"suites"`
+		TestCases int                `json:"test_cases"`
+		Steps     int                `json:"steps"`
+	}
+}
+
+func (s *Server) ImportPlaywrightScript(ctx context.Context, input *ImportPlaywrightInput) (*ImportPlaywrightOutput, error) {
+	fmt.Printf("ImportPlaywrightScript called: project_id=%s, filename=%s, content_len=%d\n",
+		input.Body.ProjectID, input.Body.Filename, len(input.Body.Content))
+
+	if s.services.DB == nil {
+		return nil, fmt.Errorf("database not configured")
+	}
+
+	filename := input.Body.Filename
+	if filename == "" {
+		filename = "imported.spec.ts"
+	}
+
+	parsedSuites, err := parser.ParsePlaywrightScript(input.Body.Content, filename)
+	if err != nil {
+		fmt.Printf("ERROR parsing script: %v\n", err)
+		return nil, fmt.Errorf("failed to parse Playwright script: %w", err)
+	}
+
+	var createdSuites []models.TestSuite
+	totalCases := 0
+	totalSteps := 0
+
+	for _, ps := range parsedSuites {
+		suite := &models.TestSuite{
+			ProjectID:   input.Body.ProjectID,
+			Name:        ps.Name,
+			Description: fmt.Sprintf("Imported from %s", filename),
+			Status:      "active",
+		}
+		if err := s.services.DB.CreateTestSuite(suite); err != nil {
+			fmt.Printf("ERROR creating suite %s: %v\n", ps.Name, err)
+			return nil, fmt.Errorf("failed to create suite %s: %w", ps.Name, err)
+		}
+
+		for _, pt := range ps.TestCases {
+			tc := &models.TestCase{
+				SuiteID:     suite.ID,
+				Name:        pt.Name,
+				Description: pt.Description,
+				Steps:       pt.Steps,
+				Status:      "draft",
+				Priority:    pt.Priority,
+			}
+			if err := s.services.DB.CreateTestCase(tc); err != nil {
+				fmt.Printf("ERROR creating test case %s: %v\n", pt.Name, err)
+				continue
+			}
+			totalCases++
+			totalSteps += len(pt.Steps)
+		}
+
+		suite.TestCount = len(ps.TestCases)
+		createdSuites = append(createdSuites, *suite)
+	}
+
+	fmt.Printf("Import complete: %d suites, %d cases, %d steps\n", len(createdSuites), totalCases, totalSteps)
+
+	result := &ImportPlaywrightOutput{}
+	result.Body.Suites = createdSuites
+	result.Body.TestCases = totalCases
+	result.Body.Steps = totalSteps
+	return result, nil
 }
 
 // DeleteProjectTestRunsInput for clearing project test history

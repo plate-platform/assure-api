@@ -13,6 +13,9 @@ type TestProject struct {
 	Status      string     `json:"status,omitempty"`    // active, archived
 	CreatedAt   *time.Time `json:"created_at,omitempty"`
 	UpdatedAt   *time.Time `json:"updated_at,omitempty"`
+	SuiteCount  int        `json:"suite_count"`
+	PassedRuns  int        `json:"passed_runs"`
+	FailedRuns  int        `json:"failed_runs"`
 }
 
 // TestSuite represents a collection of test cases within a project
@@ -26,6 +29,7 @@ type TestSuite struct {
 	UpdatedAt   *time.Time   `json:"updated_at,omitempty"`
 	Project     *TestProject `json:"project,omitempty"`
 	TestCases   []TestCase   `json:"test_cases,omitempty"`
+	TestCount   int          `json:"test_count"`
 }
 
 // TestCase represents an individual test case within a suite

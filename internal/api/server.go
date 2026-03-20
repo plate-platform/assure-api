@@ -344,6 +344,16 @@ func (s *Server) setupRoutes() {
 		Tags:        []string{"Test Projects"},
 	}, s.HandleDeleteProjectTestRuns)
 
+	// === Import ===
+	huma.Register(s.api, huma.Operation{
+		OperationID: "import-playwright-script",
+		Method:      "POST",
+		Path:        "/api/v1/import/playwright",
+		Summary:     "Import Playwright Script",
+		Description: "Parse a Playwright test script and import it as test suites/cases",
+		Tags:        []string{"Import"},
+	}, s.ImportPlaywrightScript)
+
 	// === Test Suites ===
 	huma.Register(s.api, huma.Operation{
 		OperationID: "list-test-suites",
@@ -628,6 +638,24 @@ func (s *Server) setupRoutes() {
 		Description: "Poll for newly recorded user actions from the browser",
 		Tags:        []string{"Recording"},
 	}, s.PollRecordingActions)
+
+	huma.Register(s.api, huma.Operation{
+		OperationID: "start-recording-on-session",
+		Method:      "POST",
+		Path:        "/api/v1/recording/{sessionId}/start",
+		Summary:     "Start Recording on Existing Session",
+		Description: "Start recording on an already-open browser session (e.g. from step-by-step replay)",
+		Tags:        []string{"Recording"},
+	}, s.StartRecordingOnSession)
+
+	huma.Register(s.api, huma.Operation{
+		OperationID: "stop-recording-on-session",
+		Method:      "POST",
+		Path:        "/api/v1/recording/{sessionId}/stop-only",
+		Summary:     "Stop Recording (Keep Session)",
+		Description: "Stop recording but keep the browser session alive for continued replay",
+		Tags:        []string{"Recording"},
+	}, s.StopRecordingOnSession)
 
 	// === Browser Sessions ===
 	huma.Register(s.api, huma.Operation{

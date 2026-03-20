@@ -77,6 +77,97 @@ func (c *SupabaseClient) makeDeleteRequest(endpoint string) (*http.Response, err
 	return c.httpClient.Do(req)
 }
 
+// ===== Lightweight Count Queries =====
+
+// CountSuitesByProject returns a map of project_id -> suite count using a single query.
+func (c *SupabaseClient) CountSuitesByProject() (map[string]int, error) {
+	resp, err := c.makeRequest("GET", "test_suites?select=id,project_id", nil)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return map[string]int{}, nil
+	}
+
+	var rows []struct {
+		ProjectID string `json:"project_id"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&rows); err != nil {
+		return nil, err
+	}
+
+	counts := map[string]int{}
+	for _, r := range rows {
+		counts[r.ProjectID]++
+	}
+	return counts, nil
+}
+
+// CountRunStatusesByProject returns maps of project_id -> passed count and project_id -> failed count.
+// It handles both new runs (with project_id set) and old runs (linked via suite_id).
+func (c *SupabaseClient) CountRunStatusesByProject() (passed map[string]int, failed map[string]int, err error) {
+	passed = map[string]int{}
+	failed = map[string]int{}
+
+	// Build a suite_id -> project_id lookup from all suites
+	suiteResp, err := c.makeRequest("GET", "test_suites?select=id,project_id", nil)
+	if err != nil {
+		return passed, failed, nil
+	}
+	defer suiteResp.Body.Close()
+
+	suiteToProject := map[string]string{}
+	if suiteResp.StatusCode == http.StatusOK {
+		var suites []struct {
+			ID        string `json:"id"`
+			ProjectID string `json:"project_id"`
+		}
+		json.NewDecoder(suiteResp.Body).Decode(&suites)
+		for _, s := range suites {
+			suiteToProject[s.ID] = s.ProjectID
+		}
+	}
+
+	// Fetch all passed/failed runs with minimal columns
+	resp, err := c.makeRequest("GET", "test_runs?select=id,project_id,suite_id,status&status=in.(passed,failed)", nil)
+	if err != nil {
+		return passed, failed, nil
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return passed, failed, nil
+	}
+
+	var rows []struct {
+		ProjectID string `json:"project_id"`
+		SuiteID   string `json:"suite_id"`
+		Status    string `json:"status"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&rows); err != nil {
+		return passed, failed, nil
+	}
+
+	for _, r := range rows {
+		pid := r.ProjectID
+		if pid == "" {
+			pid = suiteToProject[r.SuiteID]
+		}
+		if pid == "" {
+			continue
+		}
+		switch r.Status {
+		case "passed":
+			passed[pid]++
+		case "failed":
+			failed[pid]++
+		}
+	}
+	return passed, failed, nil
+}
+
 // ===== Test Project Operations =====
 
 func (c *SupabaseClient) ListTestProjects() ([]models.TestProject, error) {
@@ -241,6 +332,14 @@ func (c *SupabaseClient) ListTestSuites(projectID string) ([]models.TestSuite, e
 	var suites []models.TestSuite
 	if err := json.NewDecoder(resp.Body).Decode(&suites); err != nil {
 		return nil, fmt.Errorf("failed to decode test suites: %w", err)
+	}
+
+	// Populate test_count for each suite
+	for i, suite := range suites {
+		cases, err := c.ListTestCases(suite.ID)
+		if err == nil {
+			suites[i].TestCount = len(cases)
+		}
 	}
 
 	return suites, nil
