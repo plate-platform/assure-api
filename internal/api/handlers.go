@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/plate-platform/assure-api/internal/github"
@@ -367,15 +368,33 @@ func (s *Server) RunTestSuite(ctx context.Context, input *RunTestSuiteInput) (*R
 	}
 
 	// Check the suite exists
-	_, err := s.services.DB.GetTestSuite(input.ID)
+	suite, err := s.services.DB.GetTestSuite(input.ID)
 	if err != nil {
 		return nil, fmt.Errorf("suite not found: %w", err)
+	}
+
+	// Get project base URL for resolving relative navigate URLs
+	var projectBaseURL string
+	if project, pErr := s.services.DB.GetTestProject(suite.ProjectID); pErr == nil && project.BaseURL != "" {
+		projectBaseURL = project.BaseURL
 	}
 
 	// Get all test cases in the suite
 	testCases, err := s.services.DB.ListTestCases(input.ID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get test cases: %w", err)
+	}
+
+	// Resolve relative URLs in navigate steps
+	if projectBaseURL != "" {
+		for ti := range testCases {
+			for si := range testCases[ti].Steps {
+				step := &testCases[ti].Steps[si]
+				if (step.Type == "navigate" || step.Action == "navigate") && step.URL != "" && strings.HasPrefix(step.URL, "/") {
+					step.URL = strings.TrimRight(projectBaseURL, "/") + step.URL
+				}
+			}
+		}
 	}
 
 	env := input.Body.Environment
@@ -830,6 +849,17 @@ func (s *Server) ReplayTestSteps(ctx context.Context, input *ReplayTestStepsInpu
 	// Extract the subset of steps to replay
 	stepsToReplay := testCase.Steps[fromStep : toStep+1]
 
+	// Resolve relative URLs in navigate steps using the project's base_url
+	if suite, err := s.services.DB.GetTestSuite(testCase.SuiteID); err == nil {
+		if project, err := s.services.DB.GetTestProject(suite.ProjectID); err == nil && project.BaseURL != "" {
+			for i := range stepsToReplay {
+				if (stepsToReplay[i].Type == "navigate" || stepsToReplay[i].Action == "navigate") && stepsToReplay[i].URL != "" && strings.HasPrefix(stepsToReplay[i].URL, "/") {
+					stepsToReplay[i].URL = strings.TrimRight(project.BaseURL, "/") + stepsToReplay[i].URL
+				}
+			}
+		}
+	}
+
 	// Create a temporary test case with just the subset of steps
 	replayCase := &models.TestCase{
 		ID:          testCase.ID,
@@ -1276,6 +1306,14 @@ func (s *Server) ImportFromGitHub(ctx context.Context, input *ImportFromGitHubIn
 		totalSuites++
 
 		for _, pt := range ps.TestCases {
+			// Resolve relative URLs in navigate steps using project base_url
+			for si := range pt.Steps {
+				if pt.Steps[si].Type == "navigate" && pt.Steps[si].URL != "" && strings.HasPrefix(pt.Steps[si].URL, "/") {
+					pt.Steps[si].URL = strings.TrimRight(baseURL, "/") + pt.Steps[si].URL
+					pt.Steps[si].Description = fmt.Sprintf("Navigate to %s", pt.Steps[si].URL)
+					pt.Steps[si].Target = pt.Steps[si].URL
+				}
+			}
 			tc := &models.TestCase{
 				SuiteID:     suite.ID,
 				Name:        pt.Name,
