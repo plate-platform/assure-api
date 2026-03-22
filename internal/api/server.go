@@ -354,6 +354,15 @@ func (s *Server) setupRoutes() {
 		Tags:        []string{"Import"},
 	}, s.ImportPlaywrightScript)
 
+	huma.Register(s.api, huma.Operation{
+		OperationID: "import-from-github",
+		Method:      "POST",
+		Path:        "/api/v1/import/github",
+		Summary:     "Import from GitHub",
+		Description: "Clone a GitHub repository with Playwright tests and import them as an Assure project",
+		Tags:        []string{"Import"},
+	}, s.ImportFromGitHub)
+
 	// === Test Suites ===
 	huma.Register(s.api, huma.Operation{
 		OperationID: "list-test-suites",

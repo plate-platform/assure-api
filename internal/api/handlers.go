@@ -3,8 +3,10 @@ package api
 import (
 	"context"
 	"fmt"
+	"os"
 	"time"
 
+	"github.com/plate-platform/assure-api/internal/github"
 	"github.com/plate-platform/assure-api/internal/models"
 	"github.com/plate-platform/assure-api/internal/parser"
 )
@@ -1161,6 +1163,148 @@ func (s *Server) ImportPlaywrightScript(ctx context.Context, input *ImportPlaywr
 	result.Body.Suites = createdSuites
 	result.Body.TestCases = totalCases
 	result.Body.Steps = totalSteps
+	return result, nil
+}
+
+// === Import from GitHub Repository ===
+
+type ImportFromGitHubInput struct {
+	Body struct {
+		RepoURL     string `json:"repo_url" required:"true" doc:"GitHub repository URL"`
+		ProjectName string `json:"project_name,omitempty" doc:"Custom project name (defaults to repo name)"`
+		BaseURL     string `json:"base_url,omitempty" doc:"Override base URL for testing"`
+	}
+}
+
+type ImportFromGitHubOutput struct {
+	Body struct {
+		Project    models.TestProject `json:"project"`
+		Suites     int                `json:"suites"`
+		TestCases  int                `json:"test_cases"`
+		Steps      int                `json:"steps"`
+		Files      int                `json:"files"`
+		Language   string             `json:"language"`
+		ConfigFound bool              `json:"config_found"`
+		Errors     []string           `json:"errors,omitempty"`
+	}
+}
+
+func (s *Server) ImportFromGitHub(ctx context.Context, input *ImportFromGitHubInput) (*ImportFromGitHubOutput, error) {
+	fmt.Printf("ImportFromGitHub called: repo_url=%s\n", input.Body.RepoURL)
+
+	if s.services.DB == nil {
+		return nil, fmt.Errorf("database not configured")
+	}
+
+	// 1. Parse and validate the GitHub URL
+	owner, repoName, cloneURL, err := github.ParseRepoURL(input.Body.RepoURL)
+	if err != nil {
+		return nil, fmt.Errorf("invalid GitHub URL: %w", err)
+	}
+	fmt.Printf("Parsed repo: owner=%s, repo=%s, cloneURL=%s\n", owner, repoName, cloneURL)
+
+	// 2. Clone the repository (shallow clone)
+	repoDir, err := github.CloneRepo(cloneURL)
+	if err != nil {
+		return nil, fmt.Errorf("failed to clone repository: %w", err)
+	}
+	defer os.RemoveAll(repoDir)
+	fmt.Printf("Cloned repo to: %s\n", repoDir)
+
+	// 3. Scan the repository for Playwright test structure
+	scanResult, err := github.ScanRepo(repoDir)
+	if err != nil {
+		return nil, fmt.Errorf("failed to scan repository: %w", err)
+	}
+	scanResult.RepoName = repoName
+	scanResult.RepoURL = input.Body.RepoURL
+	fmt.Printf("Scan complete: %d files, %d suites, config=%v, baseURL=%s\n",
+		len(scanResult.TestFiles), len(scanResult.ParsedSuites), scanResult.ConfigFound, scanResult.BaseURL)
+
+	if len(scanResult.ParsedSuites) == 0 {
+		errMsg := "no Playwright test files found in repository"
+		if len(scanResult.Errors) > 0 {
+			errMsg = fmt.Sprintf("%s. Parse errors: %s", errMsg, scanResult.Errors[0])
+		}
+		return nil, fmt.Errorf("%s", errMsg)
+	}
+
+	// 4. Determine project settings
+	projectName := input.Body.ProjectName
+	if projectName == "" {
+		projectName = repoName
+	}
+
+	baseURL := input.Body.BaseURL
+	if baseURL == "" {
+		baseURL = scanResult.BaseURL
+	}
+	if baseURL == "" {
+		baseURL = "http://localhost:3000"
+	}
+
+	// 5. Create the project
+	project := &models.TestProject{
+		Name:        projectName,
+		Description: fmt.Sprintf("Imported from GitHub: %s/%s", owner, repoName),
+		BaseURL:     baseURL,
+		Framework:   scanResult.Framework,
+		Language:    scanResult.Language,
+		Status:      "active",
+	}
+	if err := s.services.DB.CreateTestProject(project); err != nil {
+		return nil, fmt.Errorf("failed to create project: %w", err)
+	}
+	fmt.Printf("Created project: id=%s, name=%s\n", project.ID, project.Name)
+
+	// 6. Create suites and test cases
+	totalSuites := 0
+	totalCases := 0
+	totalSteps := 0
+
+	for _, ps := range scanResult.ParsedSuites {
+		suite := &models.TestSuite{
+			ProjectID:   project.ID,
+			Name:        ps.Name,
+			Description: fmt.Sprintf("Imported from %s/%s", owner, repoName),
+			Status:      "active",
+		}
+		if err := s.services.DB.CreateTestSuite(suite); err != nil {
+			scanResult.Errors = append(scanResult.Errors, fmt.Sprintf("failed to create suite %s: %v", ps.Name, err))
+			continue
+		}
+		totalSuites++
+
+		for _, pt := range ps.TestCases {
+			tc := &models.TestCase{
+				SuiteID:     suite.ID,
+				Name:        pt.Name,
+				Description: pt.Description,
+				Steps:       pt.Steps,
+				Status:      "draft",
+				Priority:    pt.Priority,
+			}
+			if err := s.services.DB.CreateTestCase(tc); err != nil {
+				scanResult.Errors = append(scanResult.Errors, fmt.Sprintf("failed to create test %s: %v", pt.Name, err))
+				continue
+			}
+			totalCases++
+			totalSteps += len(pt.Steps)
+		}
+	}
+
+	fmt.Printf("Import complete: %d suites, %d cases, %d steps, %d errors\n",
+		totalSuites, totalCases, totalSteps, len(scanResult.Errors))
+
+	result := &ImportFromGitHubOutput{}
+	result.Body.Project = *project
+	result.Body.Suites = totalSuites
+	result.Body.TestCases = totalCases
+	result.Body.Steps = totalSteps
+	result.Body.Files = len(scanResult.TestFiles)
+	result.Body.Language = scanResult.Language
+	result.Body.ConfigFound = scanResult.ConfigFound
+	result.Body.Errors = scanResult.Errors
 	return result, nil
 }
 

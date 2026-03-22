@@ -95,7 +95,7 @@ func extractDescribeBlocks(content string) []ParsedSuite {
 			continue
 		}
 
-		bodyStart := findOpeningBrace(content, afterQuote)
+		bodyStart := findArrowBodyBrace(content, afterQuote)
 		if bodyStart < 0 {
 			continue
 		}
@@ -117,14 +117,33 @@ func extractDescribeBlocks(content string) []ParsedSuite {
 }
 
 func extractTestBlocks(content string) []ParsedTestCase {
+	// Extract beforeEach steps to prepend to each test
+	beforeEachSteps := extractBeforeEachSteps(content)
+
 	// Find test( or it( patterns — but not test.describe(
 	testRe := regexp.MustCompile(`(?:^|[^.])(?:test|it)\s*\(`)
 	locs := testRe.FindAllStringIndex(content, -1)
 
 	var tests []ParsedTestCase
 	for i, loc := range locs {
-		// Find the actual '(' in the match
+		// Skip if this matches test.beforeEach, test.afterEach, test.describe, etc.
 		matchStr := content[loc[0]:loc[1]]
+		// Check if the full context reveals a hook/describe
+		lineStart := loc[0]
+		for lineStart > 0 && content[lineStart-1] != '\n' {
+			lineStart--
+		}
+		lineEnd := loc[1]
+		for lineEnd < len(content) && content[lineEnd] != '\n' {
+			lineEnd++
+		}
+		fullLine := strings.TrimSpace(content[lineStart:lineEnd])
+		if strings.Contains(fullLine, ".beforeEach") || strings.Contains(fullLine, ".afterEach") ||
+			strings.Contains(fullLine, ".beforeAll") || strings.Contains(fullLine, ".afterAll") {
+			continue
+		}
+
+		// Find the actual '(' in the match
 		parenIdx := strings.LastIndex(matchStr, "(")
 		parenPos := loc[0] + parenIdx
 
@@ -133,7 +152,7 @@ func extractTestBlocks(content string) []ParsedTestCase {
 			continue
 		}
 
-		bodyStart := findOpeningBrace(content, afterQuote)
+		bodyStart := findArrowBodyBrace(content, afterQuote)
 		if bodyStart < 0 {
 			continue
 		}
@@ -147,6 +166,22 @@ func extractTestBlocks(content string) []ParsedTestCase {
 		}
 		body := content[bodyStart:bodyEnd]
 		steps := parseStepsFromBody(body)
+
+		// Prepend beforeEach steps with renumbered step numbers
+		if len(beforeEachSteps) > 0 {
+			var allSteps []models.TestStep
+			for _, s := range beforeEachSteps {
+				clone := s
+				allSteps = append(allSteps, clone)
+			}
+			allSteps = append(allSteps, steps...)
+			// Renumber all steps
+			for idx := range allSteps {
+				allSteps[idx].StepNumber = idx + 1
+			}
+			steps = allSteps
+		}
+
 		tests = append(tests, ParsedTestCase{
 			Name:        name,
 			Description: fmt.Sprintf("Imported from Playwright: %s", name),
@@ -155,6 +190,31 @@ func extractTestBlocks(content string) []ParsedTestCase {
 		})
 	}
 	return tests
+}
+
+// extractBeforeEachSteps finds beforeEach blocks and extracts their steps.
+func extractBeforeEachSteps(content string) []models.TestStep {
+	beforeRe := regexp.MustCompile(`(?:test\.)?beforeEach\s*\(`)
+	locs := beforeRe.FindAllStringIndex(content, -1)
+	if len(locs) == 0 {
+		return nil
+	}
+
+	var allSteps []models.TestStep
+	for _, loc := range locs {
+		bodyStart := findArrowBodyBrace(content, loc[1])
+		if bodyStart < 0 {
+			continue
+		}
+		bodyEnd := findMatchingBrace(content, bodyStart)
+		if bodyEnd < 0 {
+			continue
+		}
+		body := content[bodyStart:bodyEnd]
+		steps := parseStepsFromBody(body)
+		allSteps = append(allSteps, steps...)
+	}
+	return allSteps
 }
 
 func parseStepsFromBody(body string) []models.TestStep {
@@ -723,6 +783,21 @@ func findOpeningBrace(s string, from int) int {
 		}
 	}
 	return -1
+}
+
+// findArrowBodyBrace finds the opening brace of the arrow function body.
+// It skips past destructuring patterns like ({ page }) in "async ({ page }) => {".
+// It looks for "=>" first, then finds the "{" after it.
+func findArrowBodyBrace(s string, from int) int {
+	// Look for "=>" after the given position
+	for i := from; i < len(s)-1; i++ {
+		if s[i] == '=' && s[i+1] == '>' {
+			// Found arrow, now find the opening brace of the body
+			return findOpeningBrace(s, i+2)
+		}
+	}
+	// Fallback: if no arrow found, try function() { pattern
+	return findOpeningBrace(s, from)
 }
 
 func findMatchingBrace(s string, openPos int) int {
