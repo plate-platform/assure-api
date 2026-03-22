@@ -40,6 +40,10 @@ type TestCase struct {
 	Description             string               `json:"description,omitempty"`
 	Status                  string               `json:"status,omitempty"`   // draft, active, archived
 	Priority                string               `json:"priority,omitempty"` // low, medium, high, critical
+	Tags                    []string             `json:"tags,omitempty"`
+	TestType                string               `json:"test_type,omitempty"`   // e2e, auth, crud, negative, critical, smoke
+	SourceFile              string               `json:"source_file,omitempty"` // Original source file path
+	SourceLine              int                  `json:"source_line,omitempty"` // Line number in source file
 	GeneratedCode           string               `json:"generated_code,omitempty"`
 	Steps                   []TestStep           `json:"steps,omitempty"`
 	SelfHealingEnabled      bool                 `json:"self_healing_enabled"`

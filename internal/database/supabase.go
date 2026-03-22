@@ -529,6 +529,8 @@ func (c *SupabaseClient) CreateTestCase(testCase *models.TestCase) error {
 	if len(testCase.Steps) > 0 {
 		payload["steps"] = testCase.Steps
 	}
+	// Note: tags, test_type, source_file, source_line require DB migration.
+	// They are returned in the import API response but not persisted yet.
 
 	resp, err := c.makeRequest("POST", "test_cases", payload)
 	if err != nil {

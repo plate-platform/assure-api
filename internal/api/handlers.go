@@ -1208,15 +1208,38 @@ type ImportFromGitHubInput struct {
 
 type ImportFromGitHubOutput struct {
 	Body struct {
-		Project    models.TestProject `json:"project"`
-		Suites     int                `json:"suites"`
-		TestCases  int                `json:"test_cases"`
-		Steps      int                `json:"steps"`
-		Files      int                `json:"files"`
-		Language   string             `json:"language"`
-		ConfigFound bool              `json:"config_found"`
-		Errors     []string           `json:"errors,omitempty"`
+		Project     models.TestProject   `json:"project"`
+		Suites      int                  `json:"suites"`
+		TestCases   int                  `json:"test_cases"`
+		Steps       int                  `json:"steps"`
+		Files       int                  `json:"files"`
+		Skipped     int                  `json:"skipped"`
+		Language    string               `json:"language"`
+		ConfigFound bool                 `json:"config_found"`
+		SuiteDetails []ImportedSuiteInfo `json:"suite_details"`
+		TagSummary  map[string]int       `json:"tag_summary"`
+		Errors      []string             `json:"errors,omitempty"`
 	}
+}
+
+// ImportedSuiteInfo carries per-suite detail for the import result.
+type ImportedSuiteInfo struct {
+	Name       string             `json:"name"`
+	SourceFile string             `json:"source_file"`
+	TestCount  int                `json:"test_count"`
+	StepCount  int                `json:"step_count"`
+	Tests      []ImportedTestInfo `json:"tests"`
+}
+
+// ImportedTestInfo carries per-test detail for the import result.
+type ImportedTestInfo struct {
+	Name       string   `json:"name"`
+	TestType   string   `json:"test_type"`
+	Tags       []string `json:"tags"`
+	StepCount  int      `json:"step_count"`
+	SourceFile string   `json:"source_file"`
+	SourceLine int      `json:"source_line"`
+	Priority   string   `json:"priority"`
 }
 
 func (s *Server) ImportFromGitHub(ctx context.Context, input *ImportFromGitHubInput) (*ImportFromGitHubOutput, error) {
@@ -1291,6 +1314,8 @@ func (s *Server) ImportFromGitHub(ctx context.Context, input *ImportFromGitHubIn
 	totalSuites := 0
 	totalCases := 0
 	totalSteps := 0
+	var suiteDetails []ImportedSuiteInfo
+	tagSummary := make(map[string]int)
 
 	for _, ps := range scanResult.ParsedSuites {
 		suite := &models.TestSuite{
@@ -1304,6 +1329,12 @@ func (s *Server) ImportFromGitHub(ctx context.Context, input *ImportFromGitHubIn
 			continue
 		}
 		totalSuites++
+
+		suiteInfo := ImportedSuiteInfo{
+			Name:       ps.Name,
+			SourceFile: ps.SourceFile,
+			TestCount:  len(ps.TestCases),
+		}
 
 		for _, pt := range ps.TestCases {
 			// Resolve relative URLs in navigate steps using project base_url
@@ -1321,6 +1352,10 @@ func (s *Server) ImportFromGitHub(ctx context.Context, input *ImportFromGitHubIn
 				Steps:       pt.Steps,
 				Status:      "draft",
 				Priority:    pt.Priority,
+				Tags:        pt.Tags,
+				TestType:    pt.TestType,
+				SourceFile:  pt.SourceFile,
+				SourceLine:  pt.SourceLine,
 			}
 			if err := s.services.DB.CreateTestCase(tc); err != nil {
 				scanResult.Errors = append(scanResult.Errors, fmt.Sprintf("failed to create test %s: %v", pt.Name, err))
@@ -1328,7 +1363,26 @@ func (s *Server) ImportFromGitHub(ctx context.Context, input *ImportFromGitHubIn
 			}
 			totalCases++
 			totalSteps += len(pt.Steps)
+			suiteInfo.StepCount += len(pt.Steps)
+
+			// Collect per-test detail
+			suiteInfo.Tests = append(suiteInfo.Tests, ImportedTestInfo{
+				Name:       pt.Name,
+				TestType:   pt.TestType,
+				Tags:       pt.Tags,
+				StepCount:  len(pt.Steps),
+				SourceFile: pt.SourceFile,
+				SourceLine: pt.SourceLine,
+				Priority:   pt.Priority,
+			})
+
+			// Aggregate tag counts
+			for _, tag := range pt.Tags {
+				tagSummary[tag]++
+			}
 		}
+
+		suiteDetails = append(suiteDetails, suiteInfo)
 	}
 
 	fmt.Printf("Import complete: %d suites, %d cases, %d steps, %d errors\n",
@@ -1340,8 +1394,11 @@ func (s *Server) ImportFromGitHub(ctx context.Context, input *ImportFromGitHubIn
 	result.Body.TestCases = totalCases
 	result.Body.Steps = totalSteps
 	result.Body.Files = len(scanResult.TestFiles)
+	result.Body.Skipped = len(scanResult.TestFiles) - totalSuites
 	result.Body.Language = scanResult.Language
 	result.Body.ConfigFound = scanResult.ConfigFound
+	result.Body.SuiteDetails = suiteDetails
+	result.Body.TagSummary = tagSummary
 	result.Body.Errors = scanResult.Errors
 	return result, nil
 }

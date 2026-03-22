@@ -39,13 +39,13 @@ func ParseRepoURL(rawURL string) (owner, repo, cloneURL string, err error) {
 	rawURL = strings.TrimSuffix(rawURL, "/")
 
 	// Handle SSH format: git@github.com:user/repo.git
-	sshRe := regexp.MustCompile(`^git@github\.com:([^/]+)/([^/.]+?)(?:\.git)?$`)
+	sshRe := regexp.MustCompile(`^git@github\.com:([^/]+)/(.+?)(?:\.git)?$`)
 	if m := sshRe.FindStringSubmatch(rawURL); m != nil {
 		return m[1], m[2], fmt.Sprintf("https://github.com/%s/%s.git", m[1], m[2]), nil
 	}
 
 	// Handle HTTPS format: https://github.com/user/repo[.git]
-	httpsRe := regexp.MustCompile(`^https?://github\.com/([^/]+)/([^/.]+?)(?:\.git)?(?:/.*)?$`)
+	httpsRe := regexp.MustCompile(`^https?://github\.com/([^/]+)/([^/]+?)(?:\.git)?(?:/.*)?$`)
 	if m := httpsRe.FindStringSubmatch(rawURL); m != nil {
 		return m[1], m[2], fmt.Sprintf("https://github.com/%s/%s.git", m[1], m[2]), nil
 	}
@@ -135,6 +135,14 @@ func ScanRepo(repoDir string) (*ScanResult, error) {
 		if err != nil {
 			result.Errors = append(result.Errors, fmt.Sprintf("failed to parse %s: %v", relPath, err))
 			continue
+		}
+
+		// Set the relative path as source file for all suites and test cases
+		for si := range suites {
+			suites[si].SourceFile = relPath
+			for ti := range suites[si].TestCases {
+				suites[si].TestCases[ti].SourceFile = relPath
+			}
 		}
 
 		scanned := ScannedFile{

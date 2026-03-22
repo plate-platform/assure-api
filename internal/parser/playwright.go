@@ -10,8 +10,9 @@ import (
 
 // ParsedSuite represents a parsed test suite from a Playwright script
 type ParsedSuite struct {
-	Name      string
-	TestCases []ParsedTestCase
+	Name       string
+	SourceFile string
+	TestCases  []ParsedTestCase
 }
 
 // ParsedTestCase represents a parsed test case with steps
@@ -19,6 +20,10 @@ type ParsedTestCase struct {
 	Name        string
 	Description string
 	Priority    string
+	Tags        []string
+	TestType    string // e2e, auth, crud, negative, critical, smoke
+	SourceFile  string
+	SourceLine  int
 	Steps       []models.TestStep
 }
 
@@ -44,7 +49,135 @@ func ParsePlaywrightScript(content string, filename string) ([]ParsedSuite, erro
 		suites = []ParsedSuite{{Name: suiteName, TestCases: tests}}
 	}
 
+	// Enrich all test cases with auto-tags, test type, and source info
+	for si := range suites {
+		suites[si].SourceFile = filename
+		for ti := range suites[si].TestCases {
+			tc := &suites[si].TestCases[ti]
+			tc.SourceFile = filename
+			if tc.Tags == nil {
+				tc.Tags = autoTagTestCase(tc.Name, suites[si].Name)
+			}
+			if tc.TestType == "" {
+				tc.TestType = detectTestType(tc.Name, suites[si].Name)
+			}
+			if tc.Priority == "" || tc.Priority == "medium" {
+				tc.Priority = detectPriority(tc.Name, tc.Tags)
+			}
+			// Compute source line number from the test name in content
+			tc.SourceLine = findTestLineNumber(content, tc.Name)
+		}
+	}
+
 	return suites, nil
+}
+
+// autoTagTestCase generates tags based on test name and suite name patterns.
+func autoTagTestCase(testName, suiteName string) []string {
+	combined := strings.ToLower(testName + " " + suiteName)
+	var tags []string
+	seen := map[string]bool{}
+
+	tagPatterns := []struct {
+		patterns []string
+		tag      string
+	}{
+		{[]string{"login", "signin", "sign in", "sign-in", "signup", "sign up", "sign-up", "auth", "credential", "password", "username", "email", "logout", "log out"}, "auth"},
+		{[]string{"checkout", "payment", "purchase", "order", "billing", "shipping"}, "checkout"},
+		{[]string{"cart", "basket", "add to cart", "remove from cart"}, "cart"},
+		{[]string{"search", "filter", "sort", "query"}, "search"},
+		{[]string{"navigation", "navigate", "menu", "sidebar", "header", "footer", "breadcrumb"}, "navigation"},
+		{[]string{"form", "input", "submit", "validation", "required", "field"}, "form"},
+		{[]string{"api", "endpoint", "request", "response"}, "api"},
+		{[]string{"upload", "download", "file", "image", "attachment"}, "file"},
+		{[]string{"profile", "account", "settings", "preferences"}, "account"},
+		{[]string{"admin", "dashboard", "management"}, "admin"},
+		{[]string{"register", "registration"}, "registration"},
+		{[]string{"invalid", "error", "fail", "wrong", "incorrect", "bad", "reject", "denied", "unauthorized"}, "negative"},
+		{[]string{"smoke", "basic", "sanity", "happy path"}, "smoke"},
+		{[]string{"critical", "essential", "important"}, "critical"},
+		{[]string{"add", "create", "update", "edit", "delete", "remove"}, "crud"},
+		{[]string{"modal", "dialog", "popup", "toast", "notification"}, "ui"},
+		{[]string{"table", "list", "grid", "pagination"}, "data-display"},
+		{[]string{"responsive", "mobile", "desktop", "tablet"}, "responsive"},
+	}
+
+	for _, tp := range tagPatterns {
+		for _, p := range tp.patterns {
+			if strings.Contains(combined, p) && !seen[tp.tag] {
+				tags = append(tags, tp.tag)
+				seen[tp.tag] = true
+				break
+			}
+		}
+	}
+
+	if len(tags) == 0 {
+		tags = append(tags, "e2e")
+	}
+	return tags
+}
+
+// detectTestType determines the test type from name patterns.
+func detectTestType(testName, suiteName string) string {
+	combined := strings.ToLower(testName + " " + suiteName)
+
+	typePatterns := []struct {
+		patterns []string
+		testType string
+	}{
+		{[]string{"invalid", "error", "fail", "wrong", "incorrect", "bad", "cannot", "should not", "denied", "reject"}, "negative"},
+		{[]string{"login", "signin", "sign in", "signup", "sign up", "auth", "credential", "logout"}, "auth"},
+		{[]string{"checkout", "purchase", "payment", "order"}, "critical"},
+		{[]string{"add", "create", "update", "edit", "delete", "remove", "modify"}, "crud"},
+		{[]string{"smoke", "basic", "sanity", "happy path"}, "smoke"},
+		{[]string{"api", "endpoint", "request"}, "api"},
+	}
+
+	for _, tp := range typePatterns {
+		for _, p := range tp.patterns {
+			if strings.Contains(combined, p) {
+				return tp.testType
+			}
+		}
+	}
+	return "e2e"
+}
+
+// detectPriority determines test priority from name and tags.
+func detectPriority(testName string, tags []string) string {
+	name := strings.ToLower(testName)
+	for _, t := range tags {
+		if t == "critical" || t == "checkout" {
+			return "critical"
+		}
+	}
+	if strings.Contains(name, "critical") || strings.Contains(name, "checkout") || strings.Contains(name, "payment") {
+		return "critical"
+	}
+	if strings.Contains(name, "smoke") || strings.Contains(name, "login") || strings.Contains(name, "basic") {
+		return "high"
+	}
+	for _, t := range tags {
+		if t == "negative" {
+			return "medium"
+		}
+	}
+	return "medium"
+}
+
+// findTestLineNumber finds the 1-based line number of a test declaration.
+func findTestLineNumber(content, testName string) int {
+	lines := strings.Split(content, "\n")
+	// Escape special regex chars in testName for safe matching
+	escaped := regexp.QuoteMeta(testName)
+	testRe := regexp.MustCompile(`(?:test|it)\s*\(\s*['"\x60]` + escaped + `['"\x60]`)
+	for i, line := range lines {
+		if testRe.MatchString(line) {
+			return i + 1
+		}
+	}
+	return 0
 }
 
 // extractQuotedString finds a quoted string starting at position `from` in `s`.
