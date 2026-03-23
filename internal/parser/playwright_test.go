@@ -105,9 +105,9 @@ test.describe('Variable Locators', () => {
 	if tc.Steps[0].Value != "hello" {
 		t.Errorf("step 1: expected value 'hello', got '%s'", tc.Steps[0].Value)
 	}
-	// press step (mapped to click type for browser execution)
-	if tc.Steps[1].Type != "click" {
-		t.Errorf("step 2: expected type 'click', got '%s'", tc.Steps[1].Type)
+	// press step (mapped to press_key type for browser execution)
+	if tc.Steps[1].Type != "press_key" {
+		t.Errorf("step 2: expected type 'press_key', got '%s'", tc.Steps[1].Type)
 	}
 }
 

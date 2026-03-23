@@ -209,12 +209,12 @@ func classifyTestCase(steps []models.TestStep) string {
 		case "navigate":
 			return "replayable"
 		case "click", "fill", "type", "select", "hover", "scroll", "dblclick",
-			"check", "uncheck", "press", "upload", "drag", "screenshot":
+			"check", "uncheck", "press", "press_key", "upload", "drag", "screenshot":
 			return "replayable"
 		}
 		switch s.Action {
 		case "click", "fill", "type", "select", "hover", "scroll", "dblclick",
-			"check", "uncheck", "press", "selectOption", "pressSequentially",
+			"check", "uncheck", "press", "press_key", "selectOption", "pressSequentially",
 			"goto", "navigate", "upload", "drag", "screenshot":
 			return "replayable"
 		case "api_post", "api_get", "api_put", "api_delete", "api_patch":
@@ -1133,8 +1133,8 @@ func buildActionStep(action, selector, selectorType, target, actionArg string) *
 		step.Value = actionArg
 		step.Description = fmt.Sprintf("Type \"%s\" into %s", actionArg, target)
 	case "press":
-		step.Type = "click"
-		step.Action = "click"
+		step.Type = "press_key"
+		step.Action = "press_key"
 		step.Value = actionArg
 		step.Description = fmt.Sprintf("Press key: %s", actionArg)
 		step.Target = fmt.Sprintf("Keyboard: %s on %s", actionArg, target)
@@ -1768,8 +1768,8 @@ func matchKeyboard(line string) *models.TestStep {
 		return nil
 	}
 	return &models.TestStep{
-		Type:        "click",
-		Action:      "click",
+		Type:        "press_key",
+		Action:      "press_key",
 		Description: fmt.Sprintf("Press key: %s", key),
 		Value:       key,
 		Target:      fmt.Sprintf("Keyboard: %s", key),
