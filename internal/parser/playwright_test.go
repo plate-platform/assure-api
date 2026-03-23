@@ -1,0 +1,375 @@
+package parser
+
+import (
+	"testing"
+)
+
+func TestParseSimpleTest(t *testing.T) {
+	content := `
+import { test, expect } from '@playwright/test';
+
+test('has title', async ({ page }) => {
+  await page.goto('https://playwright.dev/');
+  await expect(page).toHaveTitle(/Playwright/);
+});
+`
+	suites, err := ParsePlaywrightScript(content, "example.spec.ts")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(suites) != 1 {
+		t.Fatalf("expected 1 suite, got %d", len(suites))
+	}
+	if suites[0].Name != "example" {
+		t.Errorf("expected suite name 'example', got '%s'", suites[0].Name)
+	}
+	if len(suites[0].TestCases) != 1 {
+		t.Fatalf("expected 1 test case, got %d", len(suites[0].TestCases))
+	}
+	tc := suites[0].TestCases[0]
+	if tc.Name != "has title" {
+		t.Errorf("expected test name 'has title', got '%s'", tc.Name)
+	}
+	if len(tc.Steps) < 1 {
+		t.Errorf("expected at least 1 step, got %d", len(tc.Steps))
+	}
+}
+
+func TestParseDescribeBlock(t *testing.T) {
+	content := `
+import { test, expect } from '@playwright/test';
+
+test.describe('Login', () => {
+  test('should login', async ({ page }) => {
+    await page.goto('/login');
+    await page.fill('#username', 'user');
+    await page.fill('#password', 'pass');
+    await page.click('button[type="submit"]');
+  });
+
+  test('should fail with wrong password', async ({ page }) => {
+    await page.goto('/login');
+    await page.fill('#username', 'user');
+    await page.fill('#password', 'wrong');
+    await page.click('button[type="submit"]');
+    await expect(page.locator('.error')).toBeVisible();
+  });
+});
+`
+	suites, err := ParsePlaywrightScript(content, "login.spec.ts")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(suites) != 1 {
+		t.Fatalf("expected 1 suite, got %d", len(suites))
+	}
+	if suites[0].Name != "Login" {
+		t.Errorf("expected suite name 'Login', got '%s'", suites[0].Name)
+	}
+	if len(suites[0].TestCases) != 2 {
+		t.Fatalf("expected 2 test cases, got %d", len(suites[0].TestCases))
+	}
+	if suites[0].TestCases[0].Steps == nil || len(suites[0].TestCases[0].Steps) < 4 {
+		t.Errorf("expected at least 4 steps for 'should login', got %d", len(suites[0].TestCases[0].Steps))
+	}
+	if suites[0].TestCases[1].Steps == nil || len(suites[0].TestCases[1].Steps) < 5 {
+		t.Errorf("expected at least 5 steps for 'should fail with wrong password', got %d", len(suites[0].TestCases[1].Steps))
+	}
+}
+
+func TestParseVariableLocators(t *testing.T) {
+	content := `
+import { test, expect } from '@playwright/test';
+
+test.describe('Variable Locators', () => {
+  test('should use variable locators', async ({ page }) => {
+    const searchBox = page.getByPlaceholder('Search...');
+    await searchBox.fill('hello');
+    await searchBox.press('Enter');
+    await expect(page.getByTestId('results')).toBeVisible();
+  });
+});
+`
+	suites, err := ParsePlaywrightScript(content, "var.spec.ts")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	tc := suites[0].TestCases[0]
+	if len(tc.Steps) < 3 {
+		t.Fatalf("expected at least 3 steps, got %d", len(tc.Steps))
+	}
+	// fill step
+	if tc.Steps[0].Type != "fill" {
+		t.Errorf("step 1: expected type 'fill', got '%s'", tc.Steps[0].Type)
+	}
+	if tc.Steps[0].Value != "hello" {
+		t.Errorf("step 1: expected value 'hello', got '%s'", tc.Steps[0].Value)
+	}
+	// press step (mapped to click type for browser execution)
+	if tc.Steps[1].Type != "click" {
+		t.Errorf("step 2: expected type 'click', got '%s'", tc.Steps[1].Type)
+	}
+}
+
+func TestParseConstArrays(t *testing.T) {
+	content := `
+import { test, expect } from '@playwright/test';
+
+const ITEMS = [
+  'buy cheese',
+  'feed the cat',
+  'book appointment'
+];
+
+test.describe('Todo', () => {
+  test('should add items', async ({ page }) => {
+    const newTodo = page.getByPlaceholder('What needs to be done?');
+    await newTodo.fill(ITEMS[0]);
+    await newTodo.press('Enter');
+    await newTodo.fill(ITEMS[1]);
+    await newTodo.press('Enter');
+  });
+});
+`
+	suites, err := ParsePlaywrightScript(content, "todo.spec.ts")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	tc := suites[0].TestCases[0]
+	if len(tc.Steps) < 4 {
+		t.Fatalf("expected at least 4 steps, got %d", len(tc.Steps))
+	}
+	// Check the fill steps resolved the array refs
+	if tc.Steps[0].Value != "buy cheese" {
+		t.Errorf("step 1: expected value 'buy cheese', got '%s'", tc.Steps[0].Value)
+	}
+	if tc.Steps[2].Value != "feed the cat" {
+		t.Errorf("step 3: expected value 'feed the cat', got '%s'", tc.Steps[2].Value)
+	}
+}
+
+func TestParseGetByRoleWithName(t *testing.T) {
+	content := `
+import { test, expect } from '@playwright/test';
+
+test('get started link', async ({ page }) => {
+  await page.goto('https://playwright.dev/');
+  await page.getByRole('link', { name: 'Get started' }).click();
+  await expect(page).toHaveURL(/.*intro/);
+});
+`
+	suites, err := ParsePlaywrightScript(content, "example.spec.ts")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	tc := suites[0].TestCases[0]
+	// Should have navigate, click, assert
+	if len(tc.Steps) < 2 {
+		t.Fatalf("expected at least 2 steps, got %d", len(tc.Steps))
+	}
+	// Find the click step
+	found := false
+	for _, s := range tc.Steps {
+		if s.Type == "click" && s.Selector != "" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Error("expected a click step with a selector for getByRole('link', { name: 'Get started' })")
+	}
+}
+
+func TestParseBeforeEach(t *testing.T) {
+	content := `
+import { test, expect } from '@playwright/test';
+
+test.describe('App', () => {
+  test.beforeEach(async ({ page }) => {
+    await page.goto('/');
+  });
+
+  test('should load', async ({ page }) => {
+    await expect(page.locator('h1')).toBeVisible();
+  });
+});
+`
+	suites, err := ParsePlaywrightScript(content, "app.spec.ts")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	tc := suites[0].TestCases[0]
+	// beforeEach goto + assert = at least 2 steps
+	if len(tc.Steps) < 2 {
+		t.Errorf("expected at least 2 steps (including beforeEach), got %d", len(tc.Steps))
+	}
+	if tc.Steps[0].Type != "navigate" {
+		t.Errorf("step 1: expected 'navigate' from beforeEach, got '%s'", tc.Steps[0].Type)
+	}
+}
+
+func TestParseChainedLocators(t *testing.T) {
+	content := `
+import { test, expect } from '@playwright/test';
+
+test.describe('Chained', () => {
+  test('should check item', async ({ page }) => {
+    await page.getByTestId('todo-item').nth(0).getByRole('checkbox').check();
+  });
+});
+`
+	suites, err := ParsePlaywrightScript(content, "chain.spec.ts")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	tc := suites[0].TestCases[0]
+	if len(tc.Steps) < 1 {
+		t.Fatalf("expected at least 1 step, got %d", len(tc.Steps))
+	}
+	// check action maps to click type for browser execution
+	if tc.Steps[0].Type != "click" {
+		t.Errorf("expected step type 'click', got '%s'", tc.Steps[0].Type)
+	}
+}
+
+func TestParsePageActions(t *testing.T) {
+	content := `
+import { test, expect } from '@playwright/test';
+
+test('navigation', async ({ page }) => {
+  await page.goto('/page1');
+  await page.goBack();
+  await page.goForward();
+  await page.reload();
+});
+`
+	suites, err := ParsePlaywrightScript(content, "nav.spec.ts")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	tc := suites[0].TestCases[0]
+	if len(tc.Steps) < 4 {
+		t.Fatalf("expected at least 4 steps, got %d", len(tc.Steps))
+	}
+}
+
+func TestParseTodoAppComprehensive(t *testing.T) {
+	// Simulates the demo-todo-app.spec.ts structure from clarenceb/playwright-basic-demo
+	content := `import { test, expect, type Page } from '@playwright/test';
+
+test.describe('New Todo', () => {
+  test('should allow me to add todo items', async ({ page }) => {
+    const newTodo = page.getByPlaceholder('What needs to be done?');
+    await newTodo.fill(TODO_ITEMS[0]);
+    await newTodo.press('Enter');
+    await expect(page.getByTestId('todo-title')).toHaveText([
+      TODO_ITEMS[0]
+    ]);
+    await newTodo.fill(TODO_ITEMS[1]);
+    await newTodo.press('Enter');
+    await expect(page.getByTestId('todo-title')).toHaveText([
+      TODO_ITEMS[0],
+      TODO_ITEMS[1]
+    ]);
+  });
+
+  test('should clear text input field when an item is added', async ({ page }) => {
+    const newTodo = page.getByPlaceholder('What needs to be done?');
+    await newTodo.fill(TODO_ITEMS[0]);
+    await newTodo.press('Enter');
+    await expect(newTodo).toBeEmpty();
+  });
+
+  test('should append new items to the bottom of the list', async ({ page }) => {
+    await expect(page.getByTestId('todo-count')).toBeVisible();
+    await expect(page.getByTestId('todo-title')).toHaveText(TODO_ITEMS);
+    await expect(page.getByTestId('todo-title')).toContainText(TODO_ITEMS);
+    await expect(page.getByTestId('todo-count')).toHaveText('3 items left');
+    await expect(page.getByTestId('todo-count')).toHaveText('3');
+  });
+});
+
+const TODO_ITEMS = [
+  'buy some cheese',
+  'feed the cat',
+  'book a doctors appointment'
+];
+`
+	suites, err := ParsePlaywrightScript(content, "demo-todo-app.spec.ts")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(suites) != 1 {
+		t.Fatalf("expected 1 suite, got %d", len(suites))
+	}
+	suite := suites[0]
+	if suite.Name != "New Todo" {
+		t.Errorf("expected suite name 'New Todo', got '%s'", suite.Name)
+	}
+	if len(suite.TestCases) != 3 {
+		t.Fatalf("expected 3 test cases, got %d", len(suite.TestCases))
+	}
+
+	// "should allow me to add todo items" — fill, press, assert, fill, press, assert = 6 steps
+	tc0 := suite.TestCases[0]
+	if len(tc0.Steps) < 6 {
+		t.Errorf("test '%s': expected at least 6 steps, got %d", tc0.Name, len(tc0.Steps))
+	}
+
+	// "should clear text input field when an item is added" — fill, press, assert = 3 steps
+	tc1 := suite.TestCases[1]
+	if len(tc1.Steps) < 3 {
+		t.Errorf("test '%s': expected at least 3 steps, got %d", tc1.Name, len(tc1.Steps))
+	}
+
+	// "should append new items to the bottom of the list" — 5 assert steps
+	tc2 := suite.TestCases[2]
+	if len(tc2.Steps) < 5 {
+		t.Errorf("test '%s': expected at least 5 steps, got %d", tc2.Name, len(tc2.Steps))
+	}
+}
+
+func TestParseNegationAsserts(t *testing.T) {
+	content := `
+import { test, expect } from '@playwright/test';
+
+test.describe('Negation', () => {
+  test('should not be checked', async ({ page }) => {
+    await expect(page.getByTestId('toggle-all')).not.toBeChecked();
+    await expect(page.getByTestId('clear-completed')).not.toBeVisible();
+  });
+});
+`
+	suites, err := ParsePlaywrightScript(content, "neg.spec.ts")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	tc := suites[0].TestCases[0]
+	if len(tc.Steps) < 2 {
+		t.Fatalf("expected at least 2 steps, got %d", len(tc.Steps))
+	}
+	for _, s := range tc.Steps {
+		if s.Type != "assert" {
+			t.Errorf("expected type 'assert', got '%s'", s.Type)
+		}
+	}
+}
+
+func TestParseEmptyContent(t *testing.T) {
+	_, err := ParsePlaywrightScript("", "empty.spec.ts")
+	if err == nil {
+		t.Error("expected error for empty content")
+	}
+}
+
+func TestParseNoTests(t *testing.T) {
+	content := `
+import { test } from '@playwright/test';
+// No test blocks
+const x = 42;
+`
+	_, err := ParsePlaywrightScript(content, "noop.spec.ts")
+	if err == nil {
+		t.Error("expected error for no tests found")
+	}
+}

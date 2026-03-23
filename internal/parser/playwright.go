@@ -3,6 +3,7 @@ package parser
 import (
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/plate-platform/assure-api/internal/models"
@@ -27,15 +28,34 @@ type ParsedTestCase struct {
 	Steps       []models.TestStep
 }
 
+// locatorInfo stores resolved Playwright locator info for variable tracking
+type locatorInfo struct {
+	method       string // getByTestId, getByRole, getByPlaceholder, etc.
+	value        string // primary argument
+	selector     string // resolved CSS/XPath selector
+	selectorType string
+	nameOpt      string // for getByRole with { name: '...' }
+}
+
+// parseContext holds variable resolution info for a test body
+type parseContext struct {
+	locators map[string]locatorInfo // varName -> locator info
+	arrays   map[string][]string    // constName -> array values
+	consts   map[string]string      // constName -> single value
+}
+
 // ParsePlaywrightScript parses a Playwright test file into structured test suites and cases.
 func ParsePlaywrightScript(content string, filename string) ([]ParsedSuite, error) {
 	if strings.TrimSpace(content) == "" {
 		return nil, fmt.Errorf("empty script content")
 	}
 
-	suites := extractDescribeBlocks(content)
+	// Build file-level context for constants/arrays declared at file scope
+	fileCtx := buildParseContext(content)
+
+	suites := extractDescribeBlocks(content, &fileCtx)
 	if len(suites) == 0 {
-		tests := extractTestBlocks(content)
+		tests := extractTestBlocks(content, &fileCtx)
 		if len(tests) == 0 {
 			return nil, fmt.Errorf("no test cases found in script")
 		}
@@ -211,7 +231,7 @@ func extractQuotedString(s string, from int) (string, int) {
 	return "", -1
 }
 
-func extractDescribeBlocks(content string) []ParsedSuite {
+func extractDescribeBlocks(content string, fileCtx *parseContext) []ParsedSuite {
 	// Find test.describe( or describe( patterns
 	describeRe := regexp.MustCompile(`(?:test\.)?describe\s*\(`)
 	locs := describeRe.FindAllStringIndex(content, -1)
@@ -241,7 +261,7 @@ func extractDescribeBlocks(content string) []ParsedSuite {
 			}
 		}
 		body := content[bodyStart:bodyEnd]
-		tests := extractTestBlocks(body)
+		tests := extractTestBlocks(body, fileCtx)
 		if len(tests) > 0 {
 			suites = append(suites, ParsedSuite{Name: name, TestCases: tests})
 		}
@@ -249,9 +269,9 @@ func extractDescribeBlocks(content string) []ParsedSuite {
 	return suites
 }
 
-func extractTestBlocks(content string) []ParsedTestCase {
+func extractTestBlocks(content string, fileCtx *parseContext) []ParsedTestCase {
 	// Extract beforeEach steps to prepend to each test
-	beforeEachSteps := extractBeforeEachSteps(content)
+	beforeEachSteps := extractBeforeEachSteps(content, fileCtx)
 
 	// Find test( or it( patterns — but not test.describe(
 	testRe := regexp.MustCompile(`(?:^|[^.])(?:test|it)\s*\(`)
@@ -298,7 +318,7 @@ func extractTestBlocks(content string) []ParsedTestCase {
 			}
 		}
 		body := content[bodyStart:bodyEnd]
-		steps := parseStepsFromBody(body)
+		steps := parseStepsFromBodyWithFileCtx(body, fileCtx)
 
 		// Prepend beforeEach steps with renumbered step numbers
 		if len(beforeEachSteps) > 0 {
@@ -326,7 +346,7 @@ func extractTestBlocks(content string) []ParsedTestCase {
 }
 
 // extractBeforeEachSteps finds beforeEach blocks and extracts their steps.
-func extractBeforeEachSteps(content string) []models.TestStep {
+func extractBeforeEachSteps(content string, fileCtx *parseContext) []models.TestStep {
 	beforeRe := regexp.MustCompile(`(?:test\.)?beforeEach\s*\(`)
 	locs := beforeRe.FindAllStringIndex(content, -1)
 	if len(locs) == 0 {
@@ -344,13 +364,36 @@ func extractBeforeEachSteps(content string) []models.TestStep {
 			continue
 		}
 		body := content[bodyStart:bodyEnd]
-		steps := parseStepsFromBody(body)
+		steps := parseStepsFromBodyWithFileCtx(body, fileCtx)
 		allSteps = append(allSteps, steps...)
 	}
 	return allSteps
 }
 
 func parseStepsFromBody(body string) []models.TestStep {
+	return parseStepsFromBodyWithFileCtx(body, nil)
+}
+
+func parseStepsFromBodyWithFileCtx(body string, fileCtx *parseContext) []models.TestStep {
+	ctx := buildParseContext(body)
+	// Merge file-level context (body-level takes precedence)
+	if fileCtx != nil {
+		for k, v := range fileCtx.arrays {
+			if _, exists := ctx.arrays[k]; !exists {
+				ctx.arrays[k] = v
+			}
+		}
+		for k, v := range fileCtx.consts {
+			if _, exists := ctx.consts[k]; !exists {
+				ctx.consts[k] = v
+			}
+		}
+		for k, v := range fileCtx.locators {
+			if _, exists := ctx.locators[k]; !exists {
+				ctx.locators[k] = v
+			}
+		}
+	}
 	var steps []models.TestStep
 	stepNum := 1
 	lines := strings.Split(body, "\n")
@@ -359,13 +402,503 @@ func parseStepsFromBody(body string) []models.TestStep {
 		if trimmed == "" || strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "/*") {
 			continue
 		}
-		step := parseLine(trimmed, stepNum)
+		step := parseLineWithContext(trimmed, stepNum, &ctx)
 		if step != nil {
 			steps = append(steps, *step)
 			stepNum++
 		}
 	}
 	return steps
+}
+
+// buildParseContext scans the body for variable declarations, const arrays, and const values.
+func buildParseContext(body string) parseContext {
+	ctx := parseContext{
+		locators: make(map[string]locatorInfo),
+		arrays:   make(map[string][]string),
+		consts:   make(map[string]string),
+	}
+
+	// Extract multi-line const arrays from the full body first
+	arrayRe := regexp.MustCompile(`(?:const|let|var)\s+(\w+)\s*=\s*\[`)
+	for _, m := range arrayRe.FindAllStringSubmatchIndex(body, -1) {
+		arrName := body[m[2]:m[3]]
+		bracketPos := m[1] - 1 // position of [
+		// Find matching ]
+		depth := 1
+		end := bracketPos + 1
+		for end < len(body) && depth > 0 {
+			if body[end] == '[' {
+				depth++
+			} else if body[end] == ']' {
+				depth--
+			}
+			end++
+		}
+		// Normalize whitespace (handle multi-line arrays)
+		arrContent := strings.Join(strings.Fields(body[bracketPos:end]), " ")
+		// Extract all quoted strings from the array content
+		var values []string
+		pos := 1 // skip [
+		for pos < len(arrContent) {
+			val, nextPos := extractQuotedString(arrContent, pos)
+			if nextPos < 0 {
+				break
+			}
+			values = append(values, val)
+			pos = nextPos
+			for pos < len(arrContent) && arrContent[pos] != ',' && arrContent[pos] != ']' {
+				pos++
+			}
+			if pos < len(arrContent) && arrContent[pos] == ',' {
+				pos++
+			}
+		}
+		if len(values) > 0 {
+			ctx.arrays[arrName] = values
+		}
+	}
+
+	lines := strings.Split(body, "\n")
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+
+		// Match: const/let/var VARNAME = page.getByXxx(...)
+		varLocRe := regexp.MustCompile(`(?:const|let|var)\s+(\w+)\s*=\s*(?:page|this\.page)\.(getByRole|getByText|getByTestId|getByLabel|getByPlaceholder)\s*\(`)
+		if m := varLocRe.FindStringSubmatchIndex(trimmed); m != nil {
+			varName := trimmed[m[2]:m[3]]
+			method := trimmed[m[4]:m[5]]
+			value, afterQ := extractQuotedString(trimmed, m[1])
+			if value != "" {
+				nameOpt := ""
+				if method == "getByRole" && afterQ >= 0 {
+					nameOpt = extractRoleNameOption(trimmed[afterQ:])
+				}
+				sel := resolvePlaywrightSelector(method, value)
+				if nameOpt != "" {
+					sel = resolveRoleSelectorWithName(value, nameOpt)
+				}
+				sType := "css"
+				switch method {
+				case "getByRole":
+					sType = "role"
+				case "getByTestId":
+					sType = "testid"
+				case "getByText":
+					sType = "text"
+				}
+				ctx.locators[varName] = locatorInfo{
+					method: method, value: value, selector: sel,
+					selectorType: sType, nameOpt: nameOpt,
+				}
+			}
+			continue
+		}
+
+		// Match: const/let/var VARNAME = page.locator('selector')
+		varLocCssRe := regexp.MustCompile(`(?:const|let|var)\s+(\w+)\s*=\s*(?:page|this\.page)\.locator\s*\(`)
+		if m := varLocCssRe.FindStringSubmatchIndex(trimmed); m != nil {
+			varName := trimmed[m[2]:m[3]]
+			selector, _ := extractQuotedString(trimmed, m[1])
+			if selector != "" {
+				ctx.locators[varName] = locatorInfo{
+					method: "locator", value: selector, selector: selector,
+					selectorType: guessSelectorType(selector),
+				}
+			}
+			continue
+		}
+
+		// Match: const VARNAME = 'value' or "value"
+		constRe := regexp.MustCompile(`(?:const|let|var)\s+(\w+)\s*=\s*['"]`)
+		if m := constRe.FindStringSubmatchIndex(trimmed); m != nil {
+			varName := trimmed[m[2]:m[3]]
+			eqIdx := strings.Index(trimmed[m[3]:], "=")
+			if eqIdx >= 0 {
+				val, _ := extractQuotedString(trimmed, m[3]+eqIdx+1)
+				if val != "" {
+					ctx.consts[varName] = val
+				}
+			}
+		}
+	}
+	return ctx
+}
+
+// resolveValueRef resolves a value that may be a constant/array reference.
+func resolveValueRef(raw string, ctx *parseContext) string {
+	raw = strings.TrimSpace(raw)
+	// Check for ARRAY[N] pattern
+	arrRe := regexp.MustCompile(`^(\w+)\[(\d+)\]$`)
+	if m := arrRe.FindStringSubmatch(raw); m != nil {
+		arrName := m[1]
+		idx, err := strconv.Atoi(m[2])
+		if err == nil {
+			if arr, ok := ctx.arrays[arrName]; ok && idx < len(arr) {
+				return arr[idx]
+			}
+		}
+		return ""
+	}
+	// Check for simple CONST reference
+	if val, ok := ctx.consts[raw]; ok {
+		return val
+	}
+	return ""
+}
+
+// parseLineWithContext tries context-aware parsing first, then falls back to standard parseLine.
+func parseLineWithContext(line string, stepNum int, ctx *parseContext) *models.TestStep {
+	// Try variable-based action matching first
+	if step := matchVarAction(line, ctx); step != nil {
+		step.StepNumber = stepNum
+		return step
+	}
+	// Try assert with variable context
+	if step := matchAssertWithContext(line, ctx); step != nil {
+		step.StepNumber = stepNum
+		return step
+	}
+	// Try page navigation actions (goBack, reload)
+	if step := matchPageAction(line); step != nil {
+		step.StepNumber = stepNum
+		return step
+	}
+	// Fall through to standard line parsing
+	return parseLine(line, stepNum)
+}
+
+// matchVarAction handles lines like: varName.fill('value'), varName.click(), varName.press('Enter'),
+// varName.check(), varName.getByRole('checkbox').check(), etc.
+func matchVarAction(line string, ctx *parseContext) *models.TestStep {
+	if len(ctx.locators) == 0 {
+		return nil
+	}
+	// Match: VARNAME.action( or VARNAME.getByXxx(...).action(
+	varActionRe := regexp.MustCompile(`(?:await\s+)?(\w+)\.(fill|click|press|check|uncheck|dblclick|hover|selectOption|type|pressSequentially|getByRole|getByText|getByTestId|getByLabel|getByPlaceholder)\s*\(`)
+	m := varActionRe.FindStringSubmatchIndex(line)
+	if m == nil {
+		return nil
+	}
+	varName := line[m[2]:m[3]]
+	action := line[m[4]:m[5]]
+
+	loc, ok := ctx.locators[varName]
+	if !ok {
+		return nil
+	}
+
+	selector := loc.selector
+	selectorType := loc.selectorType
+	target := loc.value
+	if loc.nameOpt != "" {
+		target = fmt.Sprintf("%s \"%s\"", loc.value, loc.nameOpt)
+	}
+
+	// If the "action" is actually a sub-locator method, follow the chain
+	if isLocatorMethod(action) {
+		return matchVarChainAction(line, m, loc, ctx)
+	}
+
+	// Extract action argument
+	actionArgStart := m[1] // end of match, just after '('
+	actionArg, _ := extractQuotedString(line, actionArgStart)
+	// Try resolving variable references for the argument
+	if actionArg == "" {
+		rawArg := extractRawArg(line, actionArgStart)
+		actionArg = resolveValueRef(rawArg, ctx)
+	}
+
+	return buildActionStep(action, selector, selectorType, target, actionArg)
+}
+
+// matchVarChainAction follows chains like varName.getByRole('checkbox').check()
+func matchVarChainAction(line string, m []int, parentLoc locatorInfo, ctx *parseContext) *models.TestStep {
+	// The matched "action" is a locator method; we need to find the terminal action
+	// Re-parse from after varName. to find the chain
+	afterVarDot := m[4] // start of the method name
+	subMethod := line[m[4]:m[5]]
+	subValue, afterQ := extractQuotedString(line, m[1])
+	if subValue == "" {
+		return nil
+	}
+
+	nameOpt := ""
+	if subMethod == "getByRole" && afterQ >= 0 {
+		nameOpt = extractRoleNameOption(line[afterQ:])
+	}
+
+	// Resolve the sub-locator selector (use parent as context hint in description)
+	var subSelector string
+	if nameOpt != "" {
+		subSelector = resolveRoleSelectorWithName(subValue, nameOpt)
+	} else {
+		subSelector = resolvePlaywrightSelector(subMethod, subValue)
+	}
+	_ = afterVarDot
+
+	// Now find the terminal action after the sub-locator
+	rest := line[m[1]:]
+	// Skip past closing paren(s)
+	parenDepth := 1
+	i := 0
+	for i < len(rest) && parenDepth > 0 {
+		if rest[i] == '(' {
+			parenDepth++
+		} else if rest[i] == ')' {
+			parenDepth--
+		}
+		i++
+	}
+	if i >= len(rest) {
+		return nil
+	}
+	rest = rest[i:]
+
+	// Find terminal .action(
+	terminalAction, terminalArg := findTerminalAction(rest)
+	if terminalAction == "" {
+		return nil
+	}
+
+	sType := "css"
+	if strings.HasPrefix(subSelector, "//") {
+		sType = "xpath"
+	}
+	target := fmt.Sprintf("%s > %s", parentLoc.value, subValue)
+	if nameOpt != "" {
+		target = fmt.Sprintf("%s > %s \"%s\"", parentLoc.value, subValue, nameOpt)
+	}
+
+	return buildActionStep(terminalAction, subSelector, sType, target, terminalArg)
+}
+
+// matchPageAction handles page.goBack(), page.reload(), page.goForward()
+func matchPageAction(line string) *models.TestStep {
+	if regexp.MustCompile(`(?:page|this\.page)\.goBack\s*\(`).MatchString(line) {
+		return &models.TestStep{
+			Type: "navigate", Action: "navigate",
+			Description: "Go back",
+		}
+	}
+	if regexp.MustCompile(`(?:page|this\.page)\.reload\s*\(`).MatchString(line) {
+		return &models.TestStep{
+			Type: "navigate", Action: "navigate",
+			Description: "Reload page",
+		}
+	}
+	if regexp.MustCompile(`(?:page|this\.page)\.goForward\s*\(`).MatchString(line) {
+		return &models.TestStep{
+			Type: "navigate", Action: "navigate",
+			Description: "Go forward",
+		}
+	}
+	return nil
+}
+
+// matchAssertWithContext handles expect(varName).toXxx(...) where varName is a known locator
+func matchAssertWithContext(line string, ctx *parseContext) *models.TestStep {
+	if !strings.Contains(line, "expect") {
+		return nil
+	}
+	// expect(VARNAME).assertion(...)
+	expectVarRe := regexp.MustCompile(`expect\s*\(\s*(\w+)\s*\)\s*\.\s*(?:not\s*\.\s*)?(\w+)\s*\(`)
+	m := expectVarRe.FindStringSubmatchIndex(line)
+	if m == nil {
+		return nil
+	}
+	varName := line[m[2]:m[3]]
+	assertion := line[m[4]:m[5]]
+
+	loc, ok := ctx.locators[varName]
+	if !ok {
+		return nil
+	}
+
+	isNegated := strings.Contains(line[m[0]:m[4]], ".not.")
+	negStr := ""
+	if isNegated {
+		negStr = "NOT "
+	}
+
+	value, _ := extractQuotedString(line, m[1])
+	desc := fmt.Sprintf("Assert %s %s%s", loc.value, negStr, camelToWords(assertion))
+	if value != "" {
+		desc = fmt.Sprintf("Assert %s %s%s: %s", loc.value, negStr, camelToWords(assertion), value)
+	}
+
+	return &models.TestStep{
+		Type:         "assert",
+		Action:       "assert",
+		Description:  desc,
+		Selector:     loc.selector,
+		SelectorType: loc.selectorType,
+		Target:       loc.value,
+		Value:        value,
+	}
+}
+
+// buildActionStep creates a TestStep for a given action on a selector
+func buildActionStep(action, selector, selectorType, target, actionArg string) *models.TestStep {
+	step := &models.TestStep{
+		Selector:     selector,
+		SelectorType: selectorType,
+		Target:       target,
+	}
+	switch action {
+	case "click":
+		step.Type = "click"
+		step.Action = "click"
+		step.Description = fmt.Sprintf("Click on %s", target)
+	case "dblclick":
+		step.Type = "click"
+		step.Action = "click"
+		step.Description = fmt.Sprintf("Double-click on %s", target)
+	case "fill":
+		step.Type = "fill"
+		step.Action = "fill"
+		step.Value = actionArg
+		step.Description = fmt.Sprintf("Fill %s with \"%s\"", target, actionArg)
+	case "type", "pressSequentially":
+		step.Type = "fill"
+		step.Action = "fill"
+		step.Value = actionArg
+		step.Description = fmt.Sprintf("Type \"%s\" into %s", actionArg, target)
+	case "press":
+		step.Type = "click"
+		step.Action = "click"
+		step.Value = actionArg
+		step.Description = fmt.Sprintf("Press key: %s", actionArg)
+		step.Target = fmt.Sprintf("Keyboard: %s on %s", actionArg, target)
+	case "check":
+		step.Type = "click"
+		step.Action = "click"
+		step.Description = fmt.Sprintf("Check %s", target)
+	case "uncheck":
+		step.Type = "click"
+		step.Action = "click"
+		step.Description = fmt.Sprintf("Uncheck %s", target)
+	case "hover":
+		step.Type = "hover"
+		step.Action = "hover"
+		step.Description = fmt.Sprintf("Hover over %s", target)
+	case "selectOption":
+		step.Type = "select"
+		step.Action = "select"
+		step.Value = actionArg
+		step.Description = fmt.Sprintf("Select \"%s\" from %s", actionArg, target)
+	default:
+		step.Type = "click"
+		step.Action = action
+		step.Description = fmt.Sprintf("%s on %s", action, target)
+	}
+	return step
+}
+
+// isLocatorMethod returns true if the method name is a locator chain method rather than a terminal action
+func isLocatorMethod(method string) bool {
+	switch method {
+	case "getByRole", "getByText", "getByTestId", "getByLabel", "getByPlaceholder":
+		return true
+	}
+	return false
+}
+
+// findTerminalAction follows a locator chain to find the terminal action.
+// rest is the string after the closing paren of the last locator.
+func findTerminalAction(rest string) (action string, arg string) {
+	for {
+		// Skip whitespace
+		trimmed := strings.TrimSpace(rest)
+		if !strings.HasPrefix(trimmed, ".") {
+			return "", ""
+		}
+		// Find .xxx(
+		actionRe := regexp.MustCompile(`^\.\s*(\w+)\s*\(`)
+		m := actionRe.FindStringSubmatch(trimmed)
+		if m == nil {
+			return "", ""
+		}
+		name := m[1]
+		// Skip past the arguments
+		parenStart := strings.Index(trimmed, "(")
+		remaining := trimmed[parenStart+1:]
+
+		// Check if this is a chain method or terminal
+		switch name {
+		case "nth", "first", "last", "locator",
+			"getByRole", "getByText", "getByTestId", "getByLabel", "getByPlaceholder":
+			// Skip past closing paren
+			depth := 1
+			i := 0
+			for i < len(remaining) && depth > 0 {
+				if remaining[i] == '(' {
+					depth++
+				} else if remaining[i] == ')' {
+					depth--
+				}
+				i++
+			}
+			rest = remaining[i:]
+			continue
+		default:
+			// This is the terminal action
+			argVal, _ := extractQuotedString(remaining, 0)
+			return name, argVal
+		}
+	}
+}
+
+// extractRawArg extracts a raw (possibly non-quoted) argument after position `from`
+func extractRawArg(line string, from int) string {
+	i := from
+	for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
+		i++
+	}
+	end := i
+	depth := 0
+	for end < len(line) {
+		c := line[end]
+		if c == '(' || c == '[' {
+			depth++
+		} else if c == ')' || c == ']' {
+			if depth == 0 {
+				break
+			}
+			depth--
+		} else if c == ',' && depth == 0 {
+			break
+		}
+		end++
+	}
+	return strings.TrimSpace(line[i:end])
+}
+
+// extractRoleNameOption extracts the { name: '...' } option from a getByRole call
+func extractRoleNameOption(rest string) string {
+	nameRe := regexp.MustCompile(`\{\s*name:\s*['"]([^'"]+)['"]\s*\}`)
+	if m := nameRe.FindStringSubmatch(rest); m != nil {
+		return m[1]
+	}
+	return ""
+}
+
+// resolveRoleSelectorWithName generates an XPath selector for a role + name combination
+func resolveRoleSelectorWithName(role, name string) string {
+	switch role {
+	case "button":
+		return fmt.Sprintf(`//button[contains(normalize-space(.), "%s")] | //input[(@type="button" or @type="submit") and @value="%s"] | //*[@role="button" and contains(normalize-space(.), "%s")]`, name, name, name)
+	case "link":
+		return fmt.Sprintf(`//a[contains(normalize-space(.), "%s")] | //*[@role="link" and contains(normalize-space(.), "%s")]`, name, name)
+	case "heading":
+		return fmt.Sprintf(`//*[self::h1 or self::h2 or self::h3 or self::h4 or self::h5 or self::h6][contains(normalize-space(.), "%s")] | //*[@role="heading" and contains(normalize-space(.), "%s")]`, name, name)
+	case "textbox":
+		return fmt.Sprintf(`//input[(@type="text" or not(@type)) and (@name="%s" or @aria-label="%s")] | //textarea[@name="%s" or @aria-label="%s"] | //*[@role="textbox" and (@name="%s" or @aria-label="%s")]`, name, name, name, name, name, name)
+	case "checkbox":
+		return fmt.Sprintf(`//input[@type="checkbox"][@name="%s" or @aria-label="%s"] | //*[@role="checkbox" and contains(normalize-space(.), "%s")]`, name, name, name)
+	default:
+		return fmt.Sprintf(`//*[@role="%s" and contains(normalize-space(.), "%s")]`, role, name)
+	}
 }
 
 func parseLine(line string, stepNum int) *models.TestStep {
@@ -472,18 +1005,35 @@ func matchClick(line string) *models.TestStep {
 			}
 		}
 	}
-	// page.locator('selector').click()
+	// page.locator('selector').click() / .check() / .uncheck() / .dblclick() / .first().check() etc.
 	re2 := regexp.MustCompile(`(?:page|this\.page)\.locator\s*\(`)
-	if loc := re2.FindStringIndex(line); loc != nil && strings.Contains(line[loc[1]:], ".click(") {
-		selector, _ := extractQuotedString(line, loc[1])
-		if selector != "" {
-			return &models.TestStep{
-				Type:         "click",
-				Action:       "click",
-				Description:  fmt.Sprintf("Click on %s", describeSelector(selector)),
-				Selector:     selector,
-				SelectorType: guessSelectorType(selector),
-				Target:       describeSelector(selector),
+	if loc := re2.FindStringIndex(line); loc != nil {
+		rest := line[loc[1]:]
+		if strings.Contains(rest, ".click(") || strings.Contains(rest, ".check(") ||
+			strings.Contains(rest, ".uncheck(") || strings.Contains(rest, ".dblclick(") {
+			selector, _ := extractQuotedString(line, loc[1])
+			if selector != "" {
+				// Find the terminal action through chain
+				// Skip past closing paren of locator()
+				parenDepth := 1
+				i := 0
+				inner := rest[strings.Index(rest, "'")+1:] // raw rest after first quote
+				// Simpler: skip from after extracting selector
+				afterSel := rest
+				for idx := 0; idx < len(afterSel); idx++ {
+					if afterSel[idx] == ')' {
+						afterSel = afterSel[idx+1:]
+						break
+					}
+				}
+				_ = parenDepth
+				_ = i
+				_ = inner
+				termAction, termArg := findTerminalAction(afterSel)
+				if termAction == "" {
+					termAction = "click"
+				}
+				return buildActionStep(termAction, selector, guessSelectorType(selector), describeSelector(selector), termArg)
 			}
 		}
 	}
@@ -684,16 +1234,73 @@ func matchAssert(line string) *models.TestStep {
 	}
 
 	// expect(page).toHaveURL('...')  / toHaveTitle('...')
-	re1 := regexp.MustCompile(`expect\s*\(\s*page\s*\)\s*\.(\w+)\s*\(`)
+	re1 := regexp.MustCompile(`expect\s*\(\s*page\s*\)\s*\.(?:not\s*\.\s*)?(\w+)\s*\(`)
 	if m := re1.FindStringSubmatchIndex(line); m != nil {
 		assertion := line[m[2]:m[3]]
+		isNegated := strings.Contains(line[m[0]:m[2]], ".not.")
+		negStr := ""
+		if isNegated {
+			negStr = "NOT "
+		}
 		value, _ := extractQuotedString(line, m[1])
 		if value != "" {
 			return &models.TestStep{
 				Type:        "assert",
 				Action:      "assert",
-				Description: fmt.Sprintf("Assert page %s: %s", camelToWords(assertion), value),
+				Description: fmt.Sprintf("Assert page %s%s: %s", negStr, camelToWords(assertion), value),
 				Value:       value,
+			}
+		}
+	}
+
+	// expect(page.getByXxx('...')).toXxx() — locators inside expect
+	reGetBy := regexp.MustCompile(`expect\s*\(.*?\.(getByRole|getByText|getByTestId|getByLabel|getByPlaceholder)\s*\(`)
+	if loc := reGetBy.FindStringSubmatchIndex(line); loc != nil {
+		locatorMethod := line[loc[2]:loc[3]]
+		locatorValue, afterQ := extractQuotedString(line, loc[1])
+		if locatorValue != "" {
+			nameOpt := ""
+			if locatorMethod == "getByRole" && afterQ >= 0 {
+				nameOpt = extractRoleNameOption(line[afterQ:])
+			}
+			var selector string
+			if nameOpt != "" {
+				selector = resolveRoleSelectorWithName(locatorValue, nameOpt)
+			} else {
+				selector = resolvePlaywrightSelector(locatorMethod, locatorValue)
+			}
+			sType := guessSelectorType(selector)
+			if strings.HasPrefix(selector, "//") {
+				sType = "xpath"
+			}
+
+			// Find the assertion after the closing )). pattern
+			assertRe := regexp.MustCompile(`\)\s*\)\s*\.(?:not\s*\.\s*)?(\w+)\s*\(`)
+			if am := assertRe.FindStringSubmatchIndex(line); am != nil {
+				assertion := line[am[2]:am[3]]
+				isNegated := strings.Contains(line[am[0]:am[2]], ".not.")
+				negStr := ""
+				if isNegated {
+					negStr = "NOT "
+				}
+				assertValue, _ := extractQuotedString(line, am[1])
+				target := locatorValue
+				if nameOpt != "" {
+					target = fmt.Sprintf("%s \"%s\"", locatorValue, nameOpt)
+				}
+				desc := fmt.Sprintf("Assert %s %s%s", target, negStr, camelToWords(assertion))
+				if assertValue != "" {
+					desc = fmt.Sprintf("Assert %s %s%s: %s", target, negStr, camelToWords(assertion), assertValue)
+				}
+				return &models.TestStep{
+					Type:         "assert",
+					Action:       "assert",
+					Description:  desc,
+					Selector:     selector,
+					SelectorType: sType,
+					Target:       target,
+					Value:        assertValue,
+				}
 			}
 		}
 	}
@@ -708,14 +1315,23 @@ func matchAssert(line string) *models.TestStep {
 			selector, _ := extractQuotedString(line, selectorStart)
 
 			// Find the assertion method
-			assertRe := regexp.MustCompile(`\)\s*\)\s*\.(\w+)\s*\(`)
+			assertRe := regexp.MustCompile(`\)\s*\)\s*\.(?:not\s*\.\s*)?(\w+)\s*\(`)
 			if am := assertRe.FindStringSubmatchIndex(line); am != nil {
 				assertion := line[am[2]:am[3]]
+				isNegated := strings.Contains(line[am[0]:am[2]], ".not.")
+				negStr := ""
+				if isNegated {
+					negStr = "NOT "
+				}
 				assertValue, _ := extractQuotedString(line, am[1])
+				desc := fmt.Sprintf("Assert %s %s%s", describeSelector(selector), negStr, camelToWords(assertion))
+				if assertValue != "" {
+					desc = fmt.Sprintf("Assert %s %s%s %s", describeSelector(selector), negStr, camelToWords(assertion), assertValue)
+				}
 				return &models.TestStep{
 					Type:         "assert",
 					Action:       "assert",
-					Description:  fmt.Sprintf("Assert %s %s %s", describeSelector(selector), camelToWords(assertion), assertValue),
+					Description:  desc,
 					Selector:     selector,
 					SelectorType: guessSelectorType(selector),
 					Target:       describeSelector(selector),
@@ -725,18 +1341,25 @@ func matchAssert(line string) *models.TestStep {
 		}
 	}
 
-	// Generic: expect(...).toHaveText('value') etc.
-	re3 := regexp.MustCompile(`expect\s*\(.*?\)\s*\.(\w+)\s*\(`)
+	// Generic: expect(...).toHaveText('value') / .toBeVisible() / .toBeEmpty() etc.
+	re3 := regexp.MustCompile(`expect\s*\(.*?\)\s*\.(?:not\s*\.\s*)?(\w+)\s*\(`)
 	if m := re3.FindStringSubmatchIndex(line); m != nil {
 		assertion := line[m[2]:m[3]]
+		isNegated := strings.Contains(line[m[0]:m[2]], ".not.")
+		negStr := ""
+		if isNegated {
+			negStr = "NOT "
+		}
 		value, _ := extractQuotedString(line, m[1])
+		desc := fmt.Sprintf("Assert %s%s", negStr, camelToWords(assertion))
 		if value != "" {
-			return &models.TestStep{
-				Type:        "assert",
-				Action:      "assert",
-				Description: fmt.Sprintf("Assert %s: %s", camelToWords(assertion), value),
-				Value:       value,
-			}
+			desc = fmt.Sprintf("Assert %s%s: %s", negStr, camelToWords(assertion), value)
+		}
+		return &models.TestStep{
+			Type:        "assert",
+			Action:      "assert",
+			Description: desc,
+			Value:       value,
 		}
 	}
 	return nil
@@ -780,9 +1403,15 @@ func matchGetBy(line string) *models.TestStep {
 		return nil
 	}
 	locatorMethod := line[loc[2]:loc[3]]
-	locatorValue, _ := extractQuotedString(line, loc[1])
+	locatorValue, afterQ := extractQuotedString(line, loc[1])
 	if locatorValue == "" {
 		return nil
+	}
+
+	// Check for getByRole with { name: '...' } option
+	nameOpt := ""
+	if locatorMethod == "getByRole" && afterQ >= 0 {
+		nameOpt = extractRoleNameOption(line[afterQ:])
 	}
 
 	// Find the chained action: .click() .fill('value') etc.
@@ -803,18 +1432,10 @@ func matchGetBy(line string) *models.TestStep {
 	}
 	rest = rest[i:]
 
-	// Find .action(
-	actionRe := regexp.MustCompile(`^\s*\.\s*(\w+)\s*\(`)
-	am := actionRe.FindStringSubmatch(rest)
-	if am == nil {
+	// Follow chain methods (.nth(), .first(), .last(), .getByXxx()) to find terminal action
+	terminalAction, terminalArg := findTerminalAction(rest)
+	if terminalAction == "" {
 		return nil
-	}
-
-	action := am[1]
-	actionArgStart := strings.Index(rest, "(")
-	actionArg := ""
-	if actionArgStart >= 0 {
-		actionArg, _ = extractQuotedString(rest, actionArgStart+1)
 	}
 
 	selectorType := "text"
@@ -825,43 +1446,22 @@ func matchGetBy(line string) *models.TestStep {
 		selectorType = "testid"
 	}
 
-	step := &models.TestStep{
-		Selector:     resolvePlaywrightSelector(locatorMethod, locatorValue),
-		SelectorType: selectorType,
-		Target:       locatorValue,
+	var selector string
+	if nameOpt != "" {
+		selector = resolveRoleSelectorWithName(locatorValue, nameOpt)
+	} else {
+		selector = resolvePlaywrightSelector(locatorMethod, locatorValue)
+	}
+	if strings.HasPrefix(selector, "//") {
+		selectorType = "xpath"
 	}
 
-	switch action {
-	case "click":
-		step.Type = "click"
-		step.Action = "click"
-		step.Description = fmt.Sprintf("Click %s \"%s\"", locatorMethod, locatorValue)
-	case "fill":
-		step.Type = "fill"
-		step.Action = "fill"
-		step.Value = actionArg
-		step.Description = fmt.Sprintf("Fill %s \"%s\" with \"%s\"", locatorMethod, locatorValue, actionArg)
-	case "type", "pressSequentially":
-		step.Type = "fill"
-		step.Action = "fill"
-		step.Value = actionArg
-		step.Description = fmt.Sprintf("Type \"%s\" into %s \"%s\"", actionArg, locatorMethod, locatorValue)
-	case "hover":
-		step.Type = "hover"
-		step.Action = "hover"
-		step.Description = fmt.Sprintf("Hover over %s \"%s\"", locatorMethod, locatorValue)
-	case "selectOption":
-		step.Type = "select"
-		step.Action = "select"
-		step.Value = actionArg
-		step.Description = fmt.Sprintf("Select \"%s\" from %s \"%s\"", actionArg, locatorMethod, locatorValue)
-	default:
-		step.Type = "click"
-		step.Action = action
-		step.Description = fmt.Sprintf("%s on %s \"%s\"", action, locatorMethod, locatorValue)
+	target := locatorValue
+	if nameOpt != "" {
+		target = fmt.Sprintf("%s \"%s\"", locatorValue, nameOpt)
 	}
 
-	return step
+	return buildActionStep(terminalAction, selector, selectorType, target, terminalArg)
 }
 
 // --- Helpers ---
