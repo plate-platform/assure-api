@@ -826,7 +826,7 @@ func matchGetBy(line string) *models.TestStep {
 	}
 
 	step := &models.TestStep{
-		Selector:     fmt.Sprintf("%s(%s)", locatorMethod, locatorValue),
+		Selector:     resolvePlaywrightSelector(locatorMethod, locatorValue),
 		SelectorType: selectorType,
 		Target:       locatorValue,
 	}
@@ -865,6 +865,58 @@ func matchGetBy(line string) *models.TestStep {
 }
 
 // --- Helpers ---
+
+// resolvePlaywrightSelector converts a Playwright locator method + value
+// into a real CSS or XPath selector that chromedp can execute.
+func resolvePlaywrightSelector(locatorMethod, locatorValue string) string {
+	switch locatorMethod {
+	case "getByTestId":
+		return fmt.Sprintf(`[data-testid="%s"]`, locatorValue)
+	case "getByPlaceholder":
+		return fmt.Sprintf(`[placeholder="%s"]`, locatorValue)
+	case "getByLabel":
+		// XPath: find input/select/textarea associated with a label
+		return fmt.Sprintf(`//label[contains(normalize-space(.), "%s")]//following::*[self::input or self::select or self::textarea][1]`, locatorValue)
+	case "getByText":
+		return fmt.Sprintf(`//*[contains(normalize-space(.), "%s")]`, locatorValue)
+	case "getByRole":
+		return resolveRoleSelector(locatorValue)
+	default:
+		return fmt.Sprintf(`[data-testid="%s"]`, locatorValue)
+	}
+}
+
+// resolveRoleSelector maps ARIA role names to CSS/XPath selectors.
+func resolveRoleSelector(role string) string {
+	switch role {
+	case "button":
+		return `button, input[type="button"], input[type="submit"], [role="button"]`
+	case "link":
+		return `a[href], [role="link"]`
+	case "textbox":
+		return `input[type="text"], input:not([type]), textarea, [role="textbox"]`
+	case "checkbox":
+		return `input[type="checkbox"], [role="checkbox"]`
+	case "radio":
+		return `input[type="radio"], [role="radio"]`
+	case "combobox":
+		return `select, [role="combobox"]`
+	case "heading":
+		return `h1, h2, h3, h4, h5, h6, [role="heading"]`
+	case "img", "image":
+		return `img, [role="img"]`
+	case "navigation":
+		return `nav, [role="navigation"]`
+	case "dialog":
+		return `dialog, [role="dialog"]`
+	case "list":
+		return `ul, ol, [role="list"]`
+	case "listitem":
+		return `li, [role="listitem"]`
+	default:
+		return fmt.Sprintf(`[role="%s"]`, role)
+	}
+}
 
 func guessSelectorType(selector string) string {
 	if strings.HasPrefix(selector, "//") || strings.Contains(selector, "xpath=") {

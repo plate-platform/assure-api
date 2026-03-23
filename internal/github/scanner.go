@@ -13,16 +13,17 @@ import (
 
 // ScanResult represents the result of scanning a GitHub repository
 type ScanResult struct {
-	RepoName     string               `json:"repo_name"`
-	RepoURL      string               `json:"repo_url"`
-	BaseURL      string               `json:"base_url"`
-	Framework    string               `json:"framework"`
-	Language     string               `json:"language"`
-	ConfigFound  bool                 `json:"config_found"`
-	TestDir      string               `json:"test_dir"`
-	TestFiles    []ScannedFile        `json:"test_files"`
-	ParsedSuites []parser.ParsedSuite `json:"-"`
-	Errors       []string             `json:"errors,omitempty"`
+	RepoName        string               `json:"repo_name"`
+	RepoURL         string               `json:"repo_url"`
+	BaseURL         string               `json:"base_url"`
+	Framework       string               `json:"framework"`
+	Language        string               `json:"language"`
+	ConfigFound     bool                 `json:"config_found"`
+	TestDir         string               `json:"test_dir"`
+	TestIdAttribute string               `json:"test_id_attribute"` // Custom testIdAttribute from config (default: data-testid)
+	TestFiles       []ScannedFile        `json:"test_files"`
+	ParsedSuites    []parser.ParsedSuite `json:"-"`
+	Errors          []string             `json:"errors,omitempty"`
 }
 
 // ScannedFile represents a test file found in the repository
@@ -145,6 +146,19 @@ func ScanRepo(repoDir string) (*ScanResult, error) {
 			}
 		}
 
+		// Rewrite testid selectors if a custom testIdAttribute is configured
+		// e.g., testIdAttribute: "data-test" → [data-testid="x"] becomes [data-test="x"]
+		if result.TestIdAttribute != "" && result.TestIdAttribute != "data-testid" {
+			for si := range suites {
+				for ti := range suites[si].TestCases {
+					for stpi := range suites[si].TestCases[ti].Steps {
+						step := &suites[si].TestCases[ti].Steps[stpi]
+						step.Selector = strings.ReplaceAll(step.Selector, "data-testid", result.TestIdAttribute)
+					}
+				}
+			}
+		}
+
 		scanned := ScannedFile{
 			Path:       relPath,
 			SuiteCount: len(suites),
@@ -190,6 +204,12 @@ func parsePlaywrightConfig(content string, result *ScanResult) {
 			result.BaseURL = m[1]
 			break
 		}
+	}
+
+	// Extract testIdAttribute (e.g., testIdAttribute: "data-test")
+	testIdRe := regexp.MustCompile(`testIdAttribute\s*:\s*['"]([^'"]+)['"]`)
+	if m := testIdRe.FindStringSubmatch(content); m != nil {
+		result.TestIdAttribute = m[1]
 	}
 
 	// Extract testDir

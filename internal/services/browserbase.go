@@ -51,8 +51,48 @@ type BrowserSession struct {
 	IsConnected  bool // true if already connected (local or headless)
 }
 
+// resolvePlaywrightLocator converts Playwright-style selectors (e.g. "getByTestId(search-query)")
+// to real CSS or XPath selectors that chromedp can execute. Passes through already-valid selectors.
+func resolvePlaywrightLocator(selector string) string {
+	re := regexp.MustCompile(`^(getByTestId|getByRole|getByText|getByLabel|getByPlaceholder)\((.+)\)$`)
+	m := re.FindStringSubmatch(selector)
+	if m == nil {
+		return selector
+	}
+	method, value := m[1], m[2]
+	switch method {
+	case "getByTestId":
+		return fmt.Sprintf(`[data-testid="%s"]`, value)
+	case "getByPlaceholder":
+		return fmt.Sprintf(`[placeholder="%s"]`, value)
+	case "getByLabel":
+		return fmt.Sprintf(`//label[contains(normalize-space(.), "%s")]//following::*[self::input or self::select or self::textarea][1]`, value)
+	case "getByText":
+		return fmt.Sprintf(`//*[contains(normalize-space(.), "%s")]`, value)
+	case "getByRole":
+		switch value {
+		case "button":
+			return `button, input[type="button"], input[type="submit"], [role="button"]`
+		case "link":
+			return `a[href], [role="link"]`
+		case "textbox":
+			return `input[type="text"], input:not([type]), textarea, [role="textbox"]`
+		case "checkbox":
+			return `input[type="checkbox"], [role="checkbox"]`
+		case "combobox":
+			return `select, [role="combobox"]`
+		case "heading":
+			return `h1, h2, h3, h4, h5, h6, [role="heading"]`
+		default:
+			return fmt.Sprintf(`[role="%s"]`, value)
+		}
+	}
+	return selector
+}
+
 // NewBrowserbaseService creates a new Browserbase service
 func NewBrowserbaseService(cfg *config.Config, db *database.SupabaseClient, ai *AIService) *BrowserbaseService {
+
 	return &BrowserbaseService{
 		config:      cfg,
 		db:          db,
@@ -819,6 +859,9 @@ func (s *BrowserbaseService) executeStep(ctx context.Context, step *models.TestS
 	selectorOption := chromedp.ByQuery
 	selector := step.Selector
 
+	// Resolve Playwright-style locators (getByTestId, getByRole, etc.) to real CSS/XPath
+	selector = resolvePlaywrightLocator(selector)
+
 	// Use XPath evaluation for XPath selectors
 	if strings.HasPrefix(selector, "//") || strings.HasPrefix(selector, "/") {
 		selectorOption = chromedp.BySearch
@@ -957,7 +1000,14 @@ func (s *BrowserbaseService) executeStep(ctx context.Context, step *models.TestS
 				if (sel.startsWith("//") || sel.startsWith("/")) {
 					el = document.evaluate(sel, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
 				} else {
-					el = document.querySelector(sel);
+					try { el = document.querySelector(sel); } catch(e) {}
+				}
+				if (!el && sel.indexOf(' > ') !== -1) {
+					// The > (direct child) selector can fail with custom elements / Shadow DOM.
+					// Try replacing > with descendant combinator (space).
+					var looseSel = sel.replace(/ > /g, ' ');
+					try { el = document.querySelector(looseSel); } catch(e) {}
+					if (el) return 'found-loose:' + looseSel;
 				}
 				if (!el) return 'not-found';
 				var rect = el.getBoundingClientRect();
@@ -966,10 +1016,13 @@ func (s *BrowserbaseService) executeStep(ctx context.Context, step *models.TestS
 			})()`, selector)
 			var checkResult string
 			if err := chromedp.Run(ctx, chromedp.Evaluate(checkJS, &checkResult)); err == nil {
-				if checkResult == "not-found" {
+				if strings.HasPrefix(checkResult, "found-loose:") {
+					// The direct child selector failed but descendant selector worked
+					selector = strings.TrimPrefix(checkResult, "found-loose:")
+					fmt.Printf("🔄 Selector relaxed from direct child to descendant: %s\n", selector)
+				} else if checkResult == "not-found" {
 					return fmt.Errorf("element not found on page: %s — the element may not exist on this page. Update the selector or step", selector)
-				}
-				if checkResult == "hidden" {
+				} else if checkResult == "hidden" {
 					return fmt.Errorf("element exists but is hidden (zero size): %s — it may not be visible yet. Try adding a wait step before this", selector)
 				}
 			}
@@ -2233,7 +2286,11 @@ func (s *BrowserbaseService) executeRobustClickLegacy(ctx context.Context, selec
 			if (selector.startsWith("//")) {
 				el = document.evaluate(selector, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
 			} else {
-				el = document.querySelector(selector);
+				try { el = document.querySelector(selector); } catch(e) {}
+				// If direct child selector fails, try descendant combinator
+				if (!el && selector.indexOf(' > ') !== -1) {
+					try { el = document.querySelector(selector.replace(/ > /g, ' ')); } catch(e) {}
+				}
 			}
 			if (el) { 
 				el.click(); 
