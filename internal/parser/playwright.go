@@ -37,11 +37,18 @@ type locatorInfo struct {
 	nameOpt      string // for getByRole with { name: '...' }
 }
 
+// apiVarInfo tracks a variable holding an API response
+type apiVarInfo struct {
+	method string // post, get, put, delete, patch
+	url    string // request URL or template
+}
+
 // parseContext holds variable resolution info for a test body
 type parseContext struct {
 	locators map[string]locatorInfo // varName -> locator info
 	arrays   map[string][]string    // constName -> array values
 	consts   map[string]string      // constName -> single value
+	apiVars  map[string]apiVarInfo  // varName -> API response info
 }
 
 // ParsePlaywrightScript parses a Playwright test file into structured test suites and cases.
@@ -393,6 +400,11 @@ func parseStepsFromBodyWithFileCtx(body string, fileCtx *parseContext) []models.
 				ctx.locators[k] = v
 			}
 		}
+		for k, v := range fileCtx.apiVars {
+			if _, exists := ctx.apiVars[k]; !exists {
+				ctx.apiVars[k] = v
+			}
+		}
 	}
 	var steps []models.TestStep
 	stepNum := 1
@@ -417,6 +429,7 @@ func buildParseContext(body string) parseContext {
 		locators: make(map[string]locatorInfo),
 		arrays:   make(map[string][]string),
 		consts:   make(map[string]string),
+		apiVars:  make(map[string]apiVarInfo),
 	}
 
 	// Extract multi-line const arrays from the full body first
@@ -554,7 +567,12 @@ func parseLineWithContext(line string, stepNum int, ctx *parseContext) *models.T
 		step.StepNumber = stepNum
 		return step
 	}
-	// Try assert with variable context
+	// Try API request matching (request.post/get/put/delete) and track response vars
+	if step := matchAPIRequest(line, ctx); step != nil {
+		step.StepNumber = stepNum
+		return step
+	}
+	// Try assert with variable context (locators + API vars)
 	if step := matchAssertWithContext(line, ctx); step != nil {
 		step.StepNumber = stepNum
 		return step
@@ -674,6 +692,95 @@ func matchVarChainAction(line string, m []int, parentLoc locatorInfo, ctx *parse
 }
 
 // matchPageAction handles page.goBack(), page.reload(), page.goForward()
+// matchAPIRequest handles request.post/get/put/delete/patch calls.
+// If the result is assigned to a variable, it tracks it in ctx.apiVars for later assertion matching.
+func matchAPIRequest(line string, ctx *parseContext) *models.TestStep {
+	// Match: [const/let/var VARNAME = ] [await] request.METHOD(url, { data: {...} })
+	apiRe := regexp.MustCompile(`(?:(?:const|let|var)\s+(\w+)\s*=\s*)?(?:await\s+)?request\.(post|get|put|delete|patch|head)\s*\(`)
+	m := apiRe.FindStringSubmatchIndex(line)
+	if m == nil {
+		return nil
+	}
+
+	varName := ""
+	if m[2] >= 0 && m[3] >= 0 {
+		varName = line[m[2]:m[3]]
+	}
+	method := line[m[4]:m[5]]
+
+	// Extract URL argument (may be quoted string or template literal or expression)
+	url := ""
+	urlStart := m[1] // position after opening (
+	// Try quoted string first
+	if q, _ := extractQuotedString(line, urlStart); q != "" {
+		url = q
+	} else {
+		// Try template literal `...` or expression up to comma/closing paren
+		end := urlStart
+		for end < len(line) && line[end] != ',' && line[end] != ')' {
+			end++
+		}
+		raw := strings.TrimSpace(line[urlStart:end])
+		// Strip backticks from template literal
+		raw = strings.Trim(raw, "`")
+		if raw != "" {
+			url = raw
+		}
+	}
+
+	// Resolve URL through consts if needed
+	if ctx != nil && url != "" {
+		resolved := resolveValueRef(url, ctx)
+		if resolved != "" {
+			url = resolved
+		}
+	}
+
+	// Extract request body from { data: {...} } if present
+	body := ""
+	dataIdx := strings.Index(line, "data:")
+	if dataIdx >= 0 {
+		// Find content between the braces after data:
+		braceStart := strings.Index(line[dataIdx:], "{")
+		if braceStart >= 0 {
+			braceStart += dataIdx
+			depth := 1
+			end := braceStart + 1
+			for end < len(line) && depth > 0 {
+				if line[end] == '{' {
+					depth++
+				} else if line[end] == '}' {
+					depth--
+				}
+				end++
+			}
+			body = strings.TrimSpace(line[braceStart:end])
+		}
+	}
+
+	// Track the response variable for later assertion matching
+	if varName != "" && ctx != nil {
+		ctx.apiVars[varName] = apiVarInfo{method: method, url: url}
+	}
+
+	desc := fmt.Sprintf("API %s %s", strings.ToUpper(method), url)
+	if body != "" {
+		desc = fmt.Sprintf("API %s %s with body", strings.ToUpper(method), url)
+	}
+
+	step := &models.TestStep{
+		Type:        "api",
+		Action:      "api_" + method,
+		Description: desc,
+		URL:         url,
+		Target:      fmt.Sprintf("%s %s", strings.ToUpper(method), url),
+	}
+	if body != "" {
+		step.Value = body
+	}
+	return step
+}
+
 func matchPageAction(line string) *models.TestStep {
 	if regexp.MustCompile(`(?:page|this\.page)\.goBack\s*\(`).MatchString(line) {
 		return &models.TestStep{
@@ -696,12 +803,62 @@ func matchPageAction(line string) *models.TestStep {
 	return nil
 }
 
-// matchAssertWithContext handles expect(varName).toXxx(...) where varName is a known locator
+// matchAssertWithContext handles expect(varName).toXxx(...) where varName is a known locator or API response
 func matchAssertWithContext(line string, ctx *parseContext) *models.TestStep {
 	if !strings.Contains(line, "expect") {
 		return nil
 	}
-	// expect(VARNAME).assertion(...)
+
+	// API response assertions: expect(varName.ok()).toBeTruthy(), expect(varName.status()).toBe(200)
+	apiAssertRe := regexp.MustCompile(`expect\s*\(\s*(\w+)\.(ok|status|statusText|json|text)\s*\(\)\s*\)\s*\.\s*(?:not\s*\.\s*)?(\w+)\s*\(`)
+	if am := apiAssertRe.FindStringSubmatchIndex(line); am != nil {
+		varName := line[am[2]:am[3]]
+		property := line[am[4]:am[5]]
+		assertion := line[am[6]:am[7]]
+		if apiVar, ok := ctx.apiVars[varName]; ok {
+			isNegated := strings.Contains(line[am[0]:am[6]], ".not.")
+			negStr := ""
+			if isNegated {
+				negStr = "NOT "
+			}
+			value, _ := extractQuotedString(line, am[1])
+			desc := fmt.Sprintf("Assert %s %s.%s() %s%s", strings.ToUpper(apiVar.method), apiVar.url, property, negStr, camelToWords(assertion))
+			if value != "" {
+				desc = fmt.Sprintf("Assert %s %s.%s() %s%s: %s", strings.ToUpper(apiVar.method), apiVar.url, property, negStr, camelToWords(assertion), value)
+			}
+			return &models.TestStep{
+				Type:        "assert",
+				Action:      "assert_api",
+				Description: desc,
+				Target:      fmt.Sprintf("%s %s", strings.ToUpper(apiVar.method), apiVar.url),
+				Value:       value,
+			}
+		}
+	}
+
+	// API response body assertions: expect(await varName.json()).toXxx(...)
+	apiJsonAssertRe := regexp.MustCompile(`expect\s*\(\s*(?:await\s+)?(\w+)\.(json|text)\s*\(\)\s*\)\s*\.\s*(?:not\s*\.\s*)?(\w+)\s*\(`)
+	if am := apiJsonAssertRe.FindStringSubmatchIndex(line); am != nil {
+		varName := line[am[2]:am[3]]
+		property := line[am[4]:am[5]]
+		assertion := line[am[6]:am[7]]
+		if apiVar, ok := ctx.apiVars[varName]; ok {
+			isNegated := strings.Contains(line[am[0]:am[6]], ".not.")
+			negStr := ""
+			if isNegated {
+				negStr = "NOT "
+			}
+			desc := fmt.Sprintf("Assert %s %s %s() %s%s", strings.ToUpper(apiVar.method), apiVar.url, property, negStr, camelToWords(assertion))
+			return &models.TestStep{
+				Type:        "assert",
+				Action:      "assert_api",
+				Description: desc,
+				Target:      fmt.Sprintf("%s %s", strings.ToUpper(apiVar.method), apiVar.url),
+			}
+		}
+	}
+
+	// Locator variable assertions: expect(VARNAME).assertion(...)
 	expectVarRe := regexp.MustCompile(`expect\s*\(\s*(\w+)\s*\)\s*\.\s*(?:not\s*\.\s*)?(\w+)\s*\(`)
 	m := expectVarRe.FindStringSubmatchIndex(line)
 	if m == nil {

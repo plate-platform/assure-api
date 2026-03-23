@@ -373,3 +373,127 @@ const x = 42;
 		t.Error("expected error for no tests found")
 	}
 }
+
+func TestParseAPIRequests(t *testing.T) {
+	content := `
+import { test, expect } from '@playwright/test';
+
+test('should create a bug report', async ({ request }, testInfo) => {
+  const newIssue = await request.post('/repos/user/repo/issues', {
+    data: {
+      title: '[Bug] report 1',
+      body: 'Bug description'
+    }
+  });
+  expect(newIssue.ok()).toBeTruthy();
+
+  const issues = await request.get('/repos/user/repo/issues');
+  expect(issues.ok()).toBeTruthy();
+  expect(await issues.json()).toContainEqual(expect.objectContaining({
+    title: '[Bug] report 1'
+  }));
+});
+`
+	suites, err := ParsePlaywrightScript(content, "api.spec.ts")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	tc := suites[0].TestCases[0]
+
+	// Should have: api post, assert ok, api get, assert ok, assert json = 5 steps
+	if len(tc.Steps) < 5 {
+		t.Fatalf("expected at least 5 steps, got %d", len(tc.Steps))
+	}
+
+	// Step 1: API POST
+	if tc.Steps[0].Type != "api" {
+		t.Errorf("step 1: expected type 'api', got '%s'", tc.Steps[0].Type)
+	}
+	if tc.Steps[0].Action != "api_post" {
+		t.Errorf("step 1: expected action 'api_post', got '%s'", tc.Steps[0].Action)
+	}
+
+	// Step 2: Assert ok
+	if tc.Steps[1].Type != "assert" {
+		t.Errorf("step 2: expected type 'assert', got '%s'", tc.Steps[1].Type)
+	}
+
+	// Step 3: API GET
+	if tc.Steps[2].Type != "api" {
+		t.Errorf("step 3: expected type 'api', got '%s'", tc.Steps[2].Type)
+	}
+	if tc.Steps[2].Action != "api_get" {
+		t.Errorf("step 3: expected action 'api_get', got '%s'", tc.Steps[2].Action)
+	}
+
+	// Step 4: Assert ok
+	if tc.Steps[3].Type != "assert" {
+		t.Errorf("step 4: expected type 'assert', got '%s'", tc.Steps[3].Type)
+	}
+}
+
+func TestParseAPIWithEnvURL(t *testing.T) {
+	content := `
+import { test, expect } from '@playwright/test';
+
+const API_URL = 'https://api.example.com';
+
+test('should login via API', async ({ request }) => {
+  const response = await request.post(API_URL + '/users/login', {
+    data: {
+      email: 'user@example.com',
+      password: 'pass123'
+    }
+  });
+  expect(response.ok()).toBeTruthy();
+  expect(response.status()).toBe(200);
+});
+`
+	suites, err := ParsePlaywrightScript(content, "auth-api.spec.ts")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	tc := suites[0].TestCases[0]
+
+	// Should have: api post, assert ok, assert status = 3 steps
+	if len(tc.Steps) < 3 {
+		t.Fatalf("expected at least 3 steps, got %d", len(tc.Steps))
+	}
+	if tc.Steps[0].Type != "api" {
+		t.Errorf("step 1: expected type 'api', got '%s'", tc.Steps[0].Type)
+	}
+	if tc.Steps[1].Action != "assert_api" {
+		t.Errorf("step 2: expected action 'assert_api', got '%s'", tc.Steps[1].Action)
+	}
+	if tc.Steps[2].Action != "assert_api" {
+		t.Errorf("step 3: expected action 'assert_api', got '%s'", tc.Steps[2].Action)
+	}
+}
+
+func TestParseAPIMethods(t *testing.T) {
+	content := `
+import { test, expect } from '@playwright/test';
+
+test('CRUD operations', async ({ request }) => {
+  await request.post('/api/items', { data: { name: 'test' } });
+  await request.get('/api/items');
+  await request.put('/api/items/1', { data: { name: 'updated' } });
+  await request.delete('/api/items/1');
+});
+`
+	suites, err := ParsePlaywrightScript(content, "crud-api.spec.ts")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	tc := suites[0].TestCases[0]
+	if len(tc.Steps) != 4 {
+		t.Fatalf("expected 4 steps, got %d", len(tc.Steps))
+	}
+
+	expectedActions := []string{"api_post", "api_get", "api_put", "api_delete"}
+	for i, expected := range expectedActions {
+		if tc.Steps[i].Action != expected {
+			t.Errorf("step %d: expected action '%s', got '%s'", i+1, expected, tc.Steps[i].Action)
+		}
+	}
+}
