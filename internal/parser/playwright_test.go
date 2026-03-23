@@ -497,3 +497,134 @@ test('CRUD operations', async ({ request }) => {
 		}
 	}
 }
+
+func TestFileLevelBeforeEachPropagation(t *testing.T) {
+	content := `
+import { test, expect } from '@playwright/test';
+
+test.beforeEach(async ({ page }) => {
+  await page.goto('https://example.com/app');
+});
+
+test.describe('Feature A', () => {
+  test('should show dashboard', async ({ page }) => {
+    await expect(page.getByText('Dashboard')).toBeVisible();
+  });
+});
+
+test.describe('Feature B', () => {
+  test('should display items', async ({ page }) => {
+    await page.click('#items-tab');
+    await expect(page.getByText('Items')).toBeVisible();
+  });
+});
+`
+	suites, err := ParsePlaywrightScript(content, "features.spec.ts")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(suites) != 2 {
+		t.Fatalf("expected 2 suites, got %d", len(suites))
+	}
+
+	// Feature A: beforeEach goto should be prepended
+	tcA := suites[0].TestCases[0]
+	if len(tcA.Steps) < 2 {
+		t.Fatalf("Feature A test: expected at least 2 steps (goto + assert), got %d", len(tcA.Steps))
+	}
+	if tcA.Steps[0].Type != "navigate" {
+		t.Errorf("Feature A step 1: expected 'navigate', got '%s'", tcA.Steps[0].Type)
+	}
+
+	// Feature B: beforeEach goto should be prepended too
+	tcB := suites[1].TestCases[0]
+	if len(tcB.Steps) < 2 {
+		t.Fatalf("Feature B test: expected at least 2 steps (goto + click + assert), got %d", len(tcB.Steps))
+	}
+	if tcB.Steps[0].Type != "navigate" {
+		t.Errorf("Feature B step 1: expected 'navigate', got '%s'", tcB.Steps[0].Type)
+	}
+}
+
+func TestNestedBeforeEachMerge(t *testing.T) {
+	content := `
+import { test, expect } from '@playwright/test';
+
+test.beforeEach(async ({ page }) => {
+  await page.goto('https://example.com');
+});
+
+test.describe('Setup', () => {
+  test.beforeEach(async ({ page }) => {
+    await page.fill('#username', 'testuser');
+  });
+
+  test('should see profile', async ({ page }) => {
+    await expect(page.getByText('Profile')).toBeVisible();
+  });
+});
+`
+	suites, err := ParsePlaywrightScript(content, "nested.spec.ts")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(suites) != 1 {
+		t.Fatalf("expected 1 suite, got %d", len(suites))
+	}
+	tc := suites[0].TestCases[0]
+	// Should have: file-level goto + describe-level fill + test-level assert
+	if len(tc.Steps) < 3 {
+		t.Fatalf("expected at least 3 steps (goto + fill + assert), got %d", len(tc.Steps))
+	}
+	if tc.Steps[0].Type != "navigate" {
+		t.Errorf("step 1: expected 'navigate' from file-level beforeEach, got '%s'", tc.Steps[0].Type)
+	}
+	if tc.Steps[1].Type != "fill" {
+		t.Errorf("step 2: expected 'fill' from describe-level beforeEach, got '%s'", tc.Steps[1].Type)
+	}
+	// Step numbers should be sequential
+	for i, s := range tc.Steps {
+		if s.StepNumber != i+1 {
+			t.Errorf("step %d: expected StepNumber %d, got %d", i, i+1, s.StepNumber)
+		}
+	}
+}
+
+func TestClassifyTestCase(t *testing.T) {
+	content := `
+import { test, expect } from '@playwright/test';
+
+test.describe('Mixed', () => {
+  test('replayable test', async ({ page }) => {
+    await page.goto('https://example.com');
+    await page.click('#btn');
+    await expect(page.getByText('Done')).toBeVisible();
+  });
+
+  test('assertion only test', async ({ page }) => {
+    await expect(page.getByTestId('counter')).toHaveText('5');
+    await expect(page.getByText('items')).toBeVisible();
+  });
+});
+`
+	suites, err := ParsePlaywrightScript(content, "mixed.spec.ts")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(suites) != 1 {
+		t.Fatalf("expected 1 suite, got %d", len(suites))
+	}
+	if len(suites[0].TestCases) != 2 {
+		t.Fatalf("expected 2 test cases, got %d", len(suites[0].TestCases))
+	}
+
+	replayable := suites[0].TestCases[0]
+	if replayable.TestType == "component" {
+		t.Errorf("replayable test should NOT be classified as 'component', got '%s'", replayable.TestType)
+	}
+
+	assertionOnly := suites[0].TestCases[1]
+	if assertionOnly.TestType != "component" {
+		t.Errorf("assertion-only test should be classified as 'component', got '%s'", assertionOnly.TestType)
+	}
+}

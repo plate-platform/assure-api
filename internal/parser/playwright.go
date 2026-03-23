@@ -85,7 +85,11 @@ func ParsePlaywrightScript(content string, filename string) ([]ParsedSuite, erro
 			if tc.Tags == nil {
 				tc.Tags = autoTagTestCase(tc.Name, suites[si].Name)
 			}
-			if tc.TestType == "" {
+			// Classify based on step content: replayable vs component
+			classification := classifyTestCase(tc.Steps)
+			if classification == "component" {
+				tc.TestType = "component"
+			} else if tc.TestType == "" {
 				tc.TestType = detectTestType(tc.Name, suites[si].Name)
 			}
 			if tc.Priority == "" || tc.Priority == "medium" {
@@ -193,6 +197,27 @@ func detectPriority(testName string, tags []string) string {
 	return "medium"
 }
 
+// classifyTestCase determines if a test case is replayable or a reusable component.
+// Returns "replayable" if it has navigation or user action steps, "component" otherwise.
+func classifyTestCase(steps []models.TestStep) string {
+	for _, s := range steps {
+		switch s.Type {
+		case "navigate":
+			return "replayable"
+		case "click", "fill", "type", "select", "hover", "scroll", "dblclick",
+			"check", "uncheck", "press", "upload", "drag", "screenshot":
+			return "replayable"
+		}
+		switch s.Action {
+		case "click", "fill", "type", "select", "hover", "scroll", "dblclick",
+			"check", "uncheck", "press", "selectOption", "pressSequentially",
+			"goto", "navigate", "upload", "drag", "screenshot":
+			return "replayable"
+		}
+	}
+	return "component"
+}
+
 // findTestLineNumber finds the 1-based line number of a test declaration.
 func findTestLineNumber(content, testName string) int {
 	lines := strings.Split(content, "\n")
@@ -246,6 +271,32 @@ func extractDescribeBlocks(content string, fileCtx *parseContext) []ParsedSuite 
 		return nil
 	}
 
+	// Determine describe block body ranges to exclude nested beforeEach
+	var describeRanges [][2]int
+	for i, loc := range locs {
+		pp := loc[1] - 1
+		_, aq := extractQuotedString(content, pp+1)
+		if aq < 0 {
+			continue
+		}
+		bs := findArrowBodyBrace(content, aq)
+		if bs < 0 {
+			continue
+		}
+		be := findMatchingBrace(content, bs)
+		if be < 0 {
+			if i+1 < len(locs) {
+				be = locs[i+1][0]
+			} else {
+				be = len(content)
+			}
+		}
+		describeRanges = append(describeRanges, [2]int{bs, be})
+	}
+
+	// Extract only file-level beforeEach (outside any describe block body)
+	fileLevelBeforeEach := extractFileLevelBeforeEachSteps(content, fileCtx, describeRanges)
+
 	var suites []ParsedSuite
 	for i, loc := range locs {
 		// Extract suite name from the quoted string after the opening paren
@@ -268,7 +319,7 @@ func extractDescribeBlocks(content string, fileCtx *parseContext) []ParsedSuite 
 			}
 		}
 		body := content[bodyStart:bodyEnd]
-		tests := extractTestBlocks(body, fileCtx)
+		tests := extractTestBlocksWithParent(body, fileCtx, fileLevelBeforeEach)
 		if len(tests) > 0 {
 			suites = append(suites, ParsedSuite{Name: name, TestCases: tests})
 		}
@@ -277,8 +328,17 @@ func extractDescribeBlocks(content string, fileCtx *parseContext) []ParsedSuite 
 }
 
 func extractTestBlocks(content string, fileCtx *parseContext) []ParsedTestCase {
-	// Extract beforeEach steps to prepend to each test
-	beforeEachSteps := extractBeforeEachSteps(content, fileCtx)
+	return extractTestBlocksWithParent(content, fileCtx, nil)
+}
+
+func extractTestBlocksWithParent(content string, fileCtx *parseContext, parentBeforeEach []models.TestStep) []ParsedTestCase {
+	// Extract local beforeEach steps to prepend to each test
+	localBeforeEach := extractBeforeEachSteps(content, fileCtx)
+
+	// Combine: file-level (parent) beforeEach first, then local beforeEach
+	var beforeEachSteps []models.TestStep
+	beforeEachSteps = append(beforeEachSteps, parentBeforeEach...)
+	beforeEachSteps = append(beforeEachSteps, localBeforeEach...)
 
 	// Find test( or it( patterns — but not test.describe(
 	testRe := regexp.MustCompile(`(?:^|[^.])(?:test|it)\s*\(`)
@@ -362,6 +422,43 @@ func extractBeforeEachSteps(content string, fileCtx *parseContext) []models.Test
 
 	var allSteps []models.TestStep
 	for _, loc := range locs {
+		bodyStart := findArrowBodyBrace(content, loc[1])
+		if bodyStart < 0 {
+			continue
+		}
+		bodyEnd := findMatchingBrace(content, bodyStart)
+		if bodyEnd < 0 {
+			continue
+		}
+		body := content[bodyStart:bodyEnd]
+		steps := parseStepsFromBodyWithFileCtx(body, fileCtx)
+		allSteps = append(allSteps, steps...)
+	}
+	return allSteps
+}
+
+// extractFileLevelBeforeEachSteps extracts only beforeEach blocks at file scope,
+// skipping those nested inside describe block bodies.
+func extractFileLevelBeforeEachSteps(content string, fileCtx *parseContext, excludeRanges [][2]int) []models.TestStep {
+	beforeRe := regexp.MustCompile(`(?:test\.)?beforeEach\s*\(`)
+	locs := beforeRe.FindAllStringIndex(content, -1)
+	if len(locs) == 0 {
+		return nil
+	}
+
+	var allSteps []models.TestStep
+	for _, loc := range locs {
+		// Skip if this beforeEach is inside any describe block body
+		nested := false
+		for _, r := range excludeRanges {
+			if loc[0] >= r[0] && loc[0] <= r[1] {
+				nested = true
+				break
+			}
+		}
+		if nested {
+			continue
+		}
 		bodyStart := findArrowBodyBrace(content, loc[1])
 		if bodyStart < 0 {
 			continue
