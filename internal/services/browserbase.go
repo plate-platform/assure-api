@@ -66,7 +66,11 @@ func resolvePlaywrightLocator(selector string) string {
 	case "getByPlaceholder":
 		return fmt.Sprintf(`[placeholder="%s"]`, value)
 	case "getByLabel":
-		return fmt.Sprintf(`//label[contains(normalize-space(.), "%s")]//following::*[self::input or self::select or self::textarea][1]`, value)
+		return fmt.Sprintf(
+			`//*[@aria-label="%s"]`+
+				` | //label[contains(normalize-space(.), "%s")]//*[self::input or self::select or self::textarea]`+
+				` | //*[self::input or self::select or self::textarea][@id=//label[contains(normalize-space(.), "%s")]/@for]`,
+			value, value, value)
 	case "getByText":
 		return fmt.Sprintf(`//*[contains(normalize-space(.), "%s")]`, value)
 	case "getByRole":

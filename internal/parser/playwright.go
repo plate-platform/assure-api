@@ -1050,9 +1050,22 @@ func resolveRoleSelectorWithName(role, name string) string {
 	case "heading":
 		return fmt.Sprintf(`//*[self::h1 or self::h2 or self::h3 or self::h4 or self::h5 or self::h6][contains(normalize-space(.), "%s")] | //*[@role="heading" and contains(normalize-space(.), "%s")]`, name, name)
 	case "textbox":
-		return fmt.Sprintf(`//input[(@type="text" or not(@type)) and (@name="%s" or @aria-label="%s")] | //textarea[@name="%s" or @aria-label="%s"] | //*[@role="textbox" and (@name="%s" or @aria-label="%s")]`, name, name, name, name, name, name)
+		return fmt.Sprintf(
+			`//input[(@type="text" or not(@type)) and (@name="%s" or @aria-label="%s" or @placeholder="%s" or @title="%s")]`+
+				` | //textarea[@name="%s" or @aria-label="%s" or @placeholder="%s" or @title="%s"]`+
+				` | //*[@role="textbox" and (@name="%s" or @aria-label="%s")]`+
+				` | //*[self::input or self::textarea][@id=//label[contains(normalize-space(.), "%s")]/@for]`,
+			name, name, name, name, name, name, name, name, name, name, name)
 	case "checkbox":
-		return fmt.Sprintf(`//input[@type="checkbox"][@name="%s" or @aria-label="%s"] | //*[@role="checkbox" and contains(normalize-space(.), "%s")]`, name, name, name)
+		// Match checkboxes by: aria-label, name attr, label for→id, inside label, or sibling of label
+		return fmt.Sprintf(
+			`//input[@type="checkbox"][@name="%s" or @aria-label="%s"]`+
+				` | //*[@role="checkbox" and contains(normalize-space(.), "%s")]`+
+				` | //input[@type="checkbox"][@id=//label[contains(normalize-space(.), "%s")]/@for]`+
+				` | //label[contains(normalize-space(.), "%s")]//input[@type="checkbox"]`+
+				` | //label[contains(normalize-space(.), "%s")]/preceding-sibling::input[@type="checkbox"]`+
+				` | //label[contains(normalize-space(.), "%s")]/following-sibling::input[@type="checkbox"]`,
+			name, name, name, name, name, name, name)
 	default:
 		return fmt.Sprintf(`//*[@role="%s" and contains(normalize-space(.), "%s")]`, role, name)
 	}
@@ -1632,8 +1645,12 @@ func resolvePlaywrightSelector(locatorMethod, locatorValue string) string {
 	case "getByPlaceholder":
 		return fmt.Sprintf(`[placeholder="%s"]`, locatorValue)
 	case "getByLabel":
-		// XPath: find input/select/textarea associated with a label
-		return fmt.Sprintf(`//label[contains(normalize-space(.), "%s")]//following::*[self::input or self::select or self::textarea][1]`, locatorValue)
+		// Match: aria-label attribute, input inside label, or input referenced by label's for attribute
+		return fmt.Sprintf(
+			`//*[@aria-label="%s"]`+
+				` | //label[contains(normalize-space(.), "%s")]//*[self::input or self::select or self::textarea]`+
+				` | //*[self::input or self::select or self::textarea][@id=//label[contains(normalize-space(.), "%s")]/@for]`,
+			locatorValue, locatorValue, locatorValue)
 	case "getByText":
 		return fmt.Sprintf(`//*[contains(normalize-space(.), "%s")]`, locatorValue)
 	case "getByRole":
