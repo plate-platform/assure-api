@@ -1208,17 +1208,17 @@ type ImportFromGitHubInput struct {
 
 type ImportFromGitHubOutput struct {
 	Body struct {
-		Project     models.TestProject   `json:"project"`
-		Suites      int                  `json:"suites"`
-		TestCases   int                  `json:"test_cases"`
-		Steps       int                  `json:"steps"`
-		Files       int                  `json:"files"`
-		Skipped     int                  `json:"skipped"`
-		Language    string               `json:"language"`
-		ConfigFound bool                 `json:"config_found"`
+		Project      models.TestProject  `json:"project"`
+		Suites       int                 `json:"suites"`
+		TestCases    int                 `json:"test_cases"`
+		Steps        int                 `json:"steps"`
+		Files        int                 `json:"files"`
+		Skipped      int                 `json:"skipped"`
+		Language     string              `json:"language"`
+		ConfigFound  bool                `json:"config_found"`
 		SuiteDetails []ImportedSuiteInfo `json:"suite_details"`
-		TagSummary  map[string]int       `json:"tag_summary"`
-		Errors      []string             `json:"errors,omitempty"`
+		TagSummary   map[string]int      `json:"tag_summary"`
+		Errors       []string            `json:"errors,omitempty"`
 	}
 }
 
@@ -1292,8 +1292,9 @@ func (s *Server) ImportFromGitHub(ctx context.Context, input *ImportFromGitHubIn
 	if baseURL == "" {
 		baseURL = scanResult.BaseURL
 	}
+	// Infer baseURL from absolute goto URLs in test steps if not configured
 	if baseURL == "" {
-		baseURL = "http://localhost:3000"
+		baseURL = inferBaseURLFromSuites(scanResult.ParsedSuites)
 	}
 
 	// 5. Create the project
@@ -1339,7 +1340,7 @@ func (s *Server) ImportFromGitHub(ctx context.Context, input *ImportFromGitHubIn
 		for _, pt := range ps.TestCases {
 			// Resolve relative URLs in navigate steps using project base_url
 			for si := range pt.Steps {
-				if pt.Steps[si].Type == "navigate" && pt.Steps[si].URL != "" && strings.HasPrefix(pt.Steps[si].URL, "/") {
+				if pt.Steps[si].Type == "navigate" && pt.Steps[si].URL != "" && strings.HasPrefix(pt.Steps[si].URL, "/") && baseURL != "" {
 					pt.Steps[si].URL = strings.TrimRight(baseURL, "/") + pt.Steps[si].URL
 					pt.Steps[si].Description = fmt.Sprintf("Navigate to %s", pt.Steps[si].URL)
 					pt.Steps[si].Target = pt.Steps[si].URL
@@ -1401,6 +1402,34 @@ func (s *Server) ImportFromGitHub(ctx context.Context, input *ImportFromGitHubIn
 	result.Body.TagSummary = tagSummary
 	result.Body.Errors = scanResult.Errors
 	return result, nil
+}
+
+// inferBaseURLFromSuites extracts a base URL from absolute goto URLs found in test steps.
+func inferBaseURLFromSuites(suites []parser.ParsedSuite) string {
+	for _, s := range suites {
+		for _, tc := range s.TestCases {
+			for _, step := range tc.Steps {
+				if step.Type == "navigate" && step.URL != "" &&
+					(strings.HasPrefix(step.URL, "http://") || strings.HasPrefix(step.URL, "https://")) &&
+					!strings.Contains(step.URL, "localhost") {
+					// Extract scheme + host from the URL
+					u := step.URL
+					// Find the end of the host (after scheme://host)
+					after := strings.Index(u, "://")
+					if after < 0 {
+						continue
+					}
+					rest := u[after+3:]
+					slash := strings.Index(rest, "/")
+					if slash > 0 {
+						return u[:after+3+slash]
+					}
+					return u
+				}
+			}
+		}
+	}
+	return ""
 }
 
 // DeleteProjectTestRunsInput for clearing project test history

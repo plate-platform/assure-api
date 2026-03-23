@@ -94,7 +94,7 @@ func ScanRepo(repoDir string) (*ScanResult, error) {
 		fullPath := filepath.Join(repoDir, cp)
 		if data, err := os.ReadFile(fullPath); err == nil {
 			result.ConfigFound = true
-			parsePlaywrightConfig(string(data), result)
+			parsePlaywrightConfig(string(data), repoDir, result)
 			if strings.HasSuffix(cp, ".js") || strings.HasSuffix(cp, ".mjs") {
 				result.Language = "javascript"
 			}
@@ -193,16 +193,27 @@ func ScanRepo(repoDir string) (*ScanResult, error) {
 }
 
 // parsePlaywrightConfig extracts useful info from playwright config content.
-func parsePlaywrightConfig(content string, result *ScanResult) {
-	// Extract baseURL
-	baseURLPatterns := []*regexp.Regexp{
-		regexp.MustCompile(`baseURL\s*:\s*['"]([^'"]+)['"]`),
-		regexp.MustCompile(`baseURL\s*:\s*process\.env\.\w+\s*\|\|\s*['"]([^'"]+)['"]`),
+func parsePlaywrightConfig(content string, repoDir string, result *ScanResult) {
+	// Extract baseURL: try literal first, then process.env with fallback, then process.env only
+	baseURLPatterns := []struct {
+		re      *regexp.Regexp
+		envOnly bool // if true, the captured group is an env var name, not a URL
+	}{
+		{regexp.MustCompile(`baseURL\s*:\s*['"]([^'"]+)['"]`), false},
+		{regexp.MustCompile(`baseURL\s*:\s*process\.env\.\w+\s*\|\|\s*['"]([^'"]+)['"]`), false},
+		{regexp.MustCompile(`baseURL\s*:\s*process\.env\.(\w+)`), true},
 	}
-	for _, re := range baseURLPatterns {
-		if m := re.FindStringSubmatch(content); m != nil {
-			result.BaseURL = m[1]
-			break
+	for _, p := range baseURLPatterns {
+		if m := p.re.FindStringSubmatch(content); m != nil {
+			if p.envOnly {
+				// Resolve the env var from .env files in the repo
+				result.BaseURL = resolveEnvFromDotenv(repoDir, m[1])
+			} else {
+				result.BaseURL = m[1]
+			}
+			if result.BaseURL != "" {
+				break
+			}
 		}
 	}
 
@@ -217,6 +228,33 @@ func parsePlaywrightConfig(content string, result *ScanResult) {
 	if m := testDirRe.FindStringSubmatch(content); m != nil {
 		result.TestDir = m[1]
 	}
+}
+
+// resolveEnvFromDotenv reads .env files in the repo directory and returns the value for the given key.
+func resolveEnvFromDotenv(repoDir string, envKey string) string {
+	envFiles := []string{".env", ".env.local", ".env.example"}
+	for _, ef := range envFiles {
+		data, err := os.ReadFile(filepath.Join(repoDir, ef))
+		if err != nil {
+			continue
+		}
+		for _, line := range strings.Split(string(data), "\n") {
+			line = strings.TrimSpace(line)
+			if strings.HasPrefix(line, "#") || !strings.Contains(line, "=") {
+				continue
+			}
+			parts := strings.SplitN(line, "=", 2)
+			if strings.TrimSpace(parts[0]) == envKey && len(parts) == 2 {
+				val := strings.TrimSpace(parts[1])
+				// Strip surrounding quotes
+				if len(val) >= 2 && ((val[0] == '"' && val[len(val)-1] == '"') || (val[0] == '\'' && val[len(val)-1] == '\'')) {
+					val = val[1 : len(val)-1]
+				}
+				return val
+			}
+		}
+	}
+	return ""
 }
 
 // findTestDirectories looks for common Playwright test directories.
