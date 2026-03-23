@@ -49,6 +49,7 @@ type parseContext struct {
 	arrays   map[string][]string    // constName -> array values
 	consts   map[string]string      // constName -> single value
 	apiVars  map[string]apiVarInfo  // varName -> API response info
+	helpers  map[string]string      // funcName -> function body
 }
 
 // ParsePlaywrightScript parses a Playwright test file into structured test suites and cases.
@@ -85,10 +86,12 @@ func ParsePlaywrightScript(content string, filename string) ([]ParsedSuite, erro
 			if tc.Tags == nil {
 				tc.Tags = autoTagTestCase(tc.Name, suites[si].Name)
 			}
-			// Classify based on step content: replayable vs component
+			// Classify based on step content: replayable, api, or component
 			classification := classifyTestCase(tc.Steps)
 			if classification == "component" {
 				tc.TestType = "component"
+			} else if classification == "api" {
+				tc.TestType = "api"
 			} else if tc.TestType == "" {
 				tc.TestType = detectTestType(tc.Name, suites[si].Name)
 			}
@@ -197,9 +200,10 @@ func detectPriority(testName string, tags []string) string {
 	return "medium"
 }
 
-// classifyTestCase determines if a test case is replayable or a reusable component.
-// Returns "replayable" if it has navigation or user action steps, "component" otherwise.
+// classifyTestCase determines if a test case is replayable, an API test, or a reusable component.
+// Returns "replayable" for UI tests, "api" for API-only tests, "component" otherwise.
 func classifyTestCase(steps []models.TestStep) string {
+	hasAPI := false
 	for _, s := range steps {
 		switch s.Type {
 		case "navigate":
@@ -213,7 +217,12 @@ func classifyTestCase(steps []models.TestStep) string {
 			"check", "uncheck", "press", "selectOption", "pressSequentially",
 			"goto", "navigate", "upload", "drag", "screenshot":
 			return "replayable"
+		case "api_post", "api_get", "api_put", "api_delete", "api_patch":
+			hasAPI = true
 		}
+	}
+	if hasAPI {
+		return "api"
 	}
 	return "component"
 }
@@ -385,6 +394,7 @@ func extractTestBlocksWithParent(content string, fileCtx *parseContext, parentBe
 			}
 		}
 		body := content[bodyStart:bodyEnd]
+		body = expandBody(body, fileCtx)
 		steps := parseStepsFromBodyWithFileCtx(body, fileCtx)
 
 		// Prepend beforeEach steps with renumbered step numbers
@@ -431,6 +441,7 @@ func extractBeforeEachSteps(content string, fileCtx *parseContext) []models.Test
 			continue
 		}
 		body := content[bodyStart:bodyEnd]
+		body = expandBody(body, fileCtx)
 		steps := parseStepsFromBodyWithFileCtx(body, fileCtx)
 		allSteps = append(allSteps, steps...)
 	}
@@ -468,6 +479,7 @@ func extractFileLevelBeforeEachSteps(content string, fileCtx *parseContext, excl
 			continue
 		}
 		body := content[bodyStart:bodyEnd]
+		body = expandBody(body, fileCtx)
 		steps := parseStepsFromBodyWithFileCtx(body, fileCtx)
 		allSteps = append(allSteps, steps...)
 	}
@@ -502,6 +514,11 @@ func parseStepsFromBodyWithFileCtx(body string, fileCtx *parseContext) []models.
 				ctx.apiVars[k] = v
 			}
 		}
+		for k, v := range fileCtx.helpers {
+			if _, exists := ctx.helpers[k]; !exists {
+				ctx.helpers[k] = v
+			}
+		}
 	}
 	var steps []models.TestStep
 	stepNum := 1
@@ -527,6 +544,23 @@ func buildParseContext(body string) parseContext {
 		arrays:   make(map[string][]string),
 		consts:   make(map[string]string),
 		apiVars:  make(map[string]apiVarInfo),
+		helpers:  make(map[string]string),
+	}
+
+	// Extract helper function declarations: async function name(...) { ... }
+	helperRe := regexp.MustCompile(`(?:async\s+)?function\s+(\w+)\s*\([^)]*\)(?:\s*:\s*[^{]*)?\s*\{`)
+	for _, m := range helperRe.FindAllStringSubmatchIndex(body, -1) {
+		name := body[m[2]:m[3]]
+		braceIdx := strings.Index(body[m[0]:], "{")
+		if braceIdx < 0 {
+			continue
+		}
+		bracePos := m[0] + braceIdx
+		endBrace := findMatchingBrace(body, bracePos)
+		if endBrace < 0 {
+			continue
+		}
+		ctx.helpers[name] = body[bracePos+1 : endBrace]
 	}
 
 	// Extract multi-line const arrays from the full body first
@@ -633,6 +667,86 @@ func buildParseContext(body string) parseContext {
 		}
 	}
 	return ctx
+}
+
+// expandBody inlines helper function calls and unrolls for...of loops in a body.
+// This turns e.g. `await createDefaultTodos(page)` into the helper's inline body,
+// and expands `for (const item of TODO_ITEMS) { ... }` into individual iterations.
+func expandBody(body string, ctx *parseContext) string {
+	if ctx == nil || len(ctx.helpers) == 0 && len(ctx.arrays) == 0 {
+		return body
+	}
+
+	// Phase 1: Inline helper function calls
+	callRe := regexp.MustCompile(`^\s*(?:await\s+)?(\w+)\s*\(`)
+	skipWords := map[string]bool{
+		"if": true, "for": true, "while": true, "return": true,
+		"switch": true, "catch": true, "throw": true, "new": true,
+		"expect": true, "console": true, "require": true, "import": true,
+	}
+	lines := strings.Split(body, "\n")
+	var expanded []string
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if m := callRe.FindStringSubmatch(trimmed); m != nil {
+			funcName := m[1]
+			if !skipWords[funcName] {
+				if helperBody, ok := ctx.helpers[funcName]; ok {
+					expanded = append(expanded, strings.Split(helperBody, "\n")...)
+					continue
+				}
+			}
+		}
+		expanded = append(expanded, line)
+	}
+
+	// Phase 2: Unroll for...of loops
+	return unrollForOfLoops(strings.Join(expanded, "\n"), ctx)
+}
+
+// unrollForOfLoops expands `for (const/let/var X of ARRAY) { ... }` into individual iterations,
+// substituting the loop variable with each array value.
+func unrollForOfLoops(body string, ctx *parseContext) string {
+	forOfRe := regexp.MustCompile(`for\s*\(\s*(?:const|let|var)\s+(\w+)\s+of\s+(\w+)\s*\)\s*\{`)
+
+	for iterations := 0; iterations < 10; iterations++ {
+		loc := forOfRe.FindStringSubmatchIndex(body)
+		if loc == nil {
+			break
+		}
+
+		loopVar := body[loc[2]:loc[3]]
+		arrayName := body[loc[4]:loc[5]]
+
+		// The opening { is the last char matched
+		braceStart := loc[1] - 1
+		braceEnd := findMatchingBrace(body, braceStart)
+		if braceEnd < 0 {
+			break
+		}
+
+		loopBody := body[braceStart+1 : braceEnd]
+
+		values, ok := ctx.arrays[arrayName]
+		if !ok {
+			// Can't unroll — remove the for wrapper and keep body once
+			body = body[:loc[0]] + loopBody + body[braceEnd+1:]
+			continue
+		}
+
+		// Unroll: substitute loop variable with each value
+		wordRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(loopVar) + `\b`)
+		var unrolled strings.Builder
+		for _, val := range values {
+			iteration := wordRe.ReplaceAllString(loopBody, `'`+val+`'`)
+			unrolled.WriteString(iteration)
+			unrolled.WriteString("\n")
+		}
+
+		body = body[:loc[0]] + unrolled.String() + body[braceEnd+1:]
+	}
+
+	return body
 }
 
 // resolveValueRef resolves a value that may be a constant/array reference.

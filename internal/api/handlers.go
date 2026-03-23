@@ -1212,6 +1212,7 @@ type ImportFromGitHubOutput struct {
 		Suites       int                 `json:"suites"`
 		TestCases    int                 `json:"test_cases"`
 		Components   int                 `json:"components"`
+		APITests     int                 `json:"api_tests"`
 		Steps        int                 `json:"steps"`
 		Files        int                 `json:"files"`
 		Skipped      int                 `json:"skipped"`
@@ -1316,6 +1317,7 @@ func (s *Server) ImportFromGitHub(ctx context.Context, input *ImportFromGitHubIn
 	totalSuites := 0
 	totalCases := 0
 	totalComponents := 0
+	totalAPITests := 0
 	totalSteps := 0
 	var suiteDetails []ImportedSuiteInfo
 	tagSummary := make(map[string]int)
@@ -1367,6 +1369,8 @@ func (s *Server) ImportFromGitHub(ctx context.Context, input *ImportFromGitHubIn
 			totalCases++
 			if pt.TestType == "component" {
 				totalComponents++
+			} else if pt.TestType == "api" {
+				totalAPITests++
 			}
 			totalSteps += len(pt.Steps)
 			suiteInfo.StepCount += len(pt.Steps)
@@ -1391,14 +1395,15 @@ func (s *Server) ImportFromGitHub(ctx context.Context, input *ImportFromGitHubIn
 		suiteDetails = append(suiteDetails, suiteInfo)
 	}
 
-	fmt.Printf("Import complete: %d suites, %d cases (%d components), %d steps, %d errors\n",
-		totalSuites, totalCases, totalComponents, totalSteps, len(scanResult.Errors))
+	fmt.Printf("Import complete: %d suites, %d cases (%d components, %d api), %d steps, %d errors\n",
+		totalSuites, totalCases, totalComponents, totalAPITests, totalSteps, len(scanResult.Errors))
 
 	result := &ImportFromGitHubOutput{}
 	result.Body.Project = *project
 	result.Body.Suites = totalSuites
 	result.Body.TestCases = totalCases
 	result.Body.Components = totalComponents
+	result.Body.APITests = totalAPITests
 	result.Body.Steps = totalSteps
 	result.Body.Files = len(scanResult.TestFiles)
 	result.Body.Skipped = len(scanResult.TestFiles) - totalSuites

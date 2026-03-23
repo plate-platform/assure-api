@@ -628,3 +628,194 @@ test.describe('Mixed', () => {
 		t.Errorf("assertion-only test should be classified as 'component', got '%s'", assertionOnly.TestType)
 	}
 }
+
+func TestHelperFunctionInlining(t *testing.T) {
+	content := `
+import { test, expect } from '@playwright/test';
+
+const TODO_ITEMS = [
+  'buy some cheese',
+  'feed the cat',
+  'book a doctors appointment'
+];
+
+test.describe('Mark all as completed', () => {
+  test.beforeEach(async ({ page }) => {
+    await page.goto('https://demo.playwright.dev/todomvc');
+    await createDefaultTodos(page);
+  });
+
+  test('should allow me to mark all items as completed', async ({ page }) => {
+    await page.getByLabel('Mark all as complete').check();
+  });
+});
+
+async function createDefaultTodos(page) {
+  const newTodo = page.getByPlaceholder('What needs to be done?');
+  for (const item of TODO_ITEMS) {
+    await newTodo.fill(item);
+    await newTodo.press('Enter');
+  }
+}
+`
+	suites, err := ParsePlaywrightScript(content, "todo.spec.ts")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(suites) != 1 {
+		t.Fatalf("expected 1 suite, got %d", len(suites))
+	}
+	tc := suites[0].TestCases[0]
+
+	// Expected steps: navigate, fill x3, press x3, check = 8 steps
+	if len(tc.Steps) < 7 {
+		t.Errorf("expected at least 7 steps (navigate + 3 fill + 3 press), got %d", len(tc.Steps))
+		for i, s := range tc.Steps {
+			t.Logf("  step %d: type=%s action=%s target=%s value=%s", i+1, s.Type, s.Action, s.Target, s.Value)
+		}
+	}
+
+	// First step should be navigate
+	if tc.Steps[0].Type != "navigate" {
+		t.Errorf("step 1 should be navigate, got type=%s", tc.Steps[0].Type)
+	}
+
+	// Check that fill steps exist with correct values
+	fillValues := []string{"buy some cheese", "feed the cat", "book a doctors appointment"}
+	fillIdx := 0
+	for _, s := range tc.Steps {
+		if s.Action == "fill" && fillIdx < len(fillValues) {
+			if s.Value != fillValues[fillIdx] {
+				t.Errorf("fill step %d: expected value '%s', got '%s'", fillIdx+1, fillValues[fillIdx], s.Value)
+			}
+			fillIdx++
+		}
+	}
+	if fillIdx != 3 {
+		t.Errorf("expected 3 fill steps, found %d", fillIdx)
+	}
+
+	// Last step should be check (mapped to action=click internally)
+	lastStep := tc.Steps[len(tc.Steps)-1]
+	if lastStep.Action != "click" {
+		t.Errorf("last step should be click (check mapped to click), got action=%s", lastStep.Action)
+	}
+	if lastStep.Type != "click" {
+		t.Errorf("last step should have type=click, got %s", lastStep.Type)
+	}
+}
+
+func TestForOfLoopUnrolling(t *testing.T) {
+	content := `
+import { test } from '@playwright/test';
+
+const ITEMS = ['alpha', 'beta', 'gamma'];
+
+test('add items', async ({ page }) => {
+  await page.goto('https://example.com');
+  const input = page.getByPlaceholder('Enter item');
+  for (const item of ITEMS) {
+    await input.fill(item);
+    await input.press('Enter');
+  }
+});
+`
+	suites, err := ParsePlaywrightScript(content, "loop.spec.ts")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	tc := suites[0].TestCases[0]
+
+	// Expected: navigate + 3x(fill + press) = 7 steps
+	if len(tc.Steps) != 7 {
+		t.Errorf("expected 7 steps, got %d", len(tc.Steps))
+		for i, s := range tc.Steps {
+			t.Logf("  step %d: type=%s action=%s value=%s", i+1, s.Type, s.Action, s.Value)
+		}
+	}
+
+	// Check fill values are correct
+	expectedFills := []string{"alpha", "beta", "gamma"}
+	fillIdx := 0
+	for _, s := range tc.Steps {
+		if s.Action == "fill" {
+			if fillIdx < len(expectedFills) && s.Value != expectedFills[fillIdx] {
+				t.Errorf("fill %d: expected '%s', got '%s'", fillIdx+1, expectedFills[fillIdx], s.Value)
+			}
+			fillIdx++
+		}
+	}
+	if fillIdx != 3 {
+		t.Errorf("expected 3 fill steps, got %d", fillIdx)
+	}
+}
+
+func TestAPITestClassification(t *testing.T) {
+	content := `
+import { test, expect } from '@playwright/test';
+
+test.describe('github-api', () => {
+  test('should create a bug report', async ({ request }) => {
+    const response = await request.post('/repos/user/repo/issues', {
+      data: { title: 'Bug report' }
+    });
+    expect(response.ok()).toBeTruthy();
+  });
+});
+`
+	suites, err := ParsePlaywrightScript(content, "api.spec.ts")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(suites) != 1 {
+		t.Fatalf("expected 1 suite, got %d", len(suites))
+	}
+	tc := suites[0].TestCases[0]
+	if tc.TestType != "api" {
+		t.Errorf("expected test_type='api', got '%s'", tc.TestType)
+	}
+}
+
+func TestExpandBodyUnit(t *testing.T) {
+	ctx := &parseContext{
+		locators: make(map[string]locatorInfo),
+		arrays:   map[string][]string{"ITEMS": {"one", "two"}},
+		consts:   make(map[string]string),
+		apiVars:  make(map[string]apiVarInfo),
+		helpers: map[string]string{
+			"addItems": `
+  const inp = page.getByPlaceholder('Add');
+  for (const x of ITEMS) {
+    await inp.fill(x);
+    await inp.press('Enter');
+  }
+`,
+		},
+	}
+
+	body := "    await addItems(page);"
+	expanded := expandBody(body, ctx)
+
+	// Should inline the helper and unroll the loop
+	if expanded == body {
+		t.Errorf("expandBody did not modify the body")
+	}
+
+	// The expanded body should contain fill('one') and fill('two')
+	if !containsStr(expanded, "'one'") || !containsStr(expanded, "'two'") {
+		t.Errorf("expanded body should contain unrolled values, got:\n%s", expanded)
+	}
+}
+
+func containsStr(s, sub string) bool {
+	return len(s) >= len(sub) && (s == sub || len(s) > 0 && stringContains(s, sub))
+}
+
+func stringContains(s, sub string) bool {
+	for i := 0; i <= len(s)-len(sub); i++ {
+		if s[i:i+len(sub)] == sub {
+			return true
+		}
+	}
+	return false
+}
