@@ -14,15 +14,17 @@ import (
 type TestRunnerService struct {
 	db          *database.SupabaseClient
 	browserbase *BrowserbaseService
+	apiRunner   *APIRunnerService
 	activeRuns  map[string]context.CancelFunc
 	mu          sync.RWMutex
 }
 
 // NewTestRunnerService creates a new TestRunner service
-func NewTestRunnerService(db *database.SupabaseClient, bb *BrowserbaseService) *TestRunnerService {
+func NewTestRunnerService(db *database.SupabaseClient, bb *BrowserbaseService, ar *APIRunnerService) *TestRunnerService {
 	return &TestRunnerService{
 		db:          db,
 		browserbase: bb,
+		apiRunner:   ar,
 		activeRuns:  make(map[string]context.CancelFunc),
 	}
 }

@@ -11,9 +11,11 @@ import (
 
 // ParsedSuite represents a parsed test suite from a Playwright script
 type ParsedSuite struct {
-	Name       string
-	SourceFile string
-	TestCases  []ParsedTestCase
+	Name         string
+	SourceFile   string
+	BaseURL      string // API base URL from test.use({ baseURL: ... })
+	TestCases    []ParsedTestCase
+	DetectedData []models.DetectedTestData // Test data detected during import
 }
 
 // ParsedTestCase represents a parsed test case with steps
@@ -45,11 +47,13 @@ type apiVarInfo struct {
 
 // parseContext holds variable resolution info for a test body
 type parseContext struct {
-	locators map[string]locatorInfo // varName -> locator info
-	arrays   map[string][]string    // constName -> array values
-	consts   map[string]string      // constName -> single value
-	apiVars  map[string]apiVarInfo  // varName -> API response info
-	helpers  map[string]string      // funcName -> function body
+	locators       map[string]locatorInfo // varName -> locator info
+	arrays         map[string][]string    // constName -> array values
+	consts         map[string]string      // constName -> single value
+	apiVars        map[string]apiVarInfo  // varName -> API response info
+	helpers        map[string]string      // funcName -> function body
+	apiBaseURL     string                 // from test.use({ baseURL: '...' })
+	defaultHeaders map[string]string      // from test.use({ extraHTTPHeaders: {...} })
 }
 
 // ParsePlaywrightScript parses a Playwright test file into structured test suites and cases.
@@ -80,6 +84,10 @@ func ParsePlaywrightScript(content string, filename string) ([]ParsedSuite, erro
 	// Enrich all test cases with auto-tags, test type, and source info
 	for si := range suites {
 		suites[si].SourceFile = filename
+		// Propagate API base URL from test.use({ baseURL }) to suite
+		if fileCtx.apiBaseURL != "" && suites[si].BaseURL == "" {
+			suites[si].BaseURL = fileCtx.apiBaseURL
+		}
 		for ti := range suites[si].TestCases {
 			tc := &suites[si].TestCases[ti]
 			tc.SourceFile = filename
@@ -101,6 +109,11 @@ func ParsePlaywrightScript(content string, filename string) ([]ParsedSuite, erro
 			// Compute source line number from the test name in content
 			tc.SourceLine = findTestLineNumber(content, tc.Name)
 		}
+	}
+
+	// Detect test data for each suite
+	for si := range suites {
+		suites[si].DetectedData = DetectTestData(&suites[si], &fileCtx, content)
 	}
 
 	return suites, nil
@@ -519,6 +532,16 @@ func parseStepsFromBodyWithFileCtx(body string, fileCtx *parseContext) []models.
 				ctx.helpers[k] = v
 			}
 		}
+		// Inherit API base URL and default headers from file scope
+		if ctx.apiBaseURL == "" {
+			ctx.apiBaseURL = fileCtx.apiBaseURL
+		}
+		if len(ctx.defaultHeaders) == 0 && len(fileCtx.defaultHeaders) > 0 {
+			ctx.defaultHeaders = make(map[string]string)
+			for k, v := range fileCtx.defaultHeaders {
+				ctx.defaultHeaders[k] = v
+			}
+		}
 	}
 	var steps []models.TestStep
 	stepNum := 1
@@ -540,11 +563,42 @@ func parseStepsFromBodyWithFileCtx(body string, fileCtx *parseContext) []models.
 // buildParseContext scans the body for variable declarations, const arrays, and const values.
 func buildParseContext(body string) parseContext {
 	ctx := parseContext{
-		locators: make(map[string]locatorInfo),
-		arrays:   make(map[string][]string),
-		consts:   make(map[string]string),
-		apiVars:  make(map[string]apiVarInfo),
-		helpers:  make(map[string]string),
+		locators:       make(map[string]locatorInfo),
+		arrays:         make(map[string][]string),
+		consts:         make(map[string]string),
+		apiVars:        make(map[string]apiVarInfo),
+		helpers:        make(map[string]string),
+		defaultHeaders: make(map[string]string),
+	}
+
+	// Extract test.use({ baseURL: '...' }) and extraHTTPHeaders from file scope
+	testUseRe := regexp.MustCompile(`test\.use\s*\(\s*\{`)
+	if m := testUseRe.FindStringIndex(body); m != nil {
+		bracePos := m[1] - 1
+		endBrace := findMatchingBrace(body, bracePos)
+		if endBrace > 0 {
+			useBlock := body[bracePos : endBrace+1]
+			// Extract baseURL
+			baseURLRe := regexp.MustCompile(`baseURL\s*:\s*['"]([^'"]+)['"]`)
+			if bm := baseURLRe.FindStringSubmatch(useBlock); bm != nil {
+				ctx.apiBaseURL = bm[1]
+			}
+			// Extract extraHTTPHeaders
+			headersIdx := strings.Index(useBlock, "extraHTTPHeaders")
+			if headersIdx >= 0 {
+				hdrBrace := strings.Index(useBlock[headersIdx:], "{")
+				if hdrBrace >= 0 {
+					hdrStart := headersIdx + hdrBrace
+					hdrEnd := findMatchingBrace(useBlock, hdrStart)
+					if hdrEnd > 0 {
+						hdrBlock := useBlock[hdrStart : hdrEnd+1]
+						for k, v := range parseHeaderBlock(hdrBlock) {
+							ctx.defaultHeaders[k] = v
+						}
+					}
+				}
+			}
+		}
 	}
 
 	// Extract helper function declarations: async function name(...) { ... }
@@ -945,6 +999,19 @@ func matchAPIRequest(line string, ctx *parseContext) *models.TestStep {
 		if resolved != "" {
 			url = resolved
 		}
+		// Resolve ${VAR} template literal expressions using known constants
+		templateRe := regexp.MustCompile(`\$\{(\w+)\}`)
+		url = templateRe.ReplaceAllStringFunc(url, func(match string) string {
+			varN := match[2 : len(match)-1] // strip ${ and }
+			if val, ok := ctx.consts[varN]; ok {
+				return val
+			}
+			return match // leave unresolved vars as-is
+		})
+		// Prepend API base URL to relative paths
+		if strings.HasPrefix(url, "/") && ctx.apiBaseURL != "" {
+			url = strings.TrimRight(ctx.apiBaseURL, "/") + url
+		}
 	}
 
 	// Extract request body from { data: {...} } if present
@@ -969,6 +1036,30 @@ func matchAPIRequest(line string, ctx *parseContext) *models.TestStep {
 		}
 	}
 
+	// Extract headers from { headers: {...} } if present
+	headers := make(map[string]interface{})
+	headersIdx := strings.Index(line, "headers:")
+	if headersIdx >= 0 {
+		braceStart := strings.Index(line[headersIdx:], "{")
+		if braceStart >= 0 {
+			braceStart += headersIdx
+			depth := 1
+			end := braceStart + 1
+			for end < len(line) && depth > 0 {
+				if line[end] == '{' {
+					depth++
+				} else if line[end] == '}' {
+					depth--
+				}
+				end++
+			}
+			headersStr := strings.TrimSpace(line[braceStart:end])
+			for k, v := range parseHeaderBlock(headersStr) {
+				headers[k] = v
+			}
+		}
+	}
+
 	// Track the response variable for later assertion matching
 	if varName != "" && ctx != nil {
 		ctx.apiVars[varName] = apiVarInfo{method: method, url: url}
@@ -988,6 +1079,22 @@ func matchAPIRequest(line string, ctx *parseContext) *models.TestStep {
 	}
 	if body != "" {
 		step.Value = body
+	}
+	if len(headers) > 0 || (ctx != nil && len(ctx.defaultHeaders) > 0) {
+		merged := make(map[string]interface{})
+		// Start with default headers from test.use({ extraHTTPHeaders })
+		if ctx != nil {
+			for k, v := range ctx.defaultHeaders {
+				merged[k] = v
+			}
+		}
+		// Per-request headers override defaults
+		for k, v := range headers {
+			merged[k] = v
+		}
+		step.Metadata = map[string]interface{}{
+			"headers": merged,
+		}
 	}
 	return step
 }
@@ -1097,12 +1204,42 @@ func matchAssertWithContext(line string, ctx *parseContext) *models.TestStep {
 
 	return &models.TestStep{
 		Type:         "assert",
-		Action:       "assert",
+		Action:       assertActionFromMethod(assertion),
 		Description:  desc,
 		Selector:     loc.selector,
 		SelectorType: loc.selectorType,
 		Target:       loc.value,
 		Value:        value,
+	}
+}
+
+// assertActionFromMethod maps a Playwright assertion method name to a specific action type.
+func assertActionFromMethod(assertion string) string {
+	switch assertion {
+	case "toContainText":
+		return "assert_contains"
+	case "toHaveText":
+		return "assert_text"
+	case "toBeVisible":
+		return "assert_visible"
+	case "toBeHidden":
+		return "assert_hidden"
+	case "toHaveCount":
+		return "assert_count"
+	case "toBeEmpty":
+		return "assert_empty"
+	case "toHaveValue":
+		return "assert_value"
+	case "toBeChecked":
+		return "assert_checked"
+	case "toBeEnabled":
+		return "assert_enabled"
+	case "toBeDisabled":
+		return "assert_disabled"
+	case "toBeTruthy", "toBeFalsy", "toBe", "toEqual":
+		return "assert"
+	default:
+		return "assert"
 	}
 }
 
@@ -1711,7 +1848,7 @@ func matchAssert(line string) *models.TestStep {
 				}
 				return &models.TestStep{
 					Type:         "assert",
-					Action:       "assert",
+					Action:       assertActionFromMethod(assertion),
 					Description:  desc,
 					Selector:     selector,
 					SelectorType: guessSelectorType(selector),
@@ -1738,7 +1875,7 @@ func matchAssert(line string) *models.TestStep {
 		}
 		return &models.TestStep{
 			Type:        "assert",
-			Action:      "assert",
+			Action:      assertActionFromMethod(assertion),
 			Description: desc,
 			Value:       value,
 		}
@@ -1968,6 +2105,51 @@ func findArrowBodyBrace(s string, from int) int {
 	}
 	// Fallback: if no arrow found, try function() { pattern
 	return findOpeningBrace(s, from)
+}
+
+// parseHeaderBlock extracts key-value pairs from a JS object block containing headers.
+// It handles quoted strings, template literals, process.env references, and concatenations.
+func parseHeaderBlock(block string) map[string]string {
+	result := make(map[string]string)
+
+	// Match standard quoted values: 'key': 'value' or "key": "value"
+	quotedRe := regexp.MustCompile(`['"]?([\w][\w-]*)['"]?\s*:\s*['"]([^'"]+)['"]`)
+	for _, m := range quotedRe.FindAllStringSubmatch(block, -1) {
+		result[m[1]] = m[2]
+	}
+
+	// Match template literal values: 'key': `value ${expr}`
+	templateRe := regexp.MustCompile("(?i)['\"]?([\\w][\\w-]*)['\"]?\\s*:\\s*`([^`]+)`")
+	for _, m := range templateRe.FindAllStringSubmatch(block, -1) {
+		key := m[1]
+		if _, exists := result[key]; !exists {
+			// Convert ${process.env.X} to ${X} for template variable system
+			val := m[2]
+			envInTemplate := regexp.MustCompile(`\$\{process\.env\.(\w+)\}`)
+			val = envInTemplate.ReplaceAllString(val, "${$1}")
+			result[key] = val
+		}
+	}
+
+	// Match process.env references: 'key': process.env.VAR
+	envRe := regexp.MustCompile(`['"]?([\w][\w-]*)['"]?\s*:\s*process\.env\.(\w+)`)
+	for _, m := range envRe.FindAllStringSubmatch(block, -1) {
+		key := m[1]
+		if _, exists := result[key]; !exists {
+			result[key] = "${" + m[2] + "}"
+		}
+	}
+
+	// Match concatenation: 'key': 'prefix ' + process.env.VAR
+	concatRe := regexp.MustCompile(`['"]?([\w][\w-]*)['"]?\s*:\s*['"]([^'"]*)['"]\s*\+\s*process\.env\.(\w+)`)
+	for _, m := range concatRe.FindAllStringSubmatch(block, -1) {
+		key := m[1]
+		if _, exists := result[key]; !exists {
+			result[key] = m[2] + "${" + m[3] + "}"
+		}
+	}
+
+	return result
 }
 
 func findMatchingBrace(s string, openPos int) int {

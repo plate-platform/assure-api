@@ -11,6 +11,7 @@ type Manager struct {
 	DB          *database.SupabaseClient
 	AI          *AIService
 	Browserbase *BrowserbaseService
+	APIRunner   *APIRunnerService
 	Recorder    *RecorderService
 	Exporter    *ExporterService
 	RobustClick *RobustClickService
@@ -41,6 +42,9 @@ func NewManager(cfg *config.Config) *Manager {
 	if m.Browserbase != nil && m.AI != nil {
 		m.Recorder = NewRecorderService(m.Browserbase, m.AI, m.DB)
 	}
+
+	// Initialize API Runner service (no dependencies needed - uses plain HTTP)
+	m.APIRunner = NewAPIRunnerService()
 
 	// Initialize Exporter service
 	m.Exporter = NewExporterService()

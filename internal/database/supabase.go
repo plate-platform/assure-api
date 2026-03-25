@@ -61,6 +61,32 @@ func (c *SupabaseClient) makeRequest(method, endpoint string, body interface{}) 
 	return c.httpClient.Do(req)
 }
 
+// makeUpsertRequest is like makeRequest but adds Prefer: resolution=merge-duplicates
+// so that PostgREST performs an upsert instead of a plain INSERT on conflict.
+func (c *SupabaseClient) makeUpsertRequest(endpoint string, body interface{}) (*http.Response, error) {
+	var reqBody io.Reader
+	if body != nil {
+		jsonData, err := json.Marshal(body)
+		if err != nil {
+			return nil, fmt.Errorf("failed to marshal request body: %w", err)
+		}
+		reqBody = bytes.NewBuffer(jsonData)
+	}
+
+	url := fmt.Sprintf("%s/%s", c.baseURL, endpoint)
+	req, err := http.NewRequest("POST", url, reqBody)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create request: %w", err)
+	}
+
+	req.Header.Set("apikey", c.apiKey)
+	req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Prefer", "resolution=merge-duplicates,return=representation")
+
+	return c.httpClient.Do(req)
+}
+
 // makeDeleteRequest is like makeRequest but omits Prefer: return=representation
 // to avoid timeout errors when deleting rows with large JSONB columns
 func (c *SupabaseClient) makeDeleteRequest(endpoint string) (*http.Response, error) {
@@ -529,8 +555,9 @@ func (c *SupabaseClient) CreateTestCase(testCase *models.TestCase) error {
 	if len(testCase.Steps) > 0 {
 		payload["steps"] = testCase.Steps
 	}
-	// Note: tags, test_type, source_file, source_line require DB migration.
-	// They are returned in the import API response but not persisted yet.
+	// Note: test_type, source_file, source_line require DB migration (002_add_test_type_columns.sql).
+	// They are set on the model and returned in the import API response but not persisted
+	// until the migration is applied to avoid PGRST204 errors.
 
 	resp, err := c.makeRequest("POST", "test_cases", payload)
 	if err != nil {

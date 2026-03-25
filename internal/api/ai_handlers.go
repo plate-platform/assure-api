@@ -720,6 +720,61 @@ func (s *Server) StartRecording(ctx context.Context, input *StartRecordingInput)
 	return output, nil
 }
 
+// StartRecordingOnSessionInput starts recording on an existing browser session
+type StartRecordingOnSessionInput struct {
+	SessionID string `path:"sessionId" doc:"Existing browser session ID to record on"`
+	Body      struct {
+		ProjectID string `json:"project_id,omitempty" doc:"Project ID to associate recording with"`
+	}
+}
+
+type StartRecordingOnSessionOutput struct {
+	Body struct {
+		SessionID string `json:"session_id"`
+	}
+}
+
+func (s *Server) StartRecordingOnSession(ctx context.Context, input *StartRecordingOnSessionInput) (*StartRecordingOnSessionOutput, error) {
+	if s.services.Recorder == nil {
+		return nil, fmt.Errorf("recorder service not configured")
+	}
+
+	err := s.services.Recorder.StartRecordingOnSession(ctx, input.SessionID, input.Body.ProjectID)
+	if err != nil {
+		return nil, err
+	}
+
+	output := &StartRecordingOnSessionOutput{}
+	output.Body.SessionID = input.SessionID
+	return output, nil
+}
+
+// StopRecordingOnSessionInput stops recording but keeps the browser session alive
+type StopRecordingOnSessionInput struct {
+	SessionID string `path:"sessionId" doc:"Recording session ID"`
+}
+
+type StopRecordingOnSessionOutput struct {
+	Body struct {
+		Steps []models.TestStep `json:"steps"`
+	}
+}
+
+func (s *Server) StopRecordingOnSession(ctx context.Context, input *StopRecordingOnSessionInput) (*StopRecordingOnSessionOutput, error) {
+	if s.services.Recorder == nil {
+		return nil, fmt.Errorf("recorder service not configured")
+	}
+
+	steps, err := s.services.Recorder.StopRecordingOnly(input.SessionID)
+	if err != nil {
+		return nil, err
+	}
+
+	output := &StopRecordingOnSessionOutput{}
+	output.Body.Steps = steps
+	return output, nil
+}
+
 type StopRecordingInput struct {
 	SessionID string `path:"sessionId" doc:"Recording session ID"`
 }

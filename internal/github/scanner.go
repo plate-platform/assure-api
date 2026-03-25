@@ -8,22 +8,26 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/plate-platform/assure-api/internal/models"
 	"github.com/plate-platform/assure-api/internal/parser"
 )
 
 // ScanResult represents the result of scanning a GitHub repository
 type ScanResult struct {
-	RepoName        string               `json:"repo_name"`
-	RepoURL         string               `json:"repo_url"`
-	BaseURL         string               `json:"base_url"`
-	Framework       string               `json:"framework"`
-	Language        string               `json:"language"`
-	ConfigFound     bool                 `json:"config_found"`
-	TestDir         string               `json:"test_dir"`
-	TestIdAttribute string               `json:"test_id_attribute"` // Custom testIdAttribute from config (default: data-testid)
-	TestFiles       []ScannedFile        `json:"test_files"`
-	ParsedSuites    []parser.ParsedSuite `json:"-"`
-	Errors          []string             `json:"errors,omitempty"`
+	RepoName        string                          `json:"repo_name"`
+	RepoURL         string                          `json:"repo_url"`
+	BaseURL         string                          `json:"base_url"`
+	Framework       string                          `json:"framework"`
+	Language        string                          `json:"language"`
+	ConfigFound     bool                            `json:"config_found"`
+	TestDir         string                          `json:"test_dir"`
+	TestIdAttribute string                          `json:"test_id_attribute"` // Custom testIdAttribute from config (default: data-testid)
+	ConfigEnvVars   []string                        `json:"-"`                 // process.env.* references found in config
+	TestFiles       []ScannedFile                   `json:"test_files"`
+	ParsedSuites    []parser.ParsedSuite            `json:"-"`
+	ASTResults      []*parser.ASTParseResult        `json:"-"` // AST parse results per file
+	DetectedData    *models.TestDataDetectionResult `json:"detected_data,omitempty"`
+	Errors          []string                        `json:"errors,omitempty"`
 }
 
 // ScannedFile represents a test file found in the repository
@@ -138,6 +142,22 @@ func ScanRepo(repoDir string) (*ScanResult, error) {
 			continue
 		}
 
+		// Run AST parser for enriched variable/dynamic pattern extraction
+		astResult, astErr := parser.RunASTParser(string(content), filename)
+		if astErr != nil {
+			// AST parser is optional — log error but don't fail
+			fmt.Printf("AST parser warning for %s: %v\n", relPath, astErr)
+		}
+
+		// If AST parser produced suites and the regex parser didn't, use AST suites
+		if len(suites) == 0 && astResult != nil && len(astResult.Suites) > 0 {
+			suites = parser.ConvertASTToSuites(astResult)
+		}
+
+		if astResult != nil {
+			result.ASTResults = append(result.ASTResults, astResult)
+		}
+
 		// Set the relative path as source file for all suites and test cases
 		for si := range suites {
 			suites[si].SourceFile = relPath
@@ -174,7 +194,16 @@ func ScanRepo(repoDir string) (*ScanResult, error) {
 		result.ParsedSuites = append(result.ParsedSuites, suites...)
 	}
 
-	// 5. Detect language from file extensions
+	// 5. Aggregate detected test data across all parsed suites
+	if len(result.ParsedSuites) > 0 {
+		var allSuiteData [][]models.DetectedTestData
+		for _, ps := range result.ParsedSuites {
+			allSuiteData = append(allSuiteData, ps.DetectedData)
+		}
+		result.DetectedData = parser.AggregateTestData(allSuiteData, result.ParsedSuites)
+	}
+
+	// 6. Detect language from file extensions
 	if len(testFiles) > 0 {
 		tsCount, jsCount := 0, 0
 		for _, tf := range testFiles {
@@ -227,6 +256,21 @@ func parsePlaywrightConfig(content string, repoDir string, result *ScanResult) {
 	testDirRe := regexp.MustCompile(`testDir\s*:\s*['"]([^'"]+)['"]`)
 	if m := testDirRe.FindStringSubmatch(content); m != nil {
 		result.TestDir = m[1]
+	}
+
+	// Extract all process.env.* references from config as needing configuration
+	envRe := regexp.MustCompile(`process\.env\.(\w+)`)
+	seen := make(map[string]bool)
+	for _, m := range envRe.FindAllStringSubmatch(content, -1) {
+		name := m[1]
+		// Skip common Node.js built-ins
+		if name == "NODE_ENV" || name == "CI" || name == "HOME" || name == "PATH" {
+			continue
+		}
+		if !seen[name] {
+			seen[name] = true
+			result.ConfigEnvVars = append(result.ConfigEnvVars, name)
+		}
 	}
 }
 

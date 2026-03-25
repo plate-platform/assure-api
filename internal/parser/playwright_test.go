@@ -2,6 +2,8 @@ package parser
 
 import (
 	"testing"
+
+	"github.com/plate-platform/assure-api/internal/models"
 )
 
 func TestParseSimpleTest(t *testing.T) {
@@ -818,4 +820,149 @@ func stringContains(s, sub string) bool {
 		}
 	}
 	return false
+}
+
+func TestAssertActionTypes(t *testing.T) {
+	content := `
+import { test, expect } from '@playwright/test';
+
+test('assert types', async ({ page }) => {
+  await page.goto('https://example.com');
+  const count = page.locator('[data-testid="todo-count"]');
+  await expect(count).toContainText('3');
+  await expect(count).toHaveText('3 items left');
+  await expect(count).toBeVisible();
+  await expect(count).toBeHidden();
+  await expect(count).toHaveCount(3);
+  await expect(count).toBeEmpty();
+});
+`
+	suites, err := ParsePlaywrightScript(content, "asserts.spec.ts")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(suites) != 1 || len(suites[0].TestCases) != 1 {
+		t.Fatalf("expected 1 suite with 1 test case")
+	}
+	tc := suites[0].TestCases[0]
+
+	// Map step descriptions to expected actions
+	expected := map[string]string{
+		"assert_contains": "toContainText",
+		"assert_text":     "toHaveText",
+		"assert_visible":  "toBeVisible",
+		"assert_hidden":   "toBeHidden",
+		"assert_count":    "toHaveCount",
+		"assert_empty":    "toBeEmpty",
+	}
+
+	found := make(map[string]bool)
+	for _, step := range tc.Steps {
+		if step.Type == "assert" {
+			found[step.Action] = true
+		}
+	}
+
+	for action, method := range expected {
+		if !found[action] {
+			t.Errorf("expected action %q for Playwright method %s, but not found in steps", action, method)
+		}
+	}
+}
+
+func TestAssertActionFromMethod(t *testing.T) {
+	tests := []struct {
+		method string
+		want   string
+	}{
+		{"toContainText", "assert_contains"},
+		{"toHaveText", "assert_text"},
+		{"toBeVisible", "assert_visible"},
+		{"toBeHidden", "assert_hidden"},
+		{"toHaveCount", "assert_count"},
+		{"toBeEmpty", "assert_empty"},
+		{"toHaveValue", "assert_value"},
+		{"toBeChecked", "assert_checked"},
+		{"toBeEnabled", "assert_enabled"},
+		{"toBeDisabled", "assert_disabled"},
+		{"toBeTruthy", "assert"},
+		{"unknownMethod", "assert"},
+	}
+	for _, tt := range tests {
+		got := assertActionFromMethod(tt.method)
+		if got != tt.want {
+			t.Errorf("assertActionFromMethod(%q) = %q, want %q", tt.method, got, tt.want)
+		}
+	}
+}
+
+func TestAPITemplateLiteralResolution(t *testing.T) {
+	content := "import { test, expect } from '@playwright/test';\n\nconst REPO = 'test-repo-1';\nconst USER = 'octocat';\n\ntest.use({\n    baseURL: 'https://api.github.com',\n    extraHTTPHeaders: {\n      'Accept': 'application/vnd.github.v3+json',\n      'Authorization': 'token abc123'\n    },\n});\n\ntest('should create a bug report', async ({ request }) => {\n  const newIssue = await request.post(`/repos/${USER}/${REPO}/issues`, {\n    data: {\n      title: '[Bug] report 1',\n      body: 'Bug description'\n    }\n  });\n  expect(newIssue.ok()).toBeTruthy();\n\n  const issues = await request.get(`/repos/${USER}/${REPO}/issues`);\n  expect(issues.ok()).toBeTruthy();\n});\n"
+	suites, err := ParsePlaywrightScript(content, "github-api.spec.ts")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(suites) != 1 {
+		t.Fatalf("expected 1 suite, got %d", len(suites))
+	}
+
+	// Suite should have the API base URL
+	if suites[0].BaseURL != "https://api.github.com" {
+		t.Errorf("expected suite BaseURL 'https://api.github.com', got '%s'", suites[0].BaseURL)
+	}
+
+	tc := suites[0].TestCases[0]
+	if tc.TestType != "api" {
+		t.Errorf("expected test_type='api', got '%s'", tc.TestType)
+	}
+
+	// Step 1: API POST - should have fully resolved URL
+	expectedURL := "https://api.github.com/repos/octocat/test-repo-1/issues"
+	if tc.Steps[0].URL != expectedURL {
+		t.Errorf("step 1 URL: expected '%s', got '%s'", expectedURL, tc.Steps[0].URL)
+	}
+	if tc.Steps[0].Action != "api_post" {
+		t.Errorf("step 1 action: expected 'api_post', got '%s'", tc.Steps[0].Action)
+	}
+
+	// Check that default headers from test.use are merged into API steps
+	if tc.Steps[0].Metadata != nil {
+		if hdrs, ok := tc.Steps[0].Metadata["headers"].(map[string]interface{}); ok {
+			if hdrs["Accept"] != "application/vnd.github.v3+json" {
+				t.Errorf("expected Accept header, got %v", hdrs["Accept"])
+			}
+		} else {
+			t.Error("expected headers in step metadata")
+		}
+	} else {
+		t.Error("expected metadata with headers on API step")
+	}
+
+	// Check GET step also resolved
+	var getStep *models.TestStep
+	for i := range tc.Steps {
+		if tc.Steps[i].Action == "api_get" {
+			getStep = &tc.Steps[i]
+			break
+		}
+	}
+	if getStep == nil {
+		t.Fatal("expected an api_get step")
+	}
+	if getStep.URL != expectedURL {
+		t.Errorf("GET step URL: expected '%s', got '%s'", expectedURL, getStep.URL)
+	}
+}
+
+func TestAPIBaseURLFromTestUse(t *testing.T) {
+	content := "import { test, expect } from '@playwright/test';\n\ntest.use({\n    baseURL: 'https://jsonplaceholder.typicode.com',\n});\n\ntest('fetch posts', async ({ request }) => {\n  const response = await request.get('/posts');\n  expect(response.ok()).toBeTruthy();\n});\n"
+	suites, err := ParsePlaywrightScript(content, "api-simple.spec.ts")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	tc := suites[0].TestCases[0]
+
+	if tc.Steps[0].URL != "https://jsonplaceholder.typicode.com/posts" {
+		t.Errorf("expected resolved URL, got '%s'", tc.Steps[0].URL)
+	}
 }

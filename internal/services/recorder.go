@@ -108,6 +108,103 @@ func (r *RecorderService) StartRecording(ctx context.Context, projectID, url str
 	return session.ID, session.LiveViewURL, nil
 }
 
+// StartRecordingOnSession injects the recorder script into an existing browser session
+// (e.g. one already open from step-by-step replay) so the user can record from the
+// current page state without opening a new browser.
+func (r *RecorderService) StartRecordingOnSession(ctx context.Context, sessionID, projectID string) error {
+	session, found := r.browserbase.GetSession(sessionID)
+	if !found || session == nil || session.ChromeCtx == nil {
+		return fmt.Errorf("browser session not found or not available: %s", sessionID)
+	}
+
+	// Inject the recorder script so it persists across navigations
+	if err := chromedp.Run(session.ChromeCtx, chromedp.ActionFunc(func(ctx context.Context) error {
+		_, err := page.AddScriptToEvaluateOnNewDocument(JS_RECORDER_INIT).Do(ctx)
+		return err
+	})); err != nil {
+		return fmt.Errorf("failed to inject recorder script: %w", err)
+	}
+
+	// Also evaluate on the current page immediately
+	chromedp.Run(session.ChromeCtx, chromedp.Evaluate(JS_RECORDER_INIT, nil))
+
+	// Get current page URL
+	var currentURL string
+	_ = chromedp.Run(session.ChromeCtx, chromedp.Evaluate(`window.location.href`, &currentURL))
+
+	recording := &RecordingSession{
+		SessionID:   sessionID,
+		ProjectID:   projectID,
+		URL:         currentURL,
+		Events:      []RecordedEvent{},
+		EventChan:   make(chan RecordedEvent, 100),
+		StartedAt:   time.Now(),
+		StopChan:    make(chan struct{}),
+	}
+
+	r.mu.Lock()
+	r.recordings[sessionID] = recording
+	r.mu.Unlock()
+
+	fmt.Printf("✓ Recording started on existing session: %s (page: %s)\n", sessionID, currentURL)
+	return nil
+}
+
+// StopRecordingOnly stops the recording on a session but does NOT close the browser session.
+// Used when recording was started on an existing replay session that should remain open.
+func (r *RecorderService) StopRecordingOnly(sessionID string) ([]models.TestStep, error) {
+	r.mu.Lock()
+	recording, ok := r.recordings[sessionID]
+	if !ok {
+		r.mu.Unlock()
+		return nil, fmt.Errorf("recording session not found")
+	}
+	delete(r.recordings, sessionID)
+	r.mu.Unlock()
+
+	// Deactivate the recorder in the browser but keep session alive
+	session, found := r.browserbase.GetSession(sessionID)
+	if found && session != nil && session.ChromeCtx != nil {
+		chromedp.Run(session.ChromeCtx, chromedp.Evaluate(JS_RECORDER_STOP, nil))
+		// Final poll to capture any remaining actions
+		var raw string
+		if err := chromedp.Run(session.ChromeCtx, chromedp.Evaluate(JS_RECORDER_POLL, &raw)); err == nil {
+			var jsActions []struct {
+				Action      string `json:"action"`
+				Selector    string `json:"selector"`
+				Target      string `json:"target"`
+				Value       string `json:"value"`
+				Description string `json:"description"`
+				Timestamp   int64  `json:"timestamp"`
+			}
+			if json.Unmarshal([]byte(raw), &jsActions) == nil {
+				for _, a := range jsActions {
+					recording.Events = append(recording.Events, RecordedEvent{
+						Type:      a.Action,
+						Selector:  a.Selector,
+						Value:     a.Value,
+						URL:       a.Target,
+						Timestamp: time.UnixMilli(a.Timestamp),
+						Metadata:  map[string]interface{}{"description": a.Description, "target": a.Target},
+					})
+				}
+			}
+		}
+	}
+
+	select {
+	case <-recording.StopChan:
+	default:
+		close(recording.StopChan)
+	}
+
+	// NOTE: Do NOT stop the browser session — it belongs to the step-by-step replay
+
+	steps := r.eventsToSteps(recording.Events)
+	fmt.Printf("✓ Recording stopped (session kept alive): %s — %d steps captured\n", sessionID, len(steps))
+	return steps, nil
+}
+
 // PollRecordedActions evaluates JS_RECORDER_POLL in the browser to drain the
 // captured-actions queue and returns them as RecordedEvent structs.
 func (r *RecorderService) PollRecordedActions(sessionID string) ([]RecordedEvent, error) {

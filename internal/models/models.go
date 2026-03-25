@@ -262,3 +262,187 @@ type FeatureToggleConfig struct {
 	RobustClickEnabled      bool `json:"robust_click_enabled"`
 	DebugMode               bool `json:"debug_mode,omitempty"`
 }
+
+// === Variables & Environments ===
+
+// Environment represents a named execution environment (e.g., "dev", "staging", "prod")
+type Environment struct {
+	ID        string     `json:"id,omitempty"`
+	ProjectID string     `json:"project_id"`
+	Name      string     `json:"name"`
+	IsDefault bool       `json:"is_default"`
+	CreatedAt *time.Time `json:"created_at,omitempty"`
+	UpdatedAt *time.Time `json:"updated_at,omitempty"`
+}
+
+// Variable represents a configurable variable for test execution
+type Variable struct {
+	ID            string     `json:"id,omitempty"`
+	ProjectID     string     `json:"project_id"`
+	EnvironmentID string     `json:"environment_id,omitempty"` // empty = global
+	Name          string     `json:"name"`
+	Value         string     `json:"value,omitempty"`  // empty for secrets on read
+	VarType       string     `json:"var_type"`         // string, secret, url
+	Source        string     `json:"source,omitempty"` // manual, dotenv, import, github
+	Required      bool       `json:"required"`
+	Description   string     `json:"description,omitempty"`
+	CreatedAt     *time.Time `json:"created_at,omitempty"`
+	UpdatedAt     *time.Time `json:"updated_at,omitempty"`
+}
+
+// VariableDetection captures variables found during import
+type VariableDetection struct {
+	Name     string   `json:"name"`
+	Required bool     `json:"required"`
+	VarType  string   `json:"var_type"`         // string, secret, url
+	Source   string   `json:"source,omitempty"` // where it was found: template_literal, env_var, header
+	Default  string   `json:"default,omitempty"`
+	Example  string   `json:"example,omitempty"`
+	UsedBy   []string `json:"used_by,omitempty"` // test case names that reference this variable
+}
+
+// VariableValidationResult shows whether required variables are configured
+type VariableValidationResult struct {
+	Valid          bool                `json:"valid"`
+	MissingVars    []string            `json:"missing_vars,omitempty"`
+	ResolvedVars   map[string]string   `json:"resolved_vars,omitempty"`   // name -> value (secrets masked)
+	UnresolvedVars []VariableDetection `json:"unresolved_vars,omitempty"` // detailed info
+}
+
+// === Test Data Detection ===
+
+// DetectedTestData represents a piece of test data found during Playwright import.
+// The parser analyzes usage context to classify values as config, inputs, or assertions.
+type DetectedTestData struct {
+	Name       string   `json:"name"`            // Variable/field name (e.g., "email", "BASE_URL")
+	Value      string   `json:"value,omitempty"` // Detected value (e.g., "test@example.com")
+	Category   string   `json:"category"`        // runtime_config, test_input, ui_input, expected_output, constant
+	Usage      string   `json:"usage"`           // request_body, page_fill, assertion, env_var, header, base_url, constant_decl
+	Confidence string   `json:"confidence"`      // high, medium, low
+	Source     string   `json:"source"`          // inline_literal, const_declaration, env_reference, payload_field, helper_call
+	SourceFile string   `json:"source_file,omitempty"`
+	Resolved   bool     `json:"resolved"`             // Whether the value was fully resolved
+	Expression string   `json:"expression,omitempty"` // Original expression if unresolved (e.g., "process.env.API_KEY")
+	UsedIn     []string `json:"used_in,omitempty"`    // Test case names using this data
+}
+
+// TestDataSummary provides aggregate counts of detected test data.
+type TestDataSummary struct {
+	TotalItems     int `json:"total_items"`
+	RuntimeConfig  int `json:"runtime_config"`
+	TestInputs     int `json:"test_inputs"`
+	UIInputs       int `json:"ui_inputs"`
+	ExpectedValues int `json:"expected_values"`
+	Constants      int `json:"constants"`
+	Unresolved     int `json:"unresolved"`
+	HighConfidence int `json:"high_confidence"`
+	MedConfidence  int `json:"medium_confidence"`
+	LowConfidence  int `json:"low_confidence"`
+}
+
+// TestDataDetectionResult is the aggregate result from test data detection across all suites.
+type TestDataDetectionResult struct {
+	Items   []DetectedTestData `json:"items"`
+	Summary TestDataSummary    `json:"summary"`
+}
+
+// === Classified Variable Pipeline ===
+
+// DerivedHeader represents an auto-generated header that depends on a secret variable.
+// These are NOT exposed to the user as variables — they are resolved at runtime.
+type DerivedHeader struct {
+	Name      string `json:"name"`             // e.g. "Authorization"
+	Value     string `json:"value"`            // e.g. "Bearer ${API_TOKEN}"
+	Scheme    string `json:"scheme,omitempty"` // e.g. "Bearer", "Basic", "Token"
+	DependsOn string `json:"depends_on"`       // e.g. "API_TOKEN"
+}
+
+// ClassifiedTestData represents a test-data value detected in request bodies / page.fill / assertions.
+type ClassifiedTestData struct {
+	Name    string   `json:"name"`
+	Default string   `json:"default,omitempty"`
+	UsedIn  []string `json:"used_in,omitempty"`
+}
+
+// SecretAlias detects when two secrets likely refer to the same credential.
+type SecretAlias struct {
+	Name    string `json:"name"`     // The alias variable name (e.g. "API_TOKEN")
+	AliasOf string `json:"alias_of"` // The primary secret (e.g. "GITHUB_TOKEN")
+	Reason  string `json:"reason"`   // Why they are aliases (e.g. "both used in Authorization header")
+}
+
+// FrameworkConstruct represents a Playwright/test-framework expression
+// that is NOT user data but part of the framework API.
+type FrameworkConstruct struct {
+	Expression string `json:"expression"`
+	Kind       string `json:"kind"`    // matcher, locator, assertion
+	Context    string `json:"context"` // value, selector, assertion
+}
+
+// ReplayabilityDetail provides per-test status for the replayability summary.
+type ReplayabilityDetail struct {
+	TestName  string `json:"test_name"`
+	SuiteName string `json:"suite_name"`
+	Status    string `json:"status"` // replayable, needs_config, partial
+	Reason    string `json:"reason,omitempty"`
+}
+
+// ReplayabilityStatus is a high-level summary of how many tests can run as-is.
+type ReplayabilityStatus struct {
+	FullyReplayable int                   `json:"fully_replayable"`
+	NeedsConfig     int                   `json:"needs_config"`
+	PartialImport   int                   `json:"partial_import"`
+	Total           int                   `json:"total"`
+	Details         []ReplayabilityDetail `json:"details,omitempty"`
+}
+
+// ReplayabilitySuiteRef carries minimal suite info for replayability analysis.
+type ReplayabilitySuiteRef struct {
+	SuiteName string
+	Tests     []ReplayabilityTestRef
+}
+
+// ReplayabilityTestRef carries minimal test info for replayability analysis.
+type ReplayabilityTestRef struct {
+	Name          string
+	StepCount     int
+	UsedVars      []string
+	HasUnresolved bool
+}
+
+// AuthGuidance provides context-aware instructions for configuring a secret.
+type AuthGuidance struct {
+	VarName     string   `json:"var_name"`
+	Purpose     string   `json:"purpose"`      // e.g. "GitHub API requires authentication to create issues."
+	CreateURL   string   `json:"create_url"`   // e.g. "https://github.com/settings/tokens"
+	CreateSteps string   `json:"create_steps"` // e.g. "GitHub → Settings → Developer settings → Personal access tokens"
+	Scopes      []string `json:"scopes"`       // e.g. ["repo", "issues"]
+}
+
+// ClassifiedVariables is the output of the import variable classification pipeline.
+// It cleanly separates secrets, runtime variables, test data, and derived headers.
+type ClassifiedVariables struct {
+	Secrets             []VariableDetection  `json:"secrets"`
+	RuntimeVariables    []VariableDetection  `json:"runtime_variables"`
+	TestData            []ClassifiedTestData `json:"test_data"`
+	DerivedHeaders      []DerivedHeader      `json:"derived_headers"`
+	DynamicPatterns     []DynamicPattern     `json:"dynamic_patterns,omitempty"`
+	Unresolved          []UnresolvedExpr     `json:"unresolved,omitempty"`
+	SecretAliases       []SecretAlias        `json:"secret_aliases,omitempty"`
+	FrameworkConstructs []FrameworkConstruct `json:"framework_constructs,omitempty"`
+	AuthGuidance        []AuthGuidance       `json:"auth_guidance,omitempty"`
+}
+
+// DynamicPattern represents a detected runtime data generation pattern
+// (e.g., Date.now(), faker.internet.email(), uuid()) that should NOT be frozen at import time.
+type DynamicPattern struct {
+	Type       string `json:"type"`       // timestamp, uuid, faker, random, nanoid
+	Expression string `json:"expression"` // The original call expression
+	Strategy   string `json:"strategy"`   // How to handle at runtime: "generate", "parameterize", "freeze"
+}
+
+// UnresolvedExpr represents an expression the parser could not fully resolve.
+type UnresolvedExpr struct {
+	Expression string `json:"expression"`
+	Context    string `json:"context"` // "value", "object_reference", "spread_in_object"
+}

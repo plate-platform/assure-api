@@ -4,13 +4,18 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 
 	"github.com/plate-platform/assure-api/internal/github"
+	"github.com/plate-platform/assure-api/internal/importer"
 	"github.com/plate-platform/assure-api/internal/models"
 	"github.com/plate-platform/assure-api/internal/parser"
+	"github.com/plate-platform/assure-api/internal/services"
 )
+
+var templateVarRe = regexp.MustCompile(`\$\{(\w+)\}`)
 
 // === Test Project Handlers ===
 
@@ -352,8 +357,9 @@ func (s *Server) ExportTestSuite(ctx context.Context, input *ExportTestSuiteInpu
 type RunTestSuiteInput struct {
 	ID   string `path:"id" doc:"Test suite ID to run"`
 	Body struct {
-		Environment string `json:"environment,omitempty" doc:"Target environment for test execution"`
-		BrowserType string `json:"browser_type,omitempty" doc:"Browser type: 'local' for Chromium, 'cloud' for Browserbase"`
+		Environment   string `json:"environment,omitempty" doc:"Target environment for test execution"`
+		EnvironmentID string `json:"environment_id,omitempty" doc:"Variable environment ID for variable resolution"`
+		BrowserType   string `json:"browser_type,omitempty" doc:"Browser type: 'local' for Chromium, 'cloud' for Browserbase"`
 	}
 }
 
@@ -418,13 +424,35 @@ func (s *Server) RunTestSuite(ctx context.Context, input *RunTestSuiteInput) (*R
 
 	// If browserbase is configured, execute the tests
 	if s.services.Browserbase != nil {
+		// Fetch variables for this project + environment for runtime resolution
+		envID := input.Body.EnvironmentID
+		varsMap, _ := s.services.DB.GetVariablesMap(suite.ProjectID, envID)
+
 		// Execute each test case
 		passed := 0
 		failed := 0
 		browserType := input.Body.BrowserType
 
 		for _, tc := range testCases {
-			result, err := s.services.Browserbase.ExecuteTestCase(ctx, &tc, browserType, nil)
+			var result *services.TestCaseResult
+			var err error
+
+			// Resolve template variables (${VAR}) in test steps before execution
+			if len(varsMap) > 0 {
+				for si := range tc.Steps {
+					tc.Steps[si], _ = services.ResolveStepVariables(&tc.Steps[si], varsMap)
+				}
+			}
+
+			if services.IsAPITestCase(&tc) {
+				// API test: run via HTTP client, no browser needed
+				fmt.Printf("Running API test case: %s\n", tc.Name)
+				result, err = s.services.APIRunner.ExecuteTestCase(ctx, &tc, nil)
+			} else {
+				// UI test: run via browser
+				result, err = s.services.Browserbase.ExecuteTestCase(ctx, &tc, browserType, nil)
+			}
+
 			if err != nil {
 				fmt.Printf("Test case %s failed: %v\n", tc.ID, err)
 				failed++
@@ -662,6 +690,8 @@ type ExecuteTestCaseOutput struct {
 			Status    string `json:"status,omitempty"`
 			IsLocal   bool   `json:"is_local,omitempty"`
 		} `json:"browser_session,omitempty"`
+		// Pre-run validation: set when required variables are missing
+		Validation *models.VariableValidationResult `json:"validation,omitempty"`
 	}
 }
 
@@ -737,8 +767,72 @@ func (s *Server) ExecuteTestCase(ctx context.Context, input *ExecuteTestCaseInpu
 		}
 	}
 
-	// If browserbase is configured, execute the test
-	if s.services.Browserbase != nil {
+	// Resolve template variables (${VAR}) in test steps before execution
+	var varsMap map[string]string
+	if projectID != "" {
+		envName := input.Body.Environment
+		varsMap, _ = s.services.DB.GetVariablesMap(projectID, envName)
+		if len(varsMap) > 0 {
+			for si := range testCase.Steps {
+				testCase.Steps[si], _ = services.ResolveStepVariables(&testCase.Steps[si], varsMap)
+			}
+		}
+	}
+
+	// Pre-run validation: block execution if required auth/secret variables are missing
+	if services.IsAPITestCase(testCase) || testCase.TestType == "api" {
+		validation := services.ValidateTestCaseVariables(testCase, varsMap)
+		if !validation.Valid {
+			// Check if any missing vars are auth-related (secrets)
+			hasAuthMissing := false
+			for _, uv := range validation.UnresolvedVars {
+				if uv.VarType == "secret" {
+					hasAuthMissing = true
+					break
+				}
+			}
+			// Block execution and return validation result
+			msg := fmt.Sprintf("This test requires %d unconfigured variable(s) before it can run: %s",
+				len(validation.MissingVars), strings.Join(validation.MissingVars, ", "))
+			if hasAuthMissing {
+				msg = fmt.Sprintf("Authentication required: this API test needs %s configured before execution.",
+					strings.Join(validation.MissingVars, ", "))
+			}
+			fmt.Printf("Pre-run validation failed: %s\n", msg)
+
+			// Cancel the test run we created
+			now := time.Now()
+			testRun.Status = "blocked"
+			testRun.ErrorMessage = msg
+			testRun.CompletedAt = &now
+			_ = s.services.DB.UpdateTestRun(testRunID, testRun)
+
+			output := &ExecuteTestCaseOutput{}
+			output.Body.Status = "blocked"
+			output.Body.TotalSteps = totalSteps
+			output.Body.TestCaseID = testCase.ID
+			output.Body.TestCaseName = testCase.Name
+			output.Body.Validation = &validation
+			return output, nil
+		}
+	}
+
+	// Route API test cases to the headless API runner — no browser needed
+	if services.IsAPITestCase(testCase) || testCase.TestType == "api" {
+		fmt.Printf("API test case detected — running headlessly: %s\n", testCase.Name)
+		apiResult, apiErr := s.services.APIRunner.ExecuteTestCase(ctx, testCase, onStepComplete)
+		if apiErr != nil {
+			fmt.Printf("API test case execution failed: %v\n", apiErr)
+			failedSteps = totalSteps
+			status = "failed"
+		} else if apiResult != nil {
+			passedSteps = apiResult.PassedSteps
+			failedSteps = apiResult.FailedSteps
+			durationMs = apiResult.DurationMs
+			status = apiResult.Status
+		}
+	} else if s.services.Browserbase != nil {
+		// UI test: run via browser
 		browserType := input.Body.BrowserType
 		result, err := s.services.Browserbase.ExecuteTestCase(ctx, testCase, browserType, onStepComplete)
 		if err != nil {
@@ -809,13 +903,14 @@ type ReplayTestStepsInput struct {
 
 type ReplayTestStepsOutput struct {
 	Body struct {
-		Status      string                   `json:"status"`
-		TotalSteps  int                      `json:"total_steps"`
-		PassedSteps int                      `json:"passed_steps"`
-		FailedSteps int                      `json:"failed_steps"`
-		DurationMs  int64                    `json:"duration_ms"`
-		Steps       []map[string]interface{} `json:"steps"`
-		SessionID   string                   `json:"session_id,omitempty"`
+		Status      string                           `json:"status"`
+		TotalSteps  int                              `json:"total_steps"`
+		PassedSteps int                              `json:"passed_steps"`
+		FailedSteps int                              `json:"failed_steps"`
+		DurationMs  int64                            `json:"duration_ms"`
+		Steps       []map[string]interface{}         `json:"steps"`
+		SessionID   string                           `json:"session_id,omitempty"`
+		Validation  *models.VariableValidationResult `json:"validation,omitempty"`
 	}
 }
 
@@ -850,7 +945,9 @@ func (s *Server) ReplayTestSteps(ctx context.Context, input *ReplayTestStepsInpu
 	stepsToReplay := testCase.Steps[fromStep : toStep+1]
 
 	// Resolve relative URLs in navigate steps using the project's base_url
+	var projectID string
 	if suite, err := s.services.DB.GetTestSuite(testCase.SuiteID); err == nil {
+		projectID = suite.ProjectID
 		if project, err := s.services.DB.GetTestProject(suite.ProjectID); err == nil && project.BaseURL != "" {
 			for i := range stepsToReplay {
 				if (stepsToReplay[i].Type == "navigate" || stepsToReplay[i].Action == "navigate") && stepsToReplay[i].URL != "" && strings.HasPrefix(stepsToReplay[i].URL, "/") {
@@ -860,19 +957,69 @@ func (s *Server) ReplayTestSteps(ctx context.Context, input *ReplayTestStepsInpu
 		}
 	}
 
+	// For API test cases, check the FULL test case (not just the subset)
+	// so that individual assert_api steps are correctly routed to the API runner.
+	// Also, include all preceding steps from step 0 so assertions have response context.
+	isAPI := services.IsAPITestCase(testCase) || testCase.TestType == "api"
+
+	if isAPI && fromStep > 0 {
+		// Include preceding steps for response context chaining
+		fmt.Printf("API replay: expanding from_step %d→0 for context (target step %d)\n", fromStep, toStep)
+		stepsToReplay = testCase.Steps[0 : toStep+1]
+	}
+
+	// Resolve template variables for API steps
+	var varsMap map[string]string
+	if isAPI && projectID != "" {
+		varsMap, _ = s.services.DB.GetVariablesMap(projectID, "")
+		if len(varsMap) > 0 {
+			for i := range stepsToReplay {
+				stepsToReplay[i], _ = services.ResolveStepVariables(&stepsToReplay[i], varsMap)
+			}
+		}
+	}
+
+	// Pre-run validation: block execution if required variables are missing
+	if isAPI {
+		validation := services.ValidateTestCaseVariables(testCase, varsMap)
+		if !validation.Valid {
+			output := &ReplayTestStepsOutput{}
+			output.Body.Status = "blocked"
+			output.Body.TotalSteps = toStep - fromStep + 1
+			output.Body.Validation = &validation
+			return output, nil
+		}
+	}
+
 	// Create a temporary test case with just the subset of steps
 	replayCase := &models.TestCase{
 		ID:          testCase.ID,
 		SuiteID:     testCase.SuiteID,
 		Name:        testCase.Name + " (Replay)",
 		Description: testCase.Description,
+		TestType:    testCase.TestType,
 		Steps:       stepsToReplay,
 	}
 
 	output := &ReplayTestStepsOutput{}
 	var stepResults []map[string]interface{}
 
-	if s.services.Browserbase != nil {
+	// Route to API runner if this is an API test case
+	if isAPI {
+		onStepComplete := func(stepResult map[string]interface{}) {
+			stepResults = append(stepResults, stepResult)
+		}
+		result, execErr := s.services.APIRunner.ExecuteTestCase(ctx, replayCase, onStepComplete)
+		if execErr != nil {
+			output.Body.Status = "failed"
+			output.Body.FailedSteps = len(stepsToReplay)
+		} else if result != nil {
+			output.Body.Status = result.Status
+			output.Body.PassedSteps = result.PassedSteps
+			output.Body.FailedSteps = result.FailedSteps
+			output.Body.DurationMs = result.DurationMs
+		}
+	} else if s.services.Browserbase != nil {
 		browserType := input.Body.BrowserType
 		if browserType == "" {
 			browserType = "local"
@@ -918,10 +1065,39 @@ func (s *Server) ReplayTestSteps(ctx context.Context, input *ReplayTestStepsInpu
 		output.Body.PassedSteps = len(stepsToReplay)
 	}
 
-	output.Body.TotalSteps = len(stepsToReplay)
-	output.Body.Steps = stepResults
+	output.Body.TotalSteps = toStep - fromStep + 1
 
-	fmt.Printf("ReplayTestSteps completed: status=%s, steps=%d, session_id=%s\n", output.Body.Status, len(stepsToReplay), output.Body.SessionID)
+	// If we expanded the step range for API context, filter to only return the requested steps
+	if isAPI && fromStep > 0 && len(stepResults) > 0 {
+		// stepResults has entries for steps 0..toStep; we only want fromStep..toStep
+		var filtered []map[string]interface{}
+		for _, sr := range stepResults {
+			if sn, ok := sr["step_number"].(int); ok && sn >= fromStep+1 && sn <= toStep+1 {
+				filtered = append(filtered, sr)
+			}
+		}
+		output.Body.Steps = filtered
+		// Recount pass/fail for the target steps only
+		passed, failed := 0, 0
+		for _, sr := range filtered {
+			if s, _ := sr["status"].(string); s == "passed" {
+				passed++
+			} else if s == "failed" {
+				failed++
+			}
+		}
+		output.Body.PassedSteps = passed
+		output.Body.FailedSteps = failed
+		if failed > 0 {
+			output.Body.Status = "failed"
+		} else if passed > 0 {
+			output.Body.Status = "passed"
+		}
+	} else {
+		output.Body.Steps = stepResults
+	}
+
+	fmt.Printf("ReplayTestSteps completed: status=%s, steps=%d, session_id=%s\n", output.Body.Status, output.Body.TotalSteps, output.Body.SessionID)
 	return output, nil
 }
 
@@ -1208,19 +1384,26 @@ type ImportFromGitHubInput struct {
 
 type ImportFromGitHubOutput struct {
 	Body struct {
-		Project      models.TestProject  `json:"project"`
-		Suites       int                 `json:"suites"`
-		TestCases    int                 `json:"test_cases"`
-		Components   int                 `json:"components"`
-		APITests     int                 `json:"api_tests"`
-		Steps        int                 `json:"steps"`
-		Files        int                 `json:"files"`
-		Skipped      int                 `json:"skipped"`
-		Language     string              `json:"language"`
-		ConfigFound  bool                `json:"config_found"`
-		SuiteDetails []ImportedSuiteInfo `json:"suite_details"`
-		TagSummary   map[string]int      `json:"tag_summary"`
-		Errors       []string            `json:"errors,omitempty"`
+		Project             models.TestProject              `json:"project"`
+		Suites              int                             `json:"suites"`
+		TestCases           int                             `json:"test_cases"`
+		Components          int                             `json:"components"`
+		APITests            int                             `json:"api_tests"`
+		Steps               int                             `json:"steps"`
+		Files               int                             `json:"files"`
+		Skipped             int                             `json:"skipped"`
+		Language            string                          `json:"language"`
+		ConfigFound         bool                            `json:"config_found"`
+		SuiteDetails        []ImportedSuiteInfo             `json:"suite_details"`
+		TagSummary          map[string]int                  `json:"tag_summary"`
+		DetectedVariables   []models.VariableDetection      `json:"detected_variables,omitempty"`
+		ClassifiedVariables *models.ClassifiedVariables     `json:"classified_variables,omitempty"`
+		DetectedTestData    *models.TestDataDetectionResult `json:"detected_test_data,omitempty"`
+		ExecutionPlan       *importer.ExecutionPlan         `json:"execution_plan,omitempty"`
+		DependencyEdges     map[string][]string             `json:"dependency_edges,omitempty"`
+		Replayability       *models.ReplayabilityStatus     `json:"replayability,omitempty"`
+		Warnings            []string                        `json:"warnings,omitempty"`
+		Errors              []string                        `json:"errors,omitempty"`
 	}
 }
 
@@ -1235,13 +1418,16 @@ type ImportedSuiteInfo struct {
 
 // ImportedTestInfo carries per-test detail for the import result.
 type ImportedTestInfo struct {
-	Name       string   `json:"name"`
-	TestType   string   `json:"test_type"`
-	Tags       []string `json:"tags"`
-	StepCount  int      `json:"step_count"`
-	SourceFile string   `json:"source_file"`
-	SourceLine int      `json:"source_line"`
-	Priority   string   `json:"priority"`
+	Name              string   `json:"name"`
+	TestType          string   `json:"test_type"`
+	Tags              []string `json:"tags"`
+	StepCount         int      `json:"step_count"`
+	SourceFile        string   `json:"source_file"`
+	SourceLine        int      `json:"source_line"`
+	Priority          string   `json:"priority"`
+	Confidence        int      `json:"confidence,omitempty"`
+	UnresolvedHelpers []string `json:"unresolved_helpers,omitempty"`
+	ImportStatus      string   `json:"import_status,omitempty"`
 }
 
 func (s *Server) ImportFromGitHub(ctx context.Context, input *ImportFromGitHubInput) (*ImportFromGitHubOutput, error) {
@@ -1266,22 +1452,19 @@ func (s *Server) ImportFromGitHub(ctx context.Context, input *ImportFromGitHubIn
 	defer os.RemoveAll(repoDir)
 	fmt.Printf("Cloned repo to: %s\n", repoDir)
 
-	// 3. Scan the repository for Playwright test structure
-	scanResult, err := github.ScanRepo(repoDir)
+	// 3. Run the 8-stage import pipeline
+	pipelineResult, err := importer.RunImportPipeline(&importer.ImportConfig{
+		RepoDir:         repoDir,
+		Owner:           owner,
+		RepoName:        repoName,
+		RepoURL:         input.Body.RepoURL,
+		BaseURLOverride: input.Body.BaseURL,
+		ProjectName:     input.Body.ProjectName,
+		AIAPIKey:        s.config.AI.OpenAI.APIKey,
+		AIModel:         s.config.AI.OpenAI.Model,
+	})
 	if err != nil {
-		return nil, fmt.Errorf("failed to scan repository: %w", err)
-	}
-	scanResult.RepoName = repoName
-	scanResult.RepoURL = input.Body.RepoURL
-	fmt.Printf("Scan complete: %d files, %d suites, config=%v, baseURL=%s\n",
-		len(scanResult.TestFiles), len(scanResult.ParsedSuites), scanResult.ConfigFound, scanResult.BaseURL)
-
-	if len(scanResult.ParsedSuites) == 0 {
-		errMsg := "no Playwright test files found in repository"
-		if len(scanResult.Errors) > 0 {
-			errMsg = fmt.Sprintf("%s. Parse errors: %s", errMsg, scanResult.Errors[0])
-		}
-		return nil, fmt.Errorf("%s", errMsg)
+		return nil, fmt.Errorf("import pipeline failed: %w", err)
 	}
 
 	// 4. Determine project settings
@@ -1289,23 +1472,15 @@ func (s *Server) ImportFromGitHub(ctx context.Context, input *ImportFromGitHubIn
 	if projectName == "" {
 		projectName = repoName
 	}
-
-	baseURL := input.Body.BaseURL
-	if baseURL == "" {
-		baseURL = scanResult.BaseURL
-	}
-	// Infer baseURL from absolute goto URLs in test steps if not configured
-	if baseURL == "" {
-		baseURL = inferBaseURLFromSuites(scanResult.ParsedSuites)
-	}
+	baseURL := pipelineResult.FileIndex.BaseURL
 
 	// 5. Create the project
 	project := &models.TestProject{
 		Name:        projectName,
 		Description: fmt.Sprintf("Imported from GitHub: %s/%s", owner, repoName),
 		BaseURL:     baseURL,
-		Framework:   scanResult.Framework,
-		Language:    scanResult.Language,
+		Framework:   pipelineResult.FileIndex.Framework,
+		Language:    pipelineResult.FileIndex.Language,
 		Status:      "active",
 	}
 	if err := s.services.DB.CreateTestProject(project); err != nil {
@@ -1313,134 +1488,144 @@ func (s *Server) ImportFromGitHub(ctx context.Context, input *ImportFromGitHubIn
 	}
 	fmt.Printf("Created project: id=%s, name=%s\n", project.ID, project.Name)
 
-	// 6. Create suites and test cases
-	totalSuites := 0
-	totalCases := 0
-	totalComponents := 0
-	totalAPITests := 0
-	totalSteps := 0
-	var suiteDetails []ImportedSuiteInfo
-	tagSummary := make(map[string]int)
-
-	for _, ps := range scanResult.ParsedSuites {
+	// 6. Persist suites and test cases from pipeline workflows
+	var dbErrors []string
+	for _, wf := range pipelineResult.Workflows {
 		suite := &models.TestSuite{
 			ProjectID:   project.ID,
-			Name:        ps.Name,
+			Name:        wf.SuiteName,
 			Description: fmt.Sprintf("Imported from %s/%s", owner, repoName),
 			Status:      "active",
 		}
 		if err := s.services.DB.CreateTestSuite(suite); err != nil {
-			scanResult.Errors = append(scanResult.Errors, fmt.Sprintf("failed to create suite %s: %v", ps.Name, err))
+			dbErrors = append(dbErrors, fmt.Sprintf("failed to create suite %s: %v", wf.SuiteName, err))
 			continue
 		}
-		totalSuites++
 
-		suiteInfo := ImportedSuiteInfo{
-			Name:       ps.Name,
-			SourceFile: ps.SourceFile,
-			TestCount:  len(ps.TestCases),
-		}
-
-		for _, pt := range ps.TestCases {
-			// Resolve relative URLs in navigate steps using project base_url
-			for si := range pt.Steps {
-				if pt.Steps[si].Type == "navigate" && pt.Steps[si].URL != "" && strings.HasPrefix(pt.Steps[si].URL, "/") && baseURL != "" {
-					pt.Steps[si].URL = strings.TrimRight(baseURL, "/") + pt.Steps[si].URL
-					pt.Steps[si].Description = fmt.Sprintf("Navigate to %s", pt.Steps[si].URL)
-					pt.Steps[si].Target = pt.Steps[si].URL
-				}
-			}
+		for _, tw := range wf.Tests {
 			tc := &models.TestCase{
 				SuiteID:     suite.ID,
-				Name:        pt.Name,
-				Description: pt.Description,
-				Steps:       pt.Steps,
+				Name:        tw.Name,
+				Description: fmt.Sprintf("Imported from Playwright: %s", tw.Name),
+				Steps:       tw.Steps,
 				Status:      "draft",
-				Priority:    pt.Priority,
-				Tags:        pt.Tags,
-				TestType:    pt.TestType,
-				SourceFile:  pt.SourceFile,
-				SourceLine:  pt.SourceLine,
+				Priority:    tw.Priority,
+				Tags:        tw.Tags,
+				TestType:    tw.TestType,
+				SourceFile:  tw.SourceFile,
+				SourceLine:  tw.SourceLine,
 			}
 			if err := s.services.DB.CreateTestCase(tc); err != nil {
-				scanResult.Errors = append(scanResult.Errors, fmt.Sprintf("failed to create test %s: %v", pt.Name, err))
-				continue
-			}
-			totalCases++
-			if pt.TestType == "component" {
-				totalComponents++
-			} else if pt.TestType == "api" {
-				totalAPITests++
-			}
-			totalSteps += len(pt.Steps)
-			suiteInfo.StepCount += len(pt.Steps)
-
-			// Collect per-test detail
-			suiteInfo.Tests = append(suiteInfo.Tests, ImportedTestInfo{
-				Name:       pt.Name,
-				TestType:   pt.TestType,
-				Tags:       pt.Tags,
-				StepCount:  len(pt.Steps),
-				SourceFile: pt.SourceFile,
-				SourceLine: pt.SourceLine,
-				Priority:   pt.Priority,
-			})
-
-			// Aggregate tag counts
-			for _, tag := range pt.Tags {
-				tagSummary[tag]++
+				dbErrors = append(dbErrors, fmt.Sprintf("failed to create test %s: %v", tw.Name, err))
 			}
 		}
-
-		suiteDetails = append(suiteDetails, suiteInfo)
 	}
 
-	fmt.Printf("Import complete: %d suites, %d cases (%d components, %d api), %d steps, %d errors\n",
-		totalSuites, totalCases, totalComponents, totalAPITests, totalSteps, len(scanResult.Errors))
+	// 7. Auto-create variable records from classified data
+	allDetected := importer.FlattenVariables(pipelineResult.ClassifiedData)
+	for _, d := range allDetected {
+		v := &models.Variable{
+			ProjectID: project.ID,
+			Name:      d.Name,
+			VarType:   d.VarType,
+			Required:  d.Required,
+			Source:    "import",
+		}
+		if d.Default != "" {
+			v.Value = d.Default
+			v.Source = "github"
+		}
+		if err := s.services.DB.UpsertVariable(v); err != nil {
+			dbErrors = append(dbErrors, fmt.Sprintf("failed to create variable %s: %v", d.Name, err))
+		}
+	}
+
+	if len(allDetected) > 0 {
+		fmt.Printf("Classified %d variables (%d secrets, %d runtime, %d derived headers, %d test data)\n",
+			len(allDetected), len(pipelineResult.ClassifiedData.Secrets),
+			len(pipelineResult.ClassifiedData.RuntimeVariables),
+			len(pipelineResult.ClassifiedData.DerivedHeaders),
+			len(pipelineResult.ClassifiedData.TestData))
+	}
+
+	// 8. Compute replayability status
+	var replaySuiteRefs []models.ReplayabilitySuiteRef
+	for _, wf := range pipelineResult.Workflows {
+		suiteRef := models.ReplayabilitySuiteRef{SuiteName: wf.SuiteName}
+		for _, tw := range wf.Tests {
+			// Collect template vars used by this test
+			usedVars := make(map[string]bool)
+			for _, step := range tw.Steps {
+				for _, m := range templateVarRe.FindAllStringSubmatch(step.URL+step.Value+step.Target, -1) {
+					usedVars[m[1]] = true
+				}
+			}
+			var usedVarList []string
+			for v := range usedVars {
+				usedVarList = append(usedVarList, v)
+			}
+			suiteRef.Tests = append(suiteRef.Tests, models.ReplayabilityTestRef{
+				Name:      tw.Name,
+				StepCount: len(tw.Steps),
+				UsedVars:  usedVarList,
+			})
+		}
+		replaySuiteRefs = append(replaySuiteRefs, suiteRef)
+	}
+	unresolvedCount := 0
+	if pipelineResult.ClassifiedData != nil {
+		unresolvedCount = len(pipelineResult.ClassifiedData.Unresolved)
+	}
+	replayability := services.AnalyzeReplayability(replaySuiteRefs, allDetected, unresolvedCount)
+
+	// 9. Build response using pipeline results
+	var suiteDetails []ImportedSuiteInfo
+	for _, sd := range pipelineResult.SuiteDetails {
+		info := ImportedSuiteInfo{
+			Name:       sd.Name,
+			SourceFile: sd.SourceFile,
+			TestCount:  sd.TestCount,
+			StepCount:  sd.StepCount,
+		}
+		for _, td := range sd.Tests {
+			info.Tests = append(info.Tests, ImportedTestInfo{
+				Name:              td.Name,
+				TestType:          td.TestType,
+				Tags:              td.Tags,
+				StepCount:         td.StepCount,
+				SourceFile:        td.SourceFile,
+				SourceLine:        td.SourceLine,
+				Priority:          td.Priority,
+				Confidence:        td.Confidence,
+				UnresolvedHelpers: td.UnresolvedHelpers,
+				ImportStatus:      td.ImportStatus,
+			})
+		}
+		suiteDetails = append(suiteDetails, info)
+	}
 
 	result := &ImportFromGitHubOutput{}
 	result.Body.Project = *project
-	result.Body.Suites = totalSuites
-	result.Body.TestCases = totalCases
-	result.Body.Components = totalComponents
-	result.Body.APITests = totalAPITests
-	result.Body.Steps = totalSteps
-	result.Body.Files = len(scanResult.TestFiles)
-	result.Body.Skipped = len(scanResult.TestFiles) - totalSuites
-	result.Body.Language = scanResult.Language
-	result.Body.ConfigFound = scanResult.ConfigFound
+	result.Body.Suites = pipelineResult.Stats.Suites
+	result.Body.TestCases = pipelineResult.Stats.TestCases
+	result.Body.Components = 0
+	result.Body.APITests = pipelineResult.Stats.APITests
+	result.Body.Steps = pipelineResult.Stats.Steps
+	result.Body.Files = pipelineResult.Stats.Files
+	result.Body.Skipped = pipelineResult.Stats.Files - pipelineResult.Stats.Suites
+	result.Body.Language = pipelineResult.FileIndex.Language
+	result.Body.ConfigFound = pipelineResult.FileIndex.ConfigFound
 	result.Body.SuiteDetails = suiteDetails
-	result.Body.TagSummary = tagSummary
-	result.Body.Errors = scanResult.Errors
+	result.Body.TagSummary = pipelineResult.TagSummary
+	result.Body.DetectedVariables = allDetected
+	result.Body.ClassifiedVariables = pipelineResult.ClassifiedData
+	result.Body.DetectedTestData = pipelineResult.DetectedTestData
+	result.Body.ExecutionPlan = pipelineResult.ExecutionPlan
+	result.Body.DependencyEdges = pipelineResult.DependencyGraph.Edges
+	result.Body.Warnings = pipelineResult.Warnings
+	result.Body.Errors = append(pipelineResult.Errors, dbErrors...)
+	result.Body.Replayability = replayability
 	return result, nil
-}
-
-// inferBaseURLFromSuites extracts a base URL from absolute goto URLs found in test steps.
-func inferBaseURLFromSuites(suites []parser.ParsedSuite) string {
-	for _, s := range suites {
-		for _, tc := range s.TestCases {
-			for _, step := range tc.Steps {
-				if step.Type == "navigate" && step.URL != "" &&
-					(strings.HasPrefix(step.URL, "http://") || strings.HasPrefix(step.URL, "https://")) &&
-					!strings.Contains(step.URL, "localhost") {
-					// Extract scheme + host from the URL
-					u := step.URL
-					// Find the end of the host (after scheme://host)
-					after := strings.Index(u, "://")
-					if after < 0 {
-						continue
-					}
-					rest := u[after+3:]
-					slash := strings.Index(rest, "/")
-					if slash > 0 {
-						return u[:after+3+slash]
-					}
-					return u
-				}
-			}
-		}
-	}
-	return ""
 }
 
 // DeleteProjectTestRunsInput for clearing project test history

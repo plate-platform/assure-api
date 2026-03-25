@@ -806,4 +806,96 @@ func (s *Server) setupRoutes() {
 		Description: "Enable or disable a specific click strategy",
 		Tags:        []string{"Click Strategies"},
 	}, s.UpdateClickStrategy)
+
+	// === Environments ===
+	huma.Register(s.api, huma.Operation{
+		OperationID: "list-environments",
+		Method:      "GET",
+		Path:        "/api/v1/environments",
+		Summary:     "List Environments",
+		Description: "List all environments for a project",
+		Tags:        []string{"Variables"},
+	}, s.ListEnvironments)
+
+	huma.Register(s.api, huma.Operation{
+		OperationID: "create-environment",
+		Method:      "POST",
+		Path:        "/api/v1/environments",
+		Summary:     "Create Environment",
+		Description: "Create a new environment (e.g., dev, staging, prod)",
+		Tags:        []string{"Variables"},
+	}, s.CreateEnvironment)
+
+	huma.Register(s.api, huma.Operation{
+		OperationID: "delete-environment",
+		Method:      "DELETE",
+		Path:        "/api/v1/environments/{id}",
+		Summary:     "Delete Environment",
+		Description: "Delete an environment and its variables",
+		Tags:        []string{"Variables"},
+	}, s.DeleteEnvironment)
+
+	// === Variables ===
+	huma.Register(s.api, huma.Operation{
+		OperationID: "list-variables",
+		Method:      "GET",
+		Path:        "/api/v1/variables",
+		Summary:     "List Variables",
+		Description: "List all variables for a project, optionally filtered by environment",
+		Tags:        []string{"Variables"},
+	}, s.ListVariables)
+
+	huma.Register(s.api, huma.Operation{
+		OperationID: "create-variable",
+		Method:      "POST",
+		Path:        "/api/v1/variables",
+		Summary:     "Create Variable",
+		Description: "Create a new variable (global or environment-specific)",
+		Tags:        []string{"Variables"},
+	}, s.CreateVariable)
+
+	huma.Register(s.api, huma.Operation{
+		OperationID: "update-variable",
+		Method:      "PUT",
+		Path:        "/api/v1/variables/{id}",
+		Summary:     "Update Variable",
+		Description: "Update an existing variable value or metadata",
+		Tags:        []string{"Variables"},
+	}, s.UpdateVariable)
+
+	huma.Register(s.api, huma.Operation{
+		OperationID: "delete-variable",
+		Method:      "DELETE",
+		Path:        "/api/v1/variables/{id}",
+		Summary:     "Delete Variable",
+		Description: "Delete a variable",
+		Tags:        []string{"Variables"},
+	}, s.DeleteVariable)
+
+	huma.Register(s.api, huma.Operation{
+		OperationID: "bulk-set-variables",
+		Method:      "POST",
+		Path:        "/api/v1/variables/bulk",
+		Summary:     "Bulk Set Variables",
+		Description: "Set multiple variables at once (creates or updates)",
+		Tags:        []string{"Variables"},
+	}, s.BulkSetVariables)
+
+	huma.Register(s.api, huma.Operation{
+		OperationID: "validate-test-case-variables",
+		Method:      "GET",
+		Path:        "/api/v1/test-cases/{id}/variables/validate",
+		Summary:     "Validate Test Variables",
+		Description: "Check if all required variables are configured before running a test",
+		Tags:        []string{"Variables"},
+	}, s.ValidateTestCaseVariables)
+
+	huma.Register(s.api, huma.Operation{
+		OperationID: "detect-test-case-variables",
+		Method:      "GET",
+		Path:        "/api/v1/test-cases/{id}/variables/detect",
+		Summary:     "Detect Test Variables",
+		Description: "Scan a test case for ${VAR} template expressions and return detected variables",
+		Tags:        []string{"Variables"},
+	}, s.DetectTestCaseVariables)
 }

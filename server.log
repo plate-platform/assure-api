@@ -13,6 +13,7 @@
 [GIN-debug] GET    /openapi                  --> github.com/plate-platform/assure-api/internal/api.NewServer.func2 (4 handlers)
 [GIN-debug] GET    /api/v1/permissions       --> github.com/plate-platform/assure-api/internal/api.(*Server).setupRoutes.PermissionsHandler.func1 (4 handlers)
 [GIN-debug] GET    /api/v1/permissions/can   --> github.com/plate-platform/assure-api/internal/api.(*Server).setupRoutes.CanHandler.func2 (4 handlers)
+[GIN-debug] GET    /api/v1/test-runs/:id/events --> github.com/plate-platform/assure-api/internal/api.(*Server).handleSSE-fm (4 handlers)
 [GIN-debug] GET    /health                   --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
 [GIN-debug] GET    /api/v1/test-projects     --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
 [GIN-debug] POST   /api/v1/test-projects     --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
@@ -20,6 +21,8 @@
 [GIN-debug] PUT    /api/v1/test-projects/:id --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
 [GIN-debug] DELETE /api/v1/test-projects/:id --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
 [GIN-debug] DELETE /api/v1/test-projects/:id/runs --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
+[GIN-debug] POST   /api/v1/import/playwright --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
+[GIN-debug] POST   /api/v1/import/github     --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
 [GIN-debug] GET    /api/v1/test-suites       --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
 [GIN-debug] POST   /api/v1/test-suites       --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
 [GIN-debug] GET    /api/v1/test-suites/:id   --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
@@ -33,6 +36,7 @@
 [GIN-debug] PUT    /api/v1/test-cases/:id    --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
 [GIN-debug] DELETE /api/v1/test-cases/:id    --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
 [GIN-debug] POST   /api/v1/test-cases/:id/execute --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
+[GIN-debug] POST   /api/v1/test-cases/:id/replay-steps --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
 [GIN-debug] GET    /api/v1/test-scenarios    --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
 [GIN-debug] POST   /api/v1/test-scenarios    --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
 [GIN-debug] GET    /api/v1/test-scenarios/:id --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
@@ -49,9 +53,15 @@
 [GIN-debug] POST   /api/v1/execute-autonomous --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
 [GIN-debug] POST   /api/v1/recording/start   --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
 [GIN-debug] POST   /api/v1/recording/:sessionId/stop --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
+[GIN-debug] GET    /api/v1/recording/:sessionId/actions --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
+[GIN-debug] POST   /api/v1/recording/:sessionId/start --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
+[GIN-debug] POST   /api/v1/recording/:sessionId/stop-only --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
 [GIN-debug] POST   /api/v1/browser-session/start --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
 [GIN-debug] POST   /api/v1/browser-session/stop --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
 [GIN-debug] POST   /api/v1/browser-session/:id/stop --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
+[GIN-debug] POST   /api/v1/browser-session/:id/pick-element --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
+[GIN-debug] GET    /api/v1/browser-session/:id/pick-element --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
+[GIN-debug] DELETE /api/v1/browser-session/:id/pick-element --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
 [GIN-debug] POST   /api/v1/test-runs/:id/stop --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
 [GIN-debug] GET    /api/v1/rag-sources       --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
 [GIN-debug] POST   /api/v1/rag-sources       --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
@@ -63,139 +73,47 @@
 [GIN-debug] PUT    /api/v1/click-strategies/:type --> github.com/danielgtaylor/huma/v2/adapters/humagin.(*ginAdapter).Handle.func1 (4 handlers)
 Assure Service started on port 8085
 API Documentation: http://localhost:8085/docs
-[GIN] 2026/02/21 - 10:04:01 | 404 |      21.125µs |             ::1 | POST     "/api/v1/test-runs/execute-autonomous"
-Starting AUTONOMOUS execution for goal: Book a one-way flight from Toronto to Vancouver departing 2 weeks from today at URL: https://www.aircanada.com/ca/en/aco/home.html
-Created test run 9ddb6072-6eaa-4113-9130-67ad4a9105f4 in 'running' state
-Returning test run 9ddb6072-6eaa-4113-9130-67ad4a9105f4 immediately, execution continues in background
-Starting AUTONOMOUS execution for goal: Book a one-way flight from Toronto to Vancouver departing 2 weeks from today
-Creating LOCAL browser session (visible Chrome window)
-[GIN] 2026/02/21 - 10:04:09 | 200 |  424.615458ms |             ::1 | POST     "/api/v1/execute-autonomous"
-✓ Anti-bot-detection measures applied (persistent across navigations)
-Local browser session created: local-1771686249253218000
-Navigating to base URL: https://www.aircanada.com/ca/en/aco/home.html
-Updated test run 9ddb6072-6eaa-4113-9130-67ad4a9105f4 with step 1 (status: passed)
-
-=== AI Agent Decision Loop - Step 2 ===
-DEBUG: Loaded 0 nodes from Up-Front Tree.
-AI Raw Response (first 500 chars): {
-  "completed": false,
-  "reasoning": "The website returned an access denied error. I will try to navigate to the website again.",
-  "next_actions": [
-    {
-      "action": "navigate",
-      "target": "https://www.aircanada.com/ca/en/aco/home.html",
-      "description": "Navigate to the Air Canada website again.",
-      "value": "https://www.aircanada.com/ca/en/aco/home.html"
-    }
-  ]
-}
-Extracted JSON: {
-  "completed": false,
-  "reasoning": "The website returned an access denied error. I will try to navigate to the website again.",
-  "next_actions": [
-    {
-      "action": "navigate",
-      "target": "https://www.aircanada.com/ca/en/aco/home.html",
-      "description": "Navigate to the Air Canada website again.",
-      "value": "https://www.aircanada.com/ca/en/aco/home.html"
-    }
-  ]
-}
-AI Decision - Completed: false, Reasoning: The website returned an access denied error. I will try to navigate to the website again.
-AI Decided: Navigate to the Air Canada website again. (Action: navigate, Selector: )
-⏱️  Waiting 1.5s for page to fully load after navigation...
-⏱️ Waiting 3s for UI/network state to settle before snapshot...
-📸 Post-action snapshot captured (URL: https://www.aircanada.com/ca/en/aco/home.html)
-🔍 Verifying step: Navigate to the Air Canada website again. (before: 61138 bytes, after: 62121 bytes, same: false)
-❌ Verification Failed: The screenshots are nearly identical. The only difference is the reference number, indicating the navigation failed and the page remained on the "Access Denied" screen.
-Step 2 FAILED: visual verification failed: The screenshots are nearly identical. The only difference is the reference number, indicating the navigation failed and the page remained on the "Access Denied" screen.
-Updated test run 9ddb6072-6eaa-4113-9130-67ad4a9105f4 with step 2 (status: failed)
-
-=== AI Agent Decision Loop - Step 3 ===
-DEBUG: Loaded 0 nodes from Up-Front Tree.
-AI Raw Response (first 500 chars): {
-  "completed": false,
-  "reasoning": "The website is showing an access denied error. I need to navigate to the correct URL again.",
-  "next_actions": [
-    {
-      "action": "navigate",
-      "target": "Air Canada website",
-      "description": "Navigate to the Air Canada website again.",
-      "value": "https://www.aircanada.com/ca/en/aco/home.html"
-    }
-  ]
-}
-Extracted JSON: {
-  "completed": false,
-  "reasoning": "The website is showing an access denied error. I need to navigate to the correct URL again.",
-  "next_actions": [
-    {
-      "action": "navigate",
-      "target": "Air Canada website",
-      "description": "Navigate to the Air Canada website again.",
-      "value": "https://www.aircanada.com/ca/en/aco/home.html"
-    }
-  ]
-}
-AI Decision - Completed: false, Reasoning: The website is showing an access denied error. I need to navigate to the correct URL again.
-AI Decided: Navigate to the Air Canada website again. (Action: navigate, Selector: )
-⏱️  Waiting 1.5s for page to fully load after navigation...
-⏱️ Waiting 3s for UI/network state to settle before snapshot...
-📸 Post-action snapshot captured (URL: https://www.aircanada.com/ca/en/aco/home.html)
-🔍 Verifying step: Navigate to the Air Canada website again. (before: 62121 bytes, after: 62467 bytes, same: false)
-❌ Verification Failed: The page still shows an "Access Denied" error. The reference number changed slightly, but the navigation failed to load the Air Canada website.
-Step 3 FAILED: visual verification failed: The page still shows an "Access Denied" error. The reference number changed slightly, but the navigation failed to load the Air Canada website.
-Updated test run 9ddb6072-6eaa-4113-9130-67ad4a9105f4 with step 3 (status: failed)
-
-=== AI Agent Decision Loop - Step 4 ===
-DEBUG: Loaded 0 nodes from Up-Front Tree.
-AI Raw Response (first 500 chars): {
-  "completed": false,
-  "reasoning": "The website is showing an access denied error. I need to navigate to the Air Canada website again to try and resolve the issue.",
-  "next_actions": [
-    {
-      "action": "navigate",
-      "target": "Air Canada website",
-      "description": "Navigate to the Air Canada website again.",
-      "value": "https://www.aircanada.com/ca/en/aco/home.html"
-    }
-  ]
-}
-Extracted JSON: {
-  "completed": false,
-  "reasoning": "The website is showing an access denied error. I need to navigate to the Air Canada website again to try and resolve the issue.",
-  "next_actions": [
-    {
-      "action": "navigate",
-      "target": "Air Canada website",
-      "description": "Navigate to the Air Canada website again.",
-      "value": "https://www.aircanada.com/ca/en/aco/home.html"
-    }
-  ]
-}
-AI Decision - Completed: false, Reasoning: The website is showing an access denied error. I need to navigate to the Air Canada website again to try and resolve the issue.
-AI Decided: Navigate to the Air Canada website again. (Action: navigate, Selector: )
-⏱️  Waiting 1.5s for page to fully load after navigation...
-⏱️ Waiting 3s for UI/network state to settle before snapshot...
-📸 Post-action snapshot captured (URL: https://www.aircanada.com/ca/en/aco/home.html)
-🔍 Verifying step: Navigate to the Air Canada website again. (before: 62467 bytes, after: 62022 bytes, same: false)
-❌ Verification Failed: The content of the page is the same in both screenshots. The "Access Denied" message is still present, indicating that the navigation to the Air Canada website was not successful.
-Step 4 FAILED: visual verification failed: The content of the page is the same in both screenshots. The "Access Denied" message is still present, indicating that the navigation to the Air Canada website was not successful.
-Updated test run 9ddb6072-6eaa-4113-9130-67ad4a9105f4 with step 4 (status: failed)
-
-=== AI Agent Decision Loop - Step 5 ===
-❌ Too many consecutive failures. Stopping execution.
-Generating autonomous execution summary...
-Summary: The test failed because the Air Canada website returned an "Access Denied" error after the first navigation. Subsequent attempts to navigate to the site also failed with the same error. This suggests a potential issue with website access or server configuration.
-Autonomous execution completed with 4 steps
-Cleaning up browser session: local-1771686249253218000
-Stopping browser session: local-1771686249253218000 (IsLocal: true)
-✓ Browser session stopped and removed: local-1771686249253218000
-Ensuring all Chrome processes are closed for local session...
-✓ Test run 9ddb6072-6eaa-4113-9130-67ad4a9105f4 status updated to 'failed' immediately
-ExecuteAutonomous completed with 4 steps
-  Step 1: action=navigate, desc=Navigate to https://www.aircanada.com/ca/en/aco/home.html, selector=, status=passed
-  Step 2: action=navigate, desc=Navigate to the Air Canada website again., selector=https://www.aircanada.com/ca/en/aco/home.html, status=failed
-  Step 3: action=navigate, desc=Navigate to the Air Canada website again., selector=https://www.aircanada.com/ca/en/aco/home.html, status=failed
-  Step 4: action=navigate, desc=Navigate to the Air Canada website again., selector=https://www.aircanada.com/ca/en/aco/home.html, status=failed
-Updated test run 9ddb6072-6eaa-4113-9130-67ad4a9105f4 with final results (Status: failed)
+[GIN] 2026/03/23 - 14:21:22 | 404 |       15.25µs |             ::1 | GET      "/"
+[GIN] 2026/03/23 - 14:21:36 | 204 |      122.75µs |             ::1 | OPTIONS  "/api/v1/test-projects"
+ListTestProjects called
+ListTestProjects returning 5 projects
+[GIN] 2026/03/23 - 14:21:37 | 200 |  285.818084ms |             ::1 | GET      "/api/v1/test-projects"
+[GIN] 2026/03/23 - 14:21:42 | 204 |      10.875µs |             ::1 | OPTIONS  "/api/v1/test-projects/36d73a54-f8b7-4a9c-8639-fe34525aee25"
+[GIN] 2026/03/23 - 14:21:43 | 200 |  451.803583ms |             ::1 | DELETE   "/api/v1/test-projects/36d73a54-f8b7-4a9c-8639-fe34525aee25"
+[GIN] 2026/03/23 - 14:21:48 | 204 |       5.458µs |             ::1 | OPTIONS  "/api/v1/import/github"
+ImportFromGitHub called: repo_url=https://github.com/clarenceb/playwright-basic-demo
+Parsed repo: owner=clarenceb, repo=playwright-basic-demo, cloneURL=https://github.com/clarenceb/playwright-basic-demo.git
+Cloned repo to: /var/folders/9p/mt8g7sfd1knbr_pjtr2_5f0w0000gn/T/assure-import-2997121658
+Scan complete: 3 files, 10 suites, config=true, baseURL=http://127.0.0.1:3000
+Created project: id=cd89c78a-78a4-48f0-bb5b-6c9d35095c2f, name=Sample Import Project
+Import complete: 10 suites, 28 cases (0 components, 2 api), 248 steps, 0 errors
+[GIN] 2026/03/23 - 14:21:52 | 200 |  3.338907375s |             ::1 | POST     "/api/v1/import/github"
+[GIN] 2026/03/23 - 14:21:52 | 204 |       4.792µs |             ::1 | OPTIONS  "/api/v1/test-projects"
+ListTestProjects called
+ListTestProjects returning 5 projects
+[GIN] 2026/03/23 - 14:21:52 | 200 |  313.947791ms |             ::1 | GET      "/api/v1/test-projects"
+[GIN] 2026/03/23 - 14:21:56 | 204 |       7.792µs |             ::1 | OPTIONS  "/api/v1/test-projects/cd89c78a-78a4-48f0-bb5b-6c9d35095c2f"
+[GIN] 2026/03/23 - 14:21:56 | 204 |       11.75µs |             ::1 | OPTIONS  "/api/v1/test-suites?project_id=cd89c78a-78a4-48f0-bb5b-6c9d35095c2f"
+[GIN] 2026/03/23 - 14:21:56 | 204 |      27.792µs |             ::1 | OPTIONS  "/api/v1/test-runs?page=1&limit=5&project_id=cd89c78a-78a4-48f0-bb5b-6c9d35095c2f"
+ListTestSuites called with project_id: cd89c78a-78a4-48f0-bb5b-6c9d35095c2f
+ListTestRuns called: suite_id=, project_id=cd89c78a-78a4-48f0-bb5b-6c9d35095c2f
+[GIN] 2026/03/23 - 14:21:56 | 200 |  145.824833ms |             ::1 | GET      "/api/v1/test-projects/cd89c78a-78a4-48f0-bb5b-6c9d35095c2f"
+ListTestRuns returning 0 runs
+[GIN] 2026/03/23 - 14:21:56 | 200 |   195.33575ms |             ::1 | GET      "/api/v1/test-runs?page=1&limit=5&project_id=cd89c78a-78a4-48f0-bb5b-6c9d35095c2f"
+ListTestSuites returning 10 suites
+[GIN] 2026/03/23 - 14:21:56 | 200 |    816.1805ms |             ::1 | GET      "/api/v1/test-suites?project_id=cd89c78a-78a4-48f0-bb5b-6c9d35095c2f"
+[GIN] 2026/03/23 - 14:22:01 | 204 |      14.375µs |             ::1 | OPTIONS  "/api/v1/test-cases?suite_id=55f6fa2b-ff26-4501-8b21-b011b68be3a8"
+ListTestCases called with suite_id: 55f6fa2b-ff26-4501-8b21-b011b68be3a8
+ListTestCases returning 2 cases
+  Case 0: ID=54536893-7e70-4ff8-823b-d3de8c85ba99, Name=should create a feature request, Steps=5
+  Case 1: ID=a2bd5000-fe48-4bcf-83c3-39417ff8b5d4, Name=should create a bug report, Steps=5
+[GIN] 2026/03/23 - 14:22:01 | 200 |    72.05525ms |             ::1 | GET      "/api/v1/test-cases?suite_id=55f6fa2b-ff26-4501-8b21-b011b68be3a8"
+[GIN] 2026/03/23 - 14:22:07 | 204 |       9.041µs |             ::1 | OPTIONS  "/api/v1/test-cases/54536893-7e70-4ff8-823b-d3de8c85ba99/replay-steps"
+ReplayTestSteps called: test_case_id=54536893-7e70-4ff8-823b-d3de8c85ba99, from=0, to=0
+ReplayTestSteps completed: status=failed, steps=1, session_id=
+[GIN] 2026/03/23 - 14:22:07 | 200 |  202.881333ms |             ::1 | POST     "/api/v1/test-cases/54536893-7e70-4ff8-823b-d3de8c85ba99/replay-steps"
+[GIN] 2026/03/23 - 14:46:48 | 204 |       3.678ms |             ::1 | OPTIONS  "/api/v1/test-projects"
+ListTestProjects called
+ListTestProjects returning 5 projects
+[GIN] 2026/03/23 - 14:46:50 | 200 |   1.67972575s |             ::1 | GET      "/api/v1/test-projects"
+signal: killed

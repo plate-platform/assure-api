@@ -1056,14 +1056,86 @@ func (s *BrowserbaseService) executeStep(ctx context.Context, step *models.TestS
 		// But usually AI will provide one.
 		return nil
 
-	case "assert":
+	case "assert", "assert_contains":
 		var text string
 		err := chromedp.Run(ctx, chromedp.Text(selector, &text, selectorOption))
 		if err != nil {
 			return err
 		}
-		if step.Value != "" && text != step.Value {
-			return fmt.Errorf("assertion failed: expected '%s', got '%s'", step.Value, text)
+		if step.Value != "" && !strings.Contains(text, step.Value) {
+			return fmt.Errorf("assertion failed: expected text to contain '%s', got '%s'", step.Value, text)
+		}
+		return nil
+
+	case "assert_text":
+		var text string
+		err := chromedp.Run(ctx, chromedp.Text(selector, &text, selectorOption))
+		if err != nil {
+			return err
+		}
+		if step.Value != "" && strings.TrimSpace(text) != step.Value {
+			return fmt.Errorf("assertion failed: expected '%s', got '%s'", step.Value, strings.TrimSpace(text))
+		}
+		return nil
+
+	case "assert_visible":
+		return chromedp.Run(ctx, chromedp.WaitVisible(selector, selectorOption))
+
+	case "assert_hidden":
+		return chromedp.Run(ctx, chromedp.WaitNotPresent(selector, selectorOption))
+
+	case "assert_count":
+		// Count matching elements using JavaScript
+		countJS := fmt.Sprintf(`document.querySelectorAll('%s').length`, strings.ReplaceAll(selector, "'", "\\'"))
+		var count int
+		err := chromedp.Run(ctx, chromedp.Evaluate(countJS, &count))
+		if err != nil {
+			return err
+		}
+		expected := 0
+		fmt.Sscanf(step.Value, "%d", &expected)
+		if count != expected {
+			return fmt.Errorf("assertion failed: expected %d elements, got %d", expected, count)
+		}
+		return nil
+
+	case "assert_empty":
+		var text string
+		err := chromedp.Run(ctx, chromedp.Text(selector, &text, selectorOption))
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(text) != "" {
+			return fmt.Errorf("assertion failed: expected element to be empty, got '%s'", text)
+		}
+		return nil
+
+	case "assert_value":
+		var value string
+		err := chromedp.Run(ctx, chromedp.Value(selector, &value, selectorOption))
+		if err != nil {
+			return err
+		}
+		if step.Value != "" && value != step.Value {
+			return fmt.Errorf("assertion failed: expected value '%s', got '%s'", step.Value, value)
+		}
+		return nil
+
+	case "assert_checked", "assert_enabled", "assert_disabled":
+		var result bool
+		prop := "checked"
+		if step.Action == "assert_enabled" {
+			prop = "!disabled"
+		} else if step.Action == "assert_disabled" {
+			prop = "disabled"
+		}
+		js := fmt.Sprintf(`(function(){ var el = document.querySelector('%s'); return el ? el.%s : false; })()`, strings.ReplaceAll(selector, "'", "\\'"), prop)
+		err := chromedp.Run(ctx, chromedp.Evaluate(js, &result))
+		if err != nil {
+			return err
+		}
+		if !result {
+			return fmt.Errorf("assertion failed: expected element to be %s", step.Action[7:])
 		}
 		return nil
 
@@ -1121,6 +1193,23 @@ func (s *BrowserbaseService) executeStep(ctx context.Context, step *models.TestS
 	case "done":
 		// No-op, just marks completion
 		return nil
+
+	case "api_post", "api_get", "api_put", "api_delete", "api_patch", "api_head",
+		"assert_api":
+		// API steps should not be executed in the browser engine.
+		// They are handled by the APIRunnerService. Skip gracefully.
+		fmt.Printf("Skipping API step in browser engine: %s\n", actionType)
+		return nil
+
+	case "helper_call", "unresolved_helper":
+		// Unresolved helper calls from the importer. The helper method's
+		// underlying steps could not be inlined during import.
+		helperName := step.Action
+		if helperName == "" {
+			helperName = step.Description
+		}
+		fmt.Printf("⚠️  Skipping unresolved helper step: %s\n", helperName)
+		return fmt.Errorf("unresolved helper: %s — the helper method's steps could not be imported. Edit this test to replace the helper call with concrete steps (fill, click, etc.)", helperName)
 
 	default:
 		return fmt.Errorf("unknown step type: %s", actionType)

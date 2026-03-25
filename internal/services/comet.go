@@ -201,6 +201,15 @@ function getRobustSelector(el) {
 		return '[placeholder="' + el.placeholder.replace(/"/g, '\\"') + '"]';
 	}
 
+	// 5.6 Role-based selector
+	if (el.getAttribute('role')) {
+		var role = el.getAttribute('role');
+		var roleEls = document.querySelectorAll('[role="' + role + '"]');
+		if (roleEls.length === 1) {
+			return '[role="' + role + '"]';
+		}
+	}
+
 	// 6. Text Content (XPath) - for buttons/links/headers/inputs
 	const tag = el.tagName.toLowerCase();
 	if (['button', 'a', 'span', 'div', 'p', 'label', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'input', 'textarea'].includes(tag)) {
@@ -219,6 +228,29 @@ function getRobustSelector(el) {
 		}
 	}
 
+	// 6.5 Check parent for a direct, unique anchor (parent ID/data-testid + child tag)
+	if (el.parentElement) {
+		var par = el.parentElement;
+		var parSel = '';
+		if (par.id && !/\d{5,}/.test(par.id)) {
+			parSel = '#' + CSS.escape(par.id);
+		} else if (par.hasAttribute('data-testid')) {
+			parSel = "[data-testid='" + par.getAttribute('data-testid') + "']";
+		}
+		if (parSel) {
+			// Build child selector with nth-of-type for disambiguation
+			var childTag = tag;
+			var sibs = Array.from(par.children).filter(function(c) { return c.tagName === el.tagName; });
+			if (sibs.length > 1) {
+				childTag += ':nth-of-type(' + (sibs.indexOf(el) + 1) + ')';
+			}
+			var candidate = parSel + ' > ' + childTag;
+			try {
+				if (document.querySelector(candidate) === el) return candidate;
+			} catch(e) {}
+		}
+	}
+
 	// 7. Fallback: walk up to nearest identifiable ancestor and build a CSS path
 	var path = [];
 	var current = el;
@@ -227,9 +259,24 @@ function getRobustSelector(el) {
 		if (current.id && !/\d{5,}/.test(current.id)) {
 			// Found an ancestor with a good ID — anchor the path here
 			path.unshift("#" + CSS.escape(current.id));
-			return path.join(" > ");
+			// Validate that this selector resolves to the original element
+			var candidate = path.join(" > ");
+			try {
+				if (document.querySelector(candidate) === el) return candidate;
+			} catch(e) {}
+			// If direct-child path doesn't work, try descendant combinator
+			// (handles Shadow DOM boundaries, custom elements, etc.)
+			if (path.length > 1) {
+				var lastSeg = path[path.length - 1];
+				var descendant = path[0] + " " + lastSeg;
+				try {
+					if (document.querySelector(descendant) === el) return descendant;
+				} catch(e) {}
+			}
+			// Still return the path even if validation isn't conclusive
+			return candidate;
 		}
-		// Add nth-child for disambiguation if needed
+		// Add nth-of-type for disambiguation if needed
 		var parent = current.parentElement;
 		if (parent) {
 			var siblings = Array.from(parent.children).filter(function(c) { return c.tagName === current.tagName; });
@@ -244,7 +291,19 @@ function getRobustSelector(el) {
 
 	// No ID found up the tree — return the full path from body
 	if (path.length > 0) {
-		return path.join(" > ");
+		var fullPath = path.join(" > ");
+		// Validate the full path
+		try {
+			if (document.querySelector(fullPath) === el) return fullPath;
+		} catch(e) {}
+		// Try descendant combinator as fallback
+		if (path.length > 1) {
+			var descPath = path[0] + " " + path[path.length - 1];
+			try {
+				if (document.querySelector(descPath) === el) return descPath;
+			} catch(e) {}
+		}
+		return fullPath;
 	}
 
 	return "";
@@ -253,6 +312,7 @@ function getRobustSelector(el) {
 
 // JS_PICK_ELEMENT_START injects an element picker overlay into the page.
 // Highlights elements on hover and captures the clicked element's selector.
+// Blocks ALL pointer/mouse/touch events so the page doesn't react to the pick click.
 const JS_PICK_ELEMENT_START = `
 (function() {
 	` + JS_GET_ROBUST_SELECTOR + `
@@ -261,6 +321,13 @@ const JS_PICK_ELEMENT_START = `
 	if (window.__pickerCleanup) window.__pickerCleanup();
 
 	window.__pickedElement = null;
+
+	// Create a full-screen transparent overlay to intercept ALL events
+	var overlay = document.createElement('div');
+	overlay.id = '__comet_picker_overlay';
+	overlay.style.cssText = 'position:fixed;top:0;left:0;width:100vw;height:100vh;z-index:2147483646;cursor:crosshair;background:transparent;';
+	document.body.appendChild(overlay);
+
 	var highlight = document.createElement('div');
 	highlight.id = '__comet_picker_highlight';
 	highlight.style.cssText = 'position:fixed;pointer-events:none;z-index:2147483647;border:2px solid #7c3aed;background:rgba(124,58,237,0.12);border-radius:4px;transition:all 0.1s ease;display:none;';
@@ -271,13 +338,14 @@ const JS_PICK_ELEMENT_START = `
 	label.style.cssText = 'position:fixed;z-index:2147483647;pointer-events:none;background:#7c3aed;color:#fff;font-size:11px;font-family:monospace;padding:2px 6px;border-radius:3px;white-space:nowrap;max-width:400px;overflow:hidden;text-overflow:ellipsis;display:none;';
 	document.body.appendChild(label);
 
-	// Track hovered element from mousemove so we can capture it on mousedown
-	// even if the site removes the element before click fires
 	var hoveredEl = null;
 
 	function onMove(e) {
+		// Look through the overlay to find the real element underneath
+		overlay.style.pointerEvents = 'none';
 		var el = document.elementFromPoint(e.clientX, e.clientY);
-		if (!el || el === highlight || el === label) return;
+		overlay.style.pointerEvents = '';
+		if (!el || el === highlight || el === label || el === overlay) return;
 		hoveredEl = el;
 		var rect = el.getBoundingClientRect();
 		highlight.style.left = rect.left + 'px';
@@ -296,10 +364,8 @@ const JS_PICK_ELEMENT_START = `
 		e.preventDefault();
 		e.stopPropagation();
 		e.stopImmediatePropagation();
-		// Use the element under cursor, falling back to last hovered element
-		var el = document.elementFromPoint(e.clientX, e.clientY);
-		if (!el || el === highlight || el === label) el = hoveredEl;
-		if (!el || el === highlight || el === label) return;
+		var el = hoveredEl;
+		if (!el || el === highlight || el === label || el === overlay) return;
 		var sel = getRobustSelector(el);
 		var cometId = el.getAttribute('data-comet-id') || '';
 		var text = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().substring(0, 100);
@@ -311,33 +377,24 @@ const JS_PICK_ELEMENT_START = `
 			placeholder: el.getAttribute('placeholder') || '',
 			aria_label: el.getAttribute('aria-label') || ''
 		};
-		// Store in both window and sessionStorage for resilience against page changes
 		window.__pickedElement = picked;
 		try { sessionStorage.setItem('__comet_picked', JSON.stringify(picked)); } catch(e) {}
 		cleanup();
 	}
 
 	function cleanup() {
-		document.removeEventListener('mousemove', onMove, true);
-		document.removeEventListener('mousedown', captureElement, true);
-		document.removeEventListener('click', blockClick, true);
+		overlay.removeEventListener('mousemove', onMove);
+		overlay.removeEventListener('click', captureElement);
+		if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
 		if (highlight.parentNode) highlight.parentNode.removeChild(highlight);
 		if (label.parentNode) label.parentNode.removeChild(label);
 		document.body.style.cursor = '';
 		window.__pickerCleanup = null;
 	}
 
-	// Block the click that follows mousedown so the page doesn't react
-	function blockClick(e) {
-		e.preventDefault();
-		e.stopPropagation();
-		e.stopImmediatePropagation();
-	}
-
-	document.addEventListener('mousemove', onMove, true);
-	document.addEventListener('mousedown', captureElement, true);
-	document.addEventListener('click', blockClick, true);
-	document.body.style.cursor = 'crosshair';
+	// All events go to the overlay — the page underneath never sees them
+	overlay.addEventListener('mousemove', onMove);
+	overlay.addEventListener('click', captureElement);
 	window.__pickerCleanup = cleanup;
 
 	return 'picker_started';
@@ -360,6 +417,13 @@ const JS_PICK_ELEMENT_POLL = `
 const JS_PICK_ELEMENT_STOP = `
 (function() {
 	if (window.__pickerCleanup) window.__pickerCleanup();
+	// Also remove overlay in case cleanup missed it
+	var o = document.getElementById('__comet_picker_overlay');
+	if (o) o.parentNode.removeChild(o);
+	var h = document.getElementById('__comet_picker_highlight');
+	if (h) h.parentNode.removeChild(h);
+	var l = document.getElementById('__comet_picker_label');
+	if (l) l.parentNode.removeChild(l);
 	window.__pickedElement = null;
 	try { sessionStorage.removeItem('__comet_picked'); } catch(e) {}
 	return 'picker_stopped';
