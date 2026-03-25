@@ -103,6 +103,14 @@ func inlineASTSteps(astSteps []parser.ASTStep, objectName, methodName string) []
 
 	for _, s := range astSteps {
 		sem := classifyInlinedStep(s)
+		// Set provenance to show this came from a POM/helper class
+		sem.Provenance = StepProvenance{
+			ClassName:      toPascalCase(objectName),
+			MethodName:     methodName,
+			ExtractionPath: []string{"spec", "fixture", "POM", methodName},
+			Stage:          "helper_resolver",
+		}
+		sem.Confidence = StepConfidence{Score: 90, Reason: "resolved from POM class method"}
 		// Prefix description to show provenance
 		if sem.Description == "" {
 			sem.Description = fmt.Sprintf("%s.%s() → %s", objectName, methodName, sem.Action)
@@ -175,16 +183,24 @@ func CollectUnresolvedHelpers(steps []SemanticStep) []UnresolvedHelper {
 }
 
 // ComputeConfidence calculates an import confidence score (0-100)
-// based on how many steps are concrete vs unresolved.
+// using per-step confidence scores when available, falling back to
+// resolved-vs-unresolved ratio.
 func ComputeConfidence(steps []SemanticStep) int {
 	if len(steps) == 0 {
 		return 0
 	}
-	concrete := 0
+	total := 0
+	hasPerStep := false
 	for _, s := range steps {
-		if s.NodeType != NodeHelperCall {
-			concrete++
+		if s.Confidence.Score > 0 {
+			hasPerStep = true
+			total += s.Confidence.Score
+		} else if s.NodeType == NodeHelperCall {
+			total += 0 // unresolved = 0 confidence
+		} else {
+			total += 100 // concrete step with no explicit score = 100
 		}
 	}
-	return (concrete * 100) / len(steps)
+	_ = hasPerStep
+	return total / len(steps)
 }

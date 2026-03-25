@@ -396,30 +396,52 @@ Respond with ONLY a JSON object (no markdown, no code fences):
 		return nil, fmt.Errorf("marshal request: %w", err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
+	// Retry with exponential backoff for transient failures (429, 500, 502, 503, 504)
+	var body []byte
+	maxRetries := 3
+	for attempt := 0; attempt <= maxRetries; attempt++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 
-	req, err := http.NewRequestWithContext(ctx, "POST", "https://api.openai.com/v1/chat/completions", bytes.NewBuffer(jsonData))
-	if err != nil {
-		return nil, fmt.Errorf("create request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+config.AIAPIKey)
+		req, err := http.NewRequestWithContext(ctx, "POST", "https://api.openai.com/v1/chat/completions", bytes.NewBuffer(jsonData))
+		if err != nil {
+			cancel()
+			return nil, fmt.Errorf("create request: %w", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+config.AIAPIKey)
 
-	client := &http.Client{Timeout: 35 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("API call: %w", err)
-	}
-	defer resp.Body.Close()
+		client := &http.Client{Timeout: 35 * time.Second}
+		resp, err := client.Do(req)
+		if err != nil {
+			cancel()
+			if attempt < maxRetries {
+				time.Sleep(time.Duration(1<<uint(attempt)) * time.Second) // 1s, 2s, 4s
+				continue
+			}
+			return nil, fmt.Errorf("API call after %d retries: %w", maxRetries+1, err)
+		}
 
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("read response: %w", err)
-	}
+		body, err = io.ReadAll(resp.Body)
+		resp.Body.Close()
+		cancel()
+		if err != nil {
+			return nil, fmt.Errorf("read response: %w", err)
+		}
 
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("OpenAI API error (status %d): %s", resp.StatusCode, truncate(string(body), 200))
+		// Retry on transient HTTP errors
+		if resp.StatusCode == 429 || resp.StatusCode >= 500 {
+			if attempt < maxRetries {
+				time.Sleep(time.Duration(1<<uint(attempt)) * time.Second)
+				continue
+			}
+			return nil, fmt.Errorf("OpenAI API error (status %d) after %d retries: %s", resp.StatusCode, maxRetries+1, truncate(string(body), 200))
+		}
+
+		if resp.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("OpenAI API error (status %d): %s", resp.StatusCode, truncate(string(body), 200))
+		}
+
+		break // success
 	}
 
 	// Parse the OpenAI response
@@ -508,6 +530,14 @@ func aiStepToSemantic(step aiExpandedStep, helperAction string, confidence int) 
 		AIExpanded:   true,
 		AISource:     helperAction,
 		AIConfidence: confidence,
+		Provenance: StepProvenance{
+			ExtractionPath: []string{"spec", "fixture", "AI", helperAction},
+			Stage:          "ai_helper_expander",
+		},
+		Confidence: StepConfidence{
+			Score:  confidence,
+			Reason: fmt.Sprintf("AI-expanded from %s (self-assessed %d%%)", helperAction, confidence),
+		},
 	}
 }
 

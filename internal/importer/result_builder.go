@@ -39,6 +39,9 @@ func BuildResult(
 
 	// Aggregate stats and build suite details
 	result.Stats.Files = len(index.SpecFiles)
+	totalConfidence := 0
+	testCount := 0
+
 	for _, wf := range workflows {
 		result.Stats.Suites++
 		sd := SuiteDetail{
@@ -50,13 +53,14 @@ func BuildResult(
 		for _, tw := range wf.Tests {
 			result.Stats.TestCases++
 			result.Stats.Steps += len(tw.Steps)
+			testCount++
+			totalConfidence += tw.Confidence
 
 			// Count by type
 			switch tw.TestType {
 			case "api":
 				result.Stats.APITests++
 			case "component":
-				// component is tracked as UITests
 				result.Stats.UITests++
 			default:
 				result.Stats.UITests++
@@ -65,23 +69,24 @@ func BuildResult(
 			sd.StepCount += len(tw.Steps)
 
 			td := TestDetail{
-				Name:       tw.Name,
-				TestType:   tw.TestType,
-				Tags:       tw.Tags,
-				StepCount:  len(tw.Steps),
-				SourceFile: tw.SourceFile,
-				SourceLine: tw.SourceLine,
-				Priority:   tw.Priority,
-				Confidence: tw.Confidence,
+				Name:           tw.Name,
+				TestType:       tw.TestType,
+				Tags:           tw.Tags,
+				StepCount:      len(tw.Steps),
+				SourceFile:     tw.SourceFile,
+				SourceLine:     tw.SourceLine,
+				Priority:       tw.Priority,
+				Confidence:     tw.Confidence,
+				ImportState:    tw.ImportState,
+				EmptyReason:    tw.EmptyReason,
+				UnresolvedDeps: tw.UnresolvedDeps,
 			}
 			for _, uh := range tw.UnresolvedHelpers {
 				td.UnresolvedHelpers = append(td.UnresolvedHelpers, uh.ObjectName+"."+uh.MethodName+"()")
 			}
-			// Compute import status badge
 			td.ImportStatus = computeImportStatus(tw.Confidence, len(tw.UnresolvedHelpers), len(tw.Steps))
 			sd.Tests = append(sd.Tests, td)
 
-			// Aggregate tags
 			for _, tag := range tw.Tags {
 				result.TagSummary[tag]++
 			}
@@ -97,7 +102,94 @@ func BuildResult(
 		result.Stats.HybridTests = len(executionPlan.HybridTests)
 	}
 
+	// Project-level confidence
+	if testCount > 0 {
+		result.ProjectConfidence = totalConfidence / testCount
+	}
+
+	// Project-level import state
+	result.ProjectState = computeProjectState(result)
+
+	// Pre-run validation
+	result.Validation = computeValidation(classified, index, result)
+
 	return result
+}
+
+// computeProjectState determines the overall project import state.
+func computeProjectState(result *ImportResult) ImportState {
+	hasPartial := false
+	hasSourceOnly := false
+
+	for _, sd := range result.SuiteDetails {
+		for _, td := range sd.Tests {
+			switch td.ImportState {
+			case StateSourceLinkedOnly:
+				hasSourceOnly = true
+			case StatePartialImport:
+				hasPartial = true
+			case StateNeedsConfig:
+				hasPartial = true
+			}
+		}
+	}
+
+	if hasSourceOnly && !hasPartial && result.Stats.TestCases > 0 {
+		return StateSourceLinkedOnly
+	}
+	if hasPartial || hasSourceOnly {
+		return StatePartialImport
+	}
+	if result.Validation != nil && !result.Validation.IsRunnable {
+		return StateNeedsConfig
+	}
+	return StateFullyImported
+}
+
+// computeValidation checks for missing secrets, env vars, and auth
+// requirements that would prevent tests from running.
+func computeValidation(classified *models.ClassifiedVariables, index *FileIndex, result *ImportResult) *ImportValidation {
+	v := &ImportValidation{IsRunnable: true}
+
+	if classified != nil {
+		// Check for required secrets
+		for _, s := range classified.Secrets {
+			if s.Required {
+				v.MissingSecrets = append(v.MissingSecrets, s.Name)
+			}
+		}
+		// Check for required runtime variables
+		for _, rv := range classified.RuntimeVariables {
+			if rv.Required {
+				v.MissingEnvVars = append(v.MissingEnvVars, rv.Name)
+			}
+		}
+		// Check for auth requirements
+		if len(classified.AuthGuidance) > 0 {
+			v.AuthRequired = true
+		}
+	}
+
+	// Check if storage state is needed
+	if result != nil {
+		for _, wf := range result.Workflows {
+			if wf.BaseURL == "" {
+				v.BlockingReasons = append(v.BlockingReasons, "No base URL configured for suite: "+wf.SuiteName)
+			}
+		}
+	}
+
+	// Mark as not runnable if blocking issues exist
+	if len(v.MissingSecrets) > 0 {
+		v.BlockingReasons = append(v.BlockingReasons, "Missing required secrets: "+strings.Join(v.MissingSecrets, ", "))
+		v.IsRunnable = false
+	}
+	if len(v.MissingEnvVars) > 0 {
+		v.BlockingReasons = append(v.BlockingReasons, "Missing required environment variables: "+strings.Join(v.MissingEnvVars, ", "))
+		v.IsRunnable = false
+	}
+
+	return v
 }
 
 // computeImportStatus determines the badge label for a test case.

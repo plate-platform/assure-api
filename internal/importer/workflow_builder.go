@@ -52,6 +52,16 @@ func BuildWorkflows(model *SemanticModel, index *FileIndex) ([]Workflow, []strin
 			tw.UnresolvedHelpers = CollectUnresolvedHelpers(allSteps)
 			tw.Confidence = ComputeConfidence(allSteps)
 
+			// Collect all unresolved dependencies
+			for _, uh := range tw.UnresolvedHelpers {
+				tw.UnresolvedDeps = append(tw.UnresolvedDeps, UnresolvedDependency{
+					Kind:       "helper",
+					Name:       uh.ObjectName + "." + uh.MethodName + "()",
+					SourceFile: test.SourceFile,
+					Reason:     uh.Reason,
+				})
+			}
+
 			// Convert semantic steps to concrete TestSteps
 			suiteBaseURL := suite.BaseURL
 			if suiteBaseURL == "" {
@@ -87,11 +97,22 @@ func BuildWorkflows(model *SemanticModel, index *FileIndex) ([]Workflow, []strin
 
 				step := semanticToTestStep(sem, i+1, suiteBaseURL, model.Config.ExtraHTTPHeaders)
 
+				// Carry provenance metadata for every step
+				if step.Metadata == nil {
+					step.Metadata = make(map[string]interface{})
+				}
+				step.Metadata["provenance"] = map[string]interface{}{
+					"source_file":     sem.Provenance.SourceFile,
+					"class_name":      sem.Provenance.ClassName,
+					"method_name":     sem.Provenance.MethodName,
+					"extraction_path": sem.Provenance.ExtractionPath,
+					"stage":           sem.Provenance.Stage,
+				}
+				step.Metadata["confidence"] = sem.Confidence.Score
+				step.Metadata["confidence_reason"] = sem.Confidence.Reason
+
 				// Carry AI-expansion provenance metadata
 				if sem.AIExpanded {
-					if step.Metadata == nil {
-						step.Metadata = make(map[string]interface{})
-					}
 					step.Metadata["ai_expanded"] = true
 					step.Metadata["ai_source"] = sem.AISource
 					step.Metadata["ai_confidence"] = sem.AIConfidence
@@ -109,6 +130,13 @@ func BuildWorkflows(model *SemanticModel, index *FileIndex) ([]Workflow, []strin
 			tw.Tags = autoTag(test.Name, suite.Name)
 			tw.TestType = classifyWorkflowType(tw.Steps)
 			tw.Priority = detectWorkflowPriority(test.Name, tw.Tags)
+
+			// Compute import state and handle empty tests
+			tw.ImportState = computeWorkflowImportState(tw)
+			if tw.ImportState == StateSourceLinkedOnly {
+				tw.EmptyReason = classifyEmptyReason(allSteps)
+				warnings = append(warnings, fmt.Sprintf("test %q has 0 useful steps: %s", test.Name, tw.EmptyReason))
+			}
 
 			wf.Tests = append(wf.Tests, tw)
 		}
@@ -289,4 +317,47 @@ func detectWorkflowPriority(name string, tags []string) string {
 		return "low"
 	}
 	return "medium"
+}
+
+// ─── Import State Computation ──────────────────────────────────
+
+// computeWorkflowImportState determines the replayability state of a test.
+func computeWorkflowImportState(tw TestWorkflow) ImportState {
+	usefulSteps := 0
+	for _, s := range tw.Steps {
+		if s.Type != "unresolved_helper" {
+			usefulSteps++
+		}
+	}
+
+	if usefulSteps == 0 {
+		return StateSourceLinkedOnly
+	}
+	if len(tw.UnresolvedHelpers) > 0 {
+		return StatePartialImport
+	}
+	if tw.Confidence >= 80 || tw.Confidence == 0 {
+		return StateFullyImported
+	}
+	return StatePartialImport
+}
+
+// classifyEmptyReason determines why a test ended up with no useful steps.
+func classifyEmptyReason(allSteps []SemanticStep) EmptyTestReason {
+	if len(allSteps) == 0 {
+		return EmptyNoSteps
+	}
+
+	allHelpers := true
+	for _, s := range allSteps {
+		if s.NodeType != NodeHelperCall {
+			allHelpers = false
+			break
+		}
+	}
+	if allHelpers {
+		return EmptyAllHelpers
+	}
+
+	return EmptyNoSteps
 }

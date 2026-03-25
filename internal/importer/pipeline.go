@@ -1,6 +1,9 @@
 package importer
 
-import "fmt"
+import (
+	"fmt"
+	"time"
+)
 
 // ─── Pipeline Orchestrator ─────────────────────────────────────
 //
@@ -8,7 +11,7 @@ import "fmt"
 //
 //   Repo Scanner → Dependency Resolver → AST Parser →
 //   Semantic Analyser → Fixture Resolver → Helper Resolver →
-//   Workflow Builder → Data Classifier →
+//   AI Helper Expansion → Workflow Builder → Data Classifier →
 //   Execution Model → Result Builder
 //
 // Each stage has a single responsibility and communicates through
@@ -16,73 +19,112 @@ import "fmt"
 // stages (scanner, AST parser) and framework-agnostic from the
 // semantic layer onward — enabling future support for Cypress,
 // Selenium, Postman, and other frameworks.
+//
+// Enterprise features:
+//   - Per-stage timing and observability via PipelineTrace
+//   - Graceful degradation: non-critical stages log errors and continue
+//   - Versioned pipeline output for audit and reproducibility
 
 // RunImportPipeline runs the complete import pipeline on a cloned repository.
 func RunImportPipeline(config *ImportConfig) (*ImportResult, error) {
+	pipelineStart := time.Now()
 	var allWarnings []string
 	var allErrors []string
+	var stages []PipelineStageResult
 
 	// ── Stage 1: Repo Scanner ──────────────────────────────────
-	fmt.Println("[pipeline] Stage 1: Scanning repository...")
+	t1 := startStage("Stage 1: Scanning repository")
 	index, scanWarnings := ScanRepository(config.RepoDir)
 	allWarnings = append(allWarnings, scanWarnings...)
 
 	if len(index.SpecFiles) == 0 {
+		stages = append(stages, t1.failed(fmt.Errorf("no test files found")))
 		return nil, fmt.Errorf("no test files found in repository")
 	}
+	stages = append(stages, t1.success(map[string]int{
+		"spec_files":    len(index.SpecFiles),
+		"helper_files":  len(index.HelperFiles),
+		"fixture_files": len(index.FixtureFiles),
+	}))
 	fmt.Printf("[pipeline]   → %d spec files, %d helpers, %d fixtures, config=%v\n",
 		len(index.SpecFiles), len(index.HelperFiles), len(index.FixtureFiles), index.ConfigFound)
 
-	// Apply base URL override from config
 	if config.BaseURLOverride != "" {
 		index.BaseURL = config.BaseURLOverride
 	}
 
 	// ── Stage 2: Dependency Resolver ───────────────────────────
-	fmt.Println("[pipeline] Stage 2: Resolving dependencies...")
+	t2 := startStage("Stage 2: Resolving dependencies")
 	graph, depWarnings := ResolveDependencies(index, config.RepoDir)
 	allWarnings = append(allWarnings, depWarnings...)
+	stages = append(stages, t2.success(map[string]int{
+		"import_edges":   len(graph.Edges),
+		"resolved_files": len(graph.ResolvedFiles),
+	}))
 	fmt.Printf("[pipeline]   → %d import edges, %d new files resolved\n",
 		len(graph.Edges), len(graph.ResolvedFiles))
 
 	// ── Stage 3: AST Parser ────────────────────────────────────
-	fmt.Println("[pipeline] Stage 3: Parsing files (AST)...")
+	t3 := startStage("Stage 3: Parsing files (AST)")
 	cache, parseWarnings := ParseFiles(index, graph)
 	allWarnings = append(allWarnings, parseWarnings...)
-	fmt.Printf("[pipeline]   → %d files parsed\n", len(cache.Files))
 
 	if len(cache.Files) == 0 {
+		stages = append(stages, t3.failed(fmt.Errorf("no files could be parsed")))
 		return nil, fmt.Errorf("no files could be parsed (AST and regex both failed)")
 	}
+	stages = append(stages, t3.success(map[string]int{"files_parsed": len(cache.Files)}))
+	fmt.Printf("[pipeline]   → %d files parsed\n", len(cache.Files))
 
 	// ── Stage 4: Semantic Analyser ─────────────────────────────
-	fmt.Println("[pipeline] Stage 4: Analysing semantics...")
+	t4 := startStage("Stage 4: Analysing semantics")
 	model, semWarnings := AnalyzeSemantics(cache, index)
 	allWarnings = append(allWarnings, semWarnings...)
+
+	if len(model.Suites) == 0 {
+		stages = append(stages, t4.failed(fmt.Errorf("no test suites found")))
+		return nil, fmt.Errorf("no test suites found after semantic analysis")
+	}
+	stages = append(stages, t4.success(map[string]int{
+		"suites":           len(model.Suites),
+		"env_refs":         len(model.EnvRefs),
+		"dynamic_patterns": len(model.DynamicPatterns),
+	}))
 	fmt.Printf("[pipeline]   → %d suites, %d env refs, %d dynamic patterns\n",
 		len(model.Suites), len(model.EnvRefs), len(model.DynamicPatterns))
 
-	if len(model.Suites) == 0 {
-		return nil, fmt.Errorf("no test suites found after semantic analysis")
-	}
+	// ── Stage 4a: Semantic Naming Enhancement ──────────────────
+	t4a := startStage("Stage 4a: Enhancing semantic names")
+	EnhanceSemanticNames(model)
+	stages = append(stages, t4a.success(nil))
 
 	// ── Stage 4b: Fixture Resolver ─────────────────────────────
-	fmt.Println("[pipeline] Stage 4b: Resolving fixtures...")
+	t4b := startStage("Stage 4b: Resolving fixtures")
 	fixtureMap, fixWarnings := ResolveFixtures(cache)
 	allWarnings = append(allWarnings, fixWarnings...)
+	stages = append(stages, t4b.success(map[string]int{
+		"fixture_mappings": len(fixtureMap.FixtureToClass),
+		"class_methods":    len(fixtureMap.ClassMethods),
+	}))
 
 	// ── Stage 4c: Helper Resolver ──────────────────────────────
-	fmt.Println("[pipeline] Stage 4c: Resolving helper methods...")
+	t4c := startStage("Stage 4c: Resolving helper methods")
 	model, helperWarnings := ResolveHelpers(model, fixtureMap)
 	allWarnings = append(allWarnings, helperWarnings...)
+	stages = append(stages, t4c.success(map[string]int{"warnings": len(helperWarnings)}))
 
-	// ── Stage 4d: AI Helper Expansion ──────────────────────────
-	fmt.Println("[pipeline] Stage 4d: AI helper expansion...")
+	// ── Stage 4d: AI Helper Expansion (graceful degradation) ───
+	t4d := startStage("Stage 4d: AI helper expansion")
 	model, aiWarnings := AIExpandHelpers(model, cache, index, config)
 	allWarnings = append(allWarnings, aiWarnings...)
+	if len(aiWarnings) > 0 {
+		stages = append(stages, t4d.warning(fmt.Sprintf("%d AI warnings", len(aiWarnings)), map[string]int{"warnings": len(aiWarnings)}))
+	} else {
+		stages = append(stages, t4d.success(nil))
+	}
 
 	// ── Stage 5: Workflow Builder ──────────────────────────────
-	fmt.Println("[pipeline] Stage 5: Building workflows...")
+	t5 := startStage("Stage 5: Building workflows")
 	workflows, wfWarnings := BuildWorkflows(model, index)
 	allWarnings = append(allWarnings, wfWarnings...)
 
@@ -90,33 +132,84 @@ func RunImportPipeline(config *ImportConfig) (*ImportResult, error) {
 	for _, wf := range workflows {
 		totalTests += len(wf.Tests)
 	}
+	stages = append(stages, t5.success(map[string]int{
+		"workflows": len(workflows),
+		"tests":     totalTests,
+	}))
 	fmt.Printf("[pipeline]   → %d workflows, %d tests\n", len(workflows), totalTests)
 
-	// Infer baseURL from workflows if still empty
 	if index.BaseURL == "" {
 		index.BaseURL = InferBaseURL(workflows)
 	}
 
 	// ── Stage 6: Data & Variable Classifier ────────────────────
-	fmt.Println("[pipeline] Stage 6: Classifying data & variables...")
+	t6 := startStage("Stage 6: Classifying data & variables")
 	classified, detectedTestData, classWarnings := ClassifyData(model, workflows, cache, config)
 	allWarnings = append(allWarnings, classWarnings...)
+	stages = append(stages, t6.success(map[string]int{
+		"secrets":       len(classified.Secrets),
+		"runtime_vars":  len(classified.RuntimeVariables),
+		"test_data":     len(classified.TestData),
+		"derived_hdrs":  len(classified.DerivedHeaders),
+	}))
 	fmt.Printf("[pipeline]   → %d secrets, %d runtime vars, %d test data, %d derived headers\n",
 		len(classified.Secrets), len(classified.RuntimeVariables),
 		len(classified.TestData), len(classified.DerivedHeaders))
 
+	// ── Stage 6b: Auth Flow Detection ──────────────────────────
+	t6b := startStage("Stage 6b: Detecting auth flows")
+	authResult := DetectAuthFlows(model)
+	authMetrics := map[string]int{"login_flows": 0, "token_auth": 0, "storage_state": 0}
+	if authResult.HasLoginFlow {
+		authMetrics["login_flows"] = len(authResult.LoginURLs)
+	}
+	if authResult.HasTokenAuth {
+		authMetrics["token_auth"] = 1
+	}
+	if authResult.HasStorageState {
+		authMetrics["storage_state"] = 1
+	}
+	stages = append(stages, t6b.success(authMetrics))
+	if authResult.HasLoginFlow || authResult.HasTokenAuth || authResult.HasStorageState {
+		fmt.Printf("[pipeline]   → auth detected: login=%v, token=%v, storageState=%v\n",
+			authResult.HasLoginFlow, authResult.HasTokenAuth, authResult.HasStorageState)
+	}
+
 	// ── Stage 7: Execution Model Generator ─────────────────────
-	fmt.Println("[pipeline] Stage 7: Generating execution model...")
+	t7 := startStage("Stage 7: Generating execution model")
 	executionPlan := GenerateExecutionModel(workflows)
+	stages = append(stages, t7.success(map[string]int{
+		"ui_tests":     len(executionPlan.UITests),
+		"api_tests":    len(executionPlan.APITests),
+		"hybrid_tests": len(executionPlan.HybridTests),
+	}))
 	fmt.Printf("[pipeline]   → %d UI tests, %d API tests, %d hybrid tests\n",
 		len(executionPlan.UITests), len(executionPlan.APITests), len(executionPlan.HybridTests))
 
 	// ── Stage 8: Result Builder ────────────────────────────────
-	fmt.Println("[pipeline] Stage 8: Building result...")
+	t8 := startStage("Stage 8: Building result")
 	result := BuildResult(index, graph, workflows, classified, detectedTestData, executionPlan, allWarnings, allErrors)
+	stages = append(stages, t8.success(map[string]int{
+		"suites": result.Stats.Suites,
+		"tests":  result.Stats.TestCases,
+		"steps":  result.Stats.Steps,
+	}))
 
-	fmt.Printf("[pipeline] Import complete: %d suites, %d tests, %d steps, %d warnings\n",
-		result.Stats.Suites, result.Stats.TestCases, result.Stats.Steps, len(result.Warnings))
+	// Attach pipeline trace
+	pipelineEnd := time.Now()
+	result.Trace = &PipelineTrace{
+		StartTime:     pipelineStart,
+		EndTime:       pipelineEnd,
+		TotalDuration: pipelineEnd.Sub(pipelineStart),
+		Stages:        stages,
+		Version:       PipelineVersion,
+		RepoURL:       config.RepoURL,
+	}
+	result.AuthFlows = authResult
+
+	fmt.Printf("[pipeline] Import complete: %d suites, %d tests, %d steps, %d warnings (v%s, %dms)\n",
+		result.Stats.Suites, result.Stats.TestCases, result.Stats.Steps, len(result.Warnings),
+		PipelineVersion, result.Trace.TotalDuration.Milliseconds())
 
 	return result, nil
 }

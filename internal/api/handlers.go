@@ -1402,6 +1402,12 @@ type ImportFromGitHubOutput struct {
 		ExecutionPlan       *importer.ExecutionPlan         `json:"execution_plan,omitempty"`
 		DependencyEdges     map[string][]string             `json:"dependency_edges,omitempty"`
 		Replayability       *models.ReplayabilityStatus     `json:"replayability,omitempty"`
+		Validation          *importer.ImportValidation      `json:"validation,omitempty"`
+		Trace               *importer.PipelineTrace         `json:"trace,omitempty"`
+		ProjectConfidence   int                             `json:"project_confidence"`
+		ProjectState        importer.ImportState            `json:"project_state"`
+		PipelineVersion     string                          `json:"pipeline_version"`
+		AuthFlows           *importer.AuthFlowResult        `json:"auth_flows,omitempty"`
 		Warnings            []string                        `json:"warnings,omitempty"`
 		Errors              []string                        `json:"errors,omitempty"`
 	}
@@ -1418,16 +1424,19 @@ type ImportedSuiteInfo struct {
 
 // ImportedTestInfo carries per-test detail for the import result.
 type ImportedTestInfo struct {
-	Name              string   `json:"name"`
-	TestType          string   `json:"test_type"`
-	Tags              []string `json:"tags"`
-	StepCount         int      `json:"step_count"`
-	SourceFile        string   `json:"source_file"`
-	SourceLine        int      `json:"source_line"`
-	Priority          string   `json:"priority"`
-	Confidence        int      `json:"confidence,omitempty"`
-	UnresolvedHelpers []string `json:"unresolved_helpers,omitempty"`
-	ImportStatus      string   `json:"import_status,omitempty"`
+	Name              string                          `json:"name"`
+	TestType          string                          `json:"test_type"`
+	Tags              []string                        `json:"tags"`
+	StepCount         int                             `json:"step_count"`
+	SourceFile        string                          `json:"source_file"`
+	SourceLine        int                             `json:"source_line"`
+	Priority          string                          `json:"priority"`
+	Confidence        int                             `json:"confidence,omitempty"`
+	UnresolvedHelpers []string                        `json:"unresolved_helpers,omitempty"`
+	ImportStatus      string                          `json:"import_status,omitempty"`
+	ImportState       importer.ImportState             `json:"import_state"`
+	EmptyReason       importer.EmptyTestReason         `json:"empty_reason,omitempty"`
+	UnresolvedDeps    []importer.UnresolvedDependency  `json:"unresolved_deps,omitempty"`
 }
 
 func (s *Server) ImportFromGitHub(ctx context.Context, input *ImportFromGitHubInput) (*ImportFromGitHubOutput, error) {
@@ -1599,6 +1608,9 @@ func (s *Server) ImportFromGitHub(ctx context.Context, input *ImportFromGitHubIn
 				Confidence:        td.Confidence,
 				UnresolvedHelpers: td.UnresolvedHelpers,
 				ImportStatus:      td.ImportStatus,
+				ImportState:       td.ImportState,
+				EmptyReason:       td.EmptyReason,
+				UnresolvedDeps:    td.UnresolvedDeps,
 			})
 		}
 		suiteDetails = append(suiteDetails, info)
@@ -1625,6 +1637,12 @@ func (s *Server) ImportFromGitHub(ctx context.Context, input *ImportFromGitHubIn
 	result.Body.Warnings = pipelineResult.Warnings
 	result.Body.Errors = append(pipelineResult.Errors, dbErrors...)
 	result.Body.Replayability = replayability
+	result.Body.Validation = pipelineResult.Validation
+	result.Body.Trace = pipelineResult.Trace
+	result.Body.ProjectConfidence = pipelineResult.ProjectConfidence
+	result.Body.ProjectState = pipelineResult.ProjectState
+	result.Body.PipelineVersion = importer.PipelineVersion
+	result.Body.AuthFlows = pipelineResult.AuthFlows
 	return result, nil
 }
 
