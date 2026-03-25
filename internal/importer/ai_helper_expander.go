@@ -312,12 +312,12 @@ func shouldUseAI(helperCode string) bool {
 
 	// Look for complexity indicators
 	complexityMarkers := []string{
-		"await ", // async operations
+		"await ",                                  // async operations
 		".fill(", ".click(", ".press(", ".check(", // Playwright actions
-		".goto(", ".navigate(",                     // navigation
-		"this.", // class references
-		"for ", "if ", "while ", "switch ",          // control flow
-		".then(", ".catch(",                         // promise chains
+		".goto(", ".navigate(", // navigation
+		"this.",                            // class references
+		"for ", "if ", "while ", "switch ", // control flow
+		".then(", ".catch(", // promise chains
 	}
 
 	score := 0

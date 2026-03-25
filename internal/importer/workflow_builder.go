@@ -76,9 +76,9 @@ func BuildWorkflows(model *SemanticModel, index *FileIndex) ([]Workflow, []strin
 						Value:       sem.Value,
 						Selector:    sem.Selector,
 						Metadata: map[string]interface{}{
-							"unresolved":   true,
-							"helper_call":  sem.Action,
-							"import_note":  "Helper method could not be resolved. The underlying page-object steps were not found during import.",
+							"unresolved":  true,
+							"helper_call": sem.Action,
+							"import_note": "Helper method could not be resolved. The underlying page-object steps were not found during import.",
 						},
 					}
 					tw.Steps = append(tw.Steps, step)

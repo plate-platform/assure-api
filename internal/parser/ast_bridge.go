@@ -17,21 +17,21 @@ import (
 
 // ASTParseResult is the top-level JSON returned by ast-parser/parse.js
 type ASTParseResult struct {
-	Filename              string              `json:"filename"`
-	Imports               []ASTImport         `json:"imports"`
-	Constants             []ASTConstant       `json:"constants"`
-	TestUseConfig         ASTTestUseConfig    `json:"testUseConfig"`
-	Fixtures              []ASTFixture        `json:"fixtures"`
+	Filename              string               `json:"filename"`
+	Imports               []ASTImport          `json:"imports"`
+	Constants             []ASTConstant        `json:"constants"`
+	TestUseConfig         ASTTestUseConfig     `json:"testUseConfig"`
+	Fixtures              []ASTFixture         `json:"fixtures"`
 	FixtureClassMap       []ASTFixtureClassMap `json:"fixtureClassMap"`
-	ClassDefs             []ASTClassDef       `json:"classDefs"`
-	Helpers               []ASTHelper         `json:"helpers"`
-	Suites                []ASTSuite          `json:"suites"`
-	EnvRefs               []ASTEnvRef         `json:"envRefs"`
-	TemplateVars          []ASTTemplateVar    `json:"templateVars"`
-	DynamicPatterns       []ASTDynamicPattern `json:"dynamicPatterns"`
-	UnresolvedExpressions []ASTUnresolved     `json:"unresolvedExpressions"`
-	APICalls              []ASTStep           `json:"apiCalls"`
-	Error                 string              `json:"error,omitempty"`
+	ClassDefs             []ASTClassDef        `json:"classDefs"`
+	Helpers               []ASTHelper          `json:"helpers"`
+	Suites                []ASTSuite           `json:"suites"`
+	EnvRefs               []ASTEnvRef          `json:"envRefs"`
+	TemplateVars          []ASTTemplateVar     `json:"templateVars"`
+	DynamicPatterns       []ASTDynamicPattern  `json:"dynamicPatterns"`
+	UnresolvedExpressions []ASTUnresolved      `json:"unresolvedExpressions"`
+	APICalls              []ASTStep            `json:"apiCalls"`
+	Error                 string               `json:"error,omitempty"`
 }
 
 type ASTImport struct {
