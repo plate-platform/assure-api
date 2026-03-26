@@ -1056,7 +1056,47 @@ func (s *BrowserbaseService) executeStep(ctx context.Context, step *models.TestS
 		// But usually AI will provide one.
 		return nil
 
+	case "assert_url", "assert_url_contains":
+		var currentURL string
+		err := chromedp.Run(ctx, chromedp.Location(&currentURL))
+		if err != nil {
+			return err
+		}
+		if step.Action == "assert_url" {
+			if step.Value != "" && currentURL != step.Value {
+				return fmt.Errorf("assertion failed: expected URL '%s', got '%s'", step.Value, currentURL)
+			}
+		} else {
+			if step.Value != "" && !strings.Contains(currentURL, step.Value) {
+				return fmt.Errorf("assertion failed: expected URL to contain '%s', got '%s'", step.Value, currentURL)
+			}
+		}
+		return nil
+
+	case "assert_title":
+		var title string
+		err := chromedp.Run(ctx, chromedp.Title(&title))
+		if err != nil {
+			return err
+		}
+		if step.Value != "" && title != step.Value {
+			return fmt.Errorf("assertion failed: expected title '%s', got '%s'", step.Value, title)
+		}
+		return nil
+
 	case "assert", "assert_contains":
+		if selector == "" {
+			// No selector — check page URL as fallback for page-level assertions
+			var currentURL string
+			err := chromedp.Run(ctx, chromedp.Location(&currentURL))
+			if err != nil {
+				return err
+			}
+			if step.Value != "" && !strings.Contains(currentURL, step.Value) {
+				return fmt.Errorf("assertion failed: expected URL to contain '%s', got '%s'", step.Value, currentURL)
+			}
+			return nil
+		}
 		var text string
 		err := chromedp.Run(ctx, chromedp.Text(selector, &text, selectorOption))
 		if err != nil {
@@ -1210,6 +1250,34 @@ func (s *BrowserbaseService) executeStep(ctx context.Context, step *models.TestS
 		}
 		fmt.Printf("⚠️  Skipping unresolved helper step: %s\n", helperName)
 		return fmt.Errorf("unresolved helper: %s — the helper method's steps could not be imported. Edit this test to replace the helper call with concrete steps (fill, click, etc.)", helperName)
+
+	case "network_route":
+		// Network routing/interception steps detected during import.
+		// Log structured metadata and return descriptive skip info.
+		desc := step.Description
+		if desc == "" {
+			desc = step.Action
+		}
+		meta := step.Metadata
+		routeURL := ""
+		behavior := ""
+		if meta != nil {
+			if v, ok := meta["route_url"].(string); ok {
+				routeURL = v
+			}
+			if v, ok := meta["route_behavior"].(string); ok {
+				behavior = v
+			}
+		}
+		detail := desc
+		if routeURL != "" {
+			detail += " [" + routeURL + "]"
+		}
+		if behavior != "" {
+			detail += " (behavior: " + behavior + ")"
+		}
+		fmt.Printf("⚠️  Skipping network routing step: %s\n", detail)
+		return fmt.Errorf("network routing step: %s — this step validates network interception behavior and cannot be converted to a browser action", detail)
 
 	default:
 		return fmt.Errorf("unknown step type: %s", actionType)

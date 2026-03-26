@@ -7,21 +7,21 @@ import (
 
 // PipelineStageResult holds timing and outcome for a single pipeline stage.
 type PipelineStageResult struct {
-	Name     string        `json:"name"`
-	Duration time.Duration `json:"duration_ms"`
-	Status   string        `json:"status"` // "success", "warning", "error", "skipped"
-	Error    string        `json:"error,omitempty"`
+	Name     string         `json:"name"`
+	Duration time.Duration  `json:"duration_ms"`
+	Status   string         `json:"status"` // "success", "warning", "error", "skipped"
+	Error    string         `json:"error,omitempty"`
 	Metrics  map[string]int `json:"metrics,omitempty"` // key counts from this stage
 }
 
 // PipelineTrace records the full execution trace of an import pipeline run.
 type PipelineTrace struct {
-	StartTime    time.Time             `json:"start_time"`
-	EndTime      time.Time             `json:"end_time"`
-	TotalDuration time.Duration        `json:"total_duration_ms"`
-	Stages       []PipelineStageResult `json:"stages"`
-	Version      string                `json:"version"`
-	RepoURL      string                `json:"repo_url,omitempty"`
+	StartTime     time.Time             `json:"start_time"`
+	EndTime       time.Time             `json:"end_time"`
+	TotalDuration time.Duration         `json:"total_duration_ms"`
+	Stages        []PipelineStageResult `json:"stages"`
+	Version       string                `json:"version"`
+	RepoURL       string                `json:"repo_url,omitempty"`
 }
 
 // PipelineVersion is the current import pipeline version.

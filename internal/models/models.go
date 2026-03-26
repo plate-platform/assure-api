@@ -375,8 +375,9 @@ type SecretAlias struct {
 // that is NOT user data but part of the framework API.
 type FrameworkConstruct struct {
 	Expression string `json:"expression"`
-	Kind       string `json:"kind"`    // matcher, locator, assertion
-	Context    string `json:"context"` // value, selector, assertion
+	Kind       string `json:"kind"`            // matcher, locator, assertion
+	Context    string `json:"context"`         // value, selector, assertion
+	Count      int    `json:"count,omitempty"` // Occurrence count (after dedup)
 }
 
 // ReplayabilityDetail provides per-test status for the replayability summary.
@@ -436,13 +437,17 @@ type ClassifiedVariables struct {
 // DynamicPattern represents a detected runtime data generation pattern
 // (e.g., Date.now(), faker.internet.email(), uuid()) that should NOT be frozen at import time.
 type DynamicPattern struct {
-	Type       string `json:"type"`       // timestamp, uuid, faker, random, nanoid
-	Expression string `json:"expression"` // The original call expression
-	Strategy   string `json:"strategy"`   // How to handle at runtime: "generate", "parameterize", "freeze"
+	Type         string `json:"type"`                    // timestamp, uuid, faker, random, nanoid
+	Expression   string `json:"expression"`              // The original call expression
+	Strategy     string `json:"strategy"`                // How to handle at runtime: "generate", "parameterize", "freeze"
+	ExampleValue string `json:"example_value,omitempty"` // Runtime example: faker.person.firstName() → "Emily"
 }
 
 // UnresolvedExpr represents an expression the parser could not fully resolve.
 type UnresolvedExpr struct {
-	Expression string `json:"expression"`
-	Context    string `json:"context"` // "value", "object_reference", "spread_in_object"
+	Expression   string `json:"expression"`
+	Context      string `json:"context"`                 // "value", "object_reference", "spread_in_object"
+	SourceFile   string `json:"source_file,omitempty"`   // File where the expression was found
+	Severity     string `json:"severity,omitempty"`      // blocking, execution-risk, assertion-risk, low-impact
+	SuggestedFix string `json:"suggested_fix,omitempty"` // Auto-fix suggestion
 }

@@ -1408,6 +1408,7 @@ type ImportFromGitHubOutput struct {
 		ProjectState        importer.ImportState            `json:"project_state"`
 		PipelineVersion     string                          `json:"pipeline_version"`
 		AuthFlows           *importer.AuthFlowResult        `json:"auth_flows,omitempty"`
+		RunReadiness        *importer.RunReadiness          `json:"run_readiness,omitempty"`
 		Warnings            []string                        `json:"warnings,omitempty"`
 		Errors              []string                        `json:"errors,omitempty"`
 	}
@@ -1424,19 +1425,23 @@ type ImportedSuiteInfo struct {
 
 // ImportedTestInfo carries per-test detail for the import result.
 type ImportedTestInfo struct {
-	Name              string                          `json:"name"`
-	TestType          string                          `json:"test_type"`
-	Tags              []string                        `json:"tags"`
-	StepCount         int                             `json:"step_count"`
-	SourceFile        string                          `json:"source_file"`
-	SourceLine        int                             `json:"source_line"`
-	Priority          string                          `json:"priority"`
-	Confidence        int                             `json:"confidence,omitempty"`
-	UnresolvedHelpers []string                        `json:"unresolved_helpers,omitempty"`
-	ImportStatus      string                          `json:"import_status,omitempty"`
-	ImportState       importer.ImportState             `json:"import_state"`
-	EmptyReason       importer.EmptyTestReason         `json:"empty_reason,omitempty"`
-	UnresolvedDeps    []importer.UnresolvedDependency  `json:"unresolved_deps,omitempty"`
+	Name                  string                          `json:"name"`
+	TestType              string                          `json:"test_type"`
+	Tags                  []string                        `json:"tags"`
+	StepCount             int                             `json:"step_count"`
+	SourceFile            string                          `json:"source_file"`
+	SourceLine            int                             `json:"source_line"`
+	Priority              string                          `json:"priority"`
+	Confidence            int                             `json:"confidence,omitempty"`
+	UnresolvedHelpers     []string                        `json:"unresolved_helpers,omitempty"`
+	ImportStatus          string                          `json:"import_status,omitempty"`
+	ImportState           importer.ImportState            `json:"import_state"`
+	EmptyReason           importer.EmptyTestReason        `json:"empty_reason,omitempty"`
+	UnresolvedDeps        []importer.UnresolvedDependency `json:"unresolved_deps,omitempty"`
+	ConfidenceExplanation *importer.ConfidenceExplanation `json:"confidence_explanation,omitempty"`
+	Classification        importer.TestClassification     `json:"classification,omitempty"`
+	UnsupportedPatterns   []string                        `json:"unsupported_patterns,omitempty"`
+	RouteDetails          []importer.RouteDetail          `json:"route_details,omitempty"`
 }
 
 func (s *Server) ImportFromGitHub(ctx context.Context, input *ImportFromGitHubInput) (*ImportFromGitHubOutput, error) {
@@ -1598,19 +1603,23 @@ func (s *Server) ImportFromGitHub(ctx context.Context, input *ImportFromGitHubIn
 		}
 		for _, td := range sd.Tests {
 			info.Tests = append(info.Tests, ImportedTestInfo{
-				Name:              td.Name,
-				TestType:          td.TestType,
-				Tags:              td.Tags,
-				StepCount:         td.StepCount,
-				SourceFile:        td.SourceFile,
-				SourceLine:        td.SourceLine,
-				Priority:          td.Priority,
-				Confidence:        td.Confidence,
-				UnresolvedHelpers: td.UnresolvedHelpers,
-				ImportStatus:      td.ImportStatus,
-				ImportState:       td.ImportState,
-				EmptyReason:       td.EmptyReason,
-				UnresolvedDeps:    td.UnresolvedDeps,
+				Name:                  td.Name,
+				TestType:              td.TestType,
+				Tags:                  td.Tags,
+				StepCount:             td.StepCount,
+				SourceFile:            td.SourceFile,
+				SourceLine:            td.SourceLine,
+				Priority:              td.Priority,
+				Confidence:            td.Confidence,
+				UnresolvedHelpers:     td.UnresolvedHelpers,
+				ImportStatus:          td.ImportStatus,
+				ImportState:           td.ImportState,
+				EmptyReason:           td.EmptyReason,
+				UnresolvedDeps:        td.UnresolvedDeps,
+				ConfidenceExplanation: td.ConfidenceExplanation,
+				Classification:        td.Classification,
+				UnsupportedPatterns:   td.UnsupportedPatterns,
+				RouteDetails:          td.RouteDetails,
 			})
 		}
 		suiteDetails = append(suiteDetails, info)
@@ -1643,6 +1652,7 @@ func (s *Server) ImportFromGitHub(ctx context.Context, input *ImportFromGitHubIn
 	result.Body.ProjectState = pipelineResult.ProjectState
 	result.Body.PipelineVersion = importer.PipelineVersion
 	result.Body.AuthFlows = pipelineResult.AuthFlows
+	result.Body.RunReadiness = pipelineResult.RunReadiness
 	return result, nil
 }
 

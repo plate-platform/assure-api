@@ -451,6 +451,25 @@ function deepTraverse(ast, ctx, code) {
           const desc = { name, loc: locOf(path.node), beforeEach: [], afterEach: [], tests: [] };
           describeStack.push(desc);
           ctx.describes.push(desc);
+
+          // Collect constants declared in the describe scope (e.g. const productApiUrl = "...")
+          // so that route variables and other references resolve to actual values.
+          const describeFn = args_[args_.length - 1];
+          if ((t.isArrowFunctionExpression(describeFn) || t.isFunctionExpression(describeFn)) && t.isBlockStatement(describeFn.body)) {
+            for (const stmt of describeFn.body.body) {
+              if (t.isVariableDeclaration(stmt)) {
+                for (const decl of stmt.declarations) {
+                  if (t.isIdentifier(decl.id) && decl.init) {
+                    const val = extractStaticValue(decl.init);
+                    if (val !== null && val !== undefined) {
+                      ctx.constants[decl.id.name] = { value: val, kind: stmt.kind, loc: locOf(stmt) };
+                    }
+                  }
+                }
+              }
+            }
+          }
+
           path.traverse({
             CallExpression(inner) {
               handleInsideDescribe(inner, desc, ctx, code);
@@ -639,6 +658,10 @@ function matchCallToStep(callExpr, ctx, code) {
     };
   }
 
+  // ---- Network routing / interception: page.route(), context.route(), etc. ----
+  const networkStep = matchNetworkRouting(callExpr, ctx, code);
+  if (networkStep) return networkStep;
+
   // ---- page.click / page.locator().click() ----
   const pageAction = matchPageAction(callExpr, ctx, code);
   if (pageAction) return pageAction;
@@ -705,6 +728,250 @@ const LOCATOR_METHODS = new Set([
   "getByTestId", "getByRole", "getByText", "getByPlaceholder",
   "getByLabel", "getByAltText", "getByTitle", "locator", "nth", "first", "last",
 ]);
+
+// ---------------------------------------------------------------------------
+// Network routing / interception pattern detection
+// Detects: page.route(), context.route(), browser.newContext(),
+//          request.newContext(), *.dispose(), page.waitForResponse(),
+//          page.routeFromHAR(), route.fulfill(), route.abort(), route.continue()
+// ---------------------------------------------------------------------------
+const NETWORK_ROUTE_PATTERNS = {
+  route:            { objects: ["page", "context"],  action: "set_route_handler",    label: "Intercept route" },
+  routeFromHAR:     { objects: ["page", "context"],  action: "route_from_har",       label: "Route from HAR" },
+  unroute:          { objects: ["page", "context"],  action: "remove_route_handler", label: "Remove route handler" },
+  waitForResponse:  { objects: ["page"],             action: "wait_for_response",    label: "Wait for response" },
+  waitForRequest:   { objects: ["page"],             action: "wait_for_request",     label: "Wait for request" },
+  newContext:        { objects: ["browser", "request"], action: "new_context",        label: "Create new context" },
+};
+
+const ROUTE_HANDLER_METHODS = new Set(["fulfill", "abort", "continue", "fetch", "fallback"]);
+const DISPOSE_METHODS = new Set(["dispose", "close"]);
+
+/**
+ * Derive a human-readable alias from a URL pattern.
+ * e.g. "https://api.practicesoftwaretesting.com/products?**" → "product API"
+ */
+function deriveRouteAlias(url) {
+  if (!url || url === "[complex]") return null;
+  try {
+    // Strip glob/regex patterns
+    let clean = url.replace(/\*+/g, "").replace(/[?&]+$/, "").replace(/\?$/, "");
+    // Try to extract path segment
+    const match = clean.match(/\/([a-z][\w-]*)\s*$/i);
+    if (match) {
+      // "products" → "product", "users" → "user"
+      let seg = match[1].replace(/-/g, " ");
+      if (seg.endsWith("s") && seg.length > 3) seg = seg.slice(0, -1);
+      return seg + " API";
+    }
+    // Fallback: use hostname
+    const hostMatch = clean.match(/:\/\/(?:api\.)?([^./]+)/);
+    if (hostMatch) return hostMatch[1] + " API";
+  } catch { /* ignore */ }
+  return null;
+}
+
+/**
+ * Analyse the route handler callback body to extract behavior metadata.
+ * Returns: { actions: string[], behavior: string, httpMethod: string|null }
+ */
+function analyzeRouteHandler(handlerNode) {
+  const result = { actions: [], behavior: "unknown", httpMethod: null };
+  if (!handlerNode) return result;
+
+  const fn = t.isArrowFunctionExpression(handlerNode) || t.isFunctionExpression(handlerNode) ? handlerNode : null;
+  if (!fn || !t.isBlockStatement(fn.body)) return result;
+
+  const actionSet = new Set();
+
+  function scanNode(node) {
+    if (!node) return;
+    if (t.isCallExpression(node) || (t.isAwaitExpression(node) && t.isCallExpression(node.argument))) {
+      const call = t.isAwaitExpression(node) ? node.argument : node;
+      const c = call.callee;
+      if (t.isMemberExpression(c)) {
+        const m = c.property.name || c.property.value;
+        if (ROUTE_HANDLER_METHODS.has(m)) {
+          actionSet.add(m);
+        }
+        // page.request.fetch or route.fetch
+        if (m === "fetch") {
+          actionSet.add("fetch");
+        }
+        // Detect HTTP method in fetch options
+        if (m === "fetch" && call.arguments.length > 1) {
+          const opts = call.arguments[1];
+          if (t.isObjectExpression(opts)) {
+            for (const prop of opts.properties) {
+              if (t.isObjectProperty(prop) && (prop.key.name === "method" || prop.key.value === "method")) {
+                const v = extractStaticValue(prop.value);
+                if (v) result.httpMethod = String(v).toUpperCase();
+              }
+            }
+          }
+        }
+      }
+    }
+    // Recurse into child nodes
+    for (const key of Object.keys(node)) {
+      if (key === "type" || key === "loc" || key === "start" || key === "end") continue;
+      const child = node[key];
+      if (Array.isArray(child)) {
+        for (const item of child) {
+          if (item && typeof item === "object" && item.type) scanNode(item);
+        }
+      } else if (child && typeof child === "object" && child.type) {
+        scanNode(child);
+      }
+    }
+  }
+
+  for (const stmt of fn.body.body) {
+    scanNode(stmt);
+  }
+
+  result.actions = Array.from(actionSet);
+  // Determine high-level behavior
+  if (actionSet.has("fulfill")) result.behavior = "fulfill";
+  else if (actionSet.has("abort")) result.behavior = "abort";
+  else if (actionSet.has("fetch") && actionSet.has("continue")) result.behavior = "fetch_and_continue";
+  else if (actionSet.has("continue")) result.behavior = "continue";
+  else if (actionSet.has("fetch")) result.behavior = "fetch";
+  else if (actionSet.has("fallback")) result.behavior = "fallback";
+  return result;
+}
+
+function matchNetworkRouting(callExpr, ctx, code) {
+  const callee = callExpr.callee;
+  const args_ = callExpr.arguments;
+
+  if (!t.isMemberExpression(callee)) return null;
+
+  const method = callee.property.name || callee.property.value;
+  const obj = callee.object;
+
+  // ---- page.route(pattern, handler), context.route(), page.routeFromHAR(), etc. ----
+  if (t.isIdentifier(obj) && NETWORK_ROUTE_PATTERNS[method]) {
+    const pat = NETWORK_ROUTE_PATTERNS[method];
+    if (pat.objects.includes(obj.name)) {
+      const rawValue = args_.length > 0 ? resolveValue(args_[0], ctx) : "";
+      const isResolved = rawValue.startsWith("http") || rawValue.startsWith("/") || rawValue.includes("*");
+      const variableName = (args_.length > 0 && t.isIdentifier(args_[0])) ? args_[0].name : null;
+      const alias = deriveRouteAlias(rawValue);
+
+      // Analyze handler callback for behavior metadata
+      const handlerNode = args_.length > 1 ? args_[1] : null;
+      const handlerInfo = (method === "route") ? analyzeRouteHandler(handlerNode) : { actions: [], behavior: "unknown", httpMethod: null };
+
+      // Build descriptive title
+      let description;
+      if (method === "route" || method === "unroute") {
+        const target = alias || (isResolved ? rawValue : (variableName || rawValue));
+        description = `${pat.label}: ${target}`;
+        if (handlerInfo.behavior !== "unknown" && method === "route") {
+          const behaviorLabels = {
+            fulfill: "respond with mock data",
+            abort: "block request",
+            fetch_and_continue: "intercept → fetch original → continue",
+            continue: "passthrough (continue)",
+            fetch: "fetch original response",
+            fallback: "fallback to next handler",
+          };
+          description += ` (${behaviorLabels[handlerInfo.behavior] || handlerInfo.behavior})`;
+        }
+      } else if (method === "waitForResponse" || method === "waitForRequest") {
+        const target = alias || (isResolved ? rawValue : (variableName || rawValue));
+        description = `Wait for ${alias || "response"}: ${isResolved ? rawValue : target}`;
+      } else {
+        description = `${pat.label}: ${rawValue}`;
+      }
+
+      const step = {
+        type: "network_route",
+        action: pat.action,
+        url: rawValue,
+        target: `${obj.name}.${method}`,
+        description,
+        value: rawValue,
+        selectorType: "network",
+        metadata: {
+          route_url: rawValue,
+          route_url_resolved: isResolved,
+          route_alias: alias,
+          route_behavior: handlerInfo.behavior,
+          handler_actions: handlerInfo.actions,
+        },
+      };
+      if (variableName) step.metadata.route_variable = variableName;
+      if (handlerInfo.httpMethod) step.metadata.http_method = handlerInfo.httpMethod;
+      if (!isResolved && variableName) {
+        step.metadata.unresolved_warning = `Route pattern '${variableName}' could not be resolved to a URL`;
+        step.metadata.confidence_level = "low";
+      } else {
+        step.metadata.confidence_level = isResolved ? "high" : "medium";
+      }
+      return step;
+    }
+  }
+
+  // ---- route.fulfill(), route.abort(), route.continue(), route.fetch() ----
+  if (t.isIdentifier(obj) && ROUTE_HANDLER_METHODS.has(method)) {
+    // Extract handler options if available (e.g. route.fulfill({ status: 200, body: '...' }))
+    const meta = { handler_method: method };
+    if (args_.length > 0 && t.isObjectExpression(args_[0])) {
+      const opts = args_[0];
+      for (const prop of opts.properties) {
+        if (!t.isObjectProperty(prop)) continue;
+        const key = prop.key.name || prop.key.value;
+        const val = extractStaticValue(prop.value);
+        if (key === "status") meta.response_status = val;
+        if (key === "contentType") meta.content_type = val;
+        if (key === "method") meta.http_method = String(val || "").toUpperCase();
+      }
+    }
+    return {
+      type: "network_route",
+      action: `route_${method}`,
+      target: `${obj.name}.${method}`,
+      description: `Route handler: ${method}()` + (meta.response_status ? ` [status ${meta.response_status}]` : ""),
+      selectorType: "network",
+      metadata: meta,
+    };
+  }
+
+  // ---- *.dispose(), *.close() on context-like objects ----
+  if (t.isIdentifier(obj) && DISPOSE_METHODS.has(method)) {
+    const objName = obj.name;
+    if (/context|ctx|apiContext|adminContext|customerContext|browser/i.test(objName)) {
+      return {
+        type: "network_route",
+        action: "context_dispose",
+        target: `${objName}.${method}`,
+        description: `Dispose context: ${objName}.${method}()`,
+        selectorType: "network",
+        metadata: { lifecycle_action: "dispose", target_object: objName },
+      };
+    }
+  }
+
+  // ---- page.request.fetch(route.request()) — nested member call ----
+  if (t.isMemberExpression(obj) && t.isIdentifier(obj.object) && t.isIdentifier(obj.property)) {
+    const outerObj = obj.object.name;
+    const innerProp = obj.property.name || obj.property.value;
+    if (outerObj === "page" && innerProp === "request" && method === "fetch") {
+      return {
+        type: "network_route",
+        action: "request_fetch",
+        target: "page.request.fetch",
+        description: "Fetch intercepted request via page.request",
+        selectorType: "network",
+        metadata: { handler_method: "fetch", fetch_type: "page_request" },
+      };
+    }
+  }
+
+  return null;
+}
 
 function matchPageAction(callExpr, ctx, code) {
   // Walk the member chain to find the action and selector

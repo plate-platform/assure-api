@@ -69,17 +69,21 @@ func BuildResult(
 			sd.StepCount += len(tw.Steps)
 
 			td := TestDetail{
-				Name:           tw.Name,
-				TestType:       tw.TestType,
-				Tags:           tw.Tags,
-				StepCount:      len(tw.Steps),
-				SourceFile:     tw.SourceFile,
-				SourceLine:     tw.SourceLine,
-				Priority:       tw.Priority,
-				Confidence:     tw.Confidence,
-				ImportState:    tw.ImportState,
-				EmptyReason:    tw.EmptyReason,
-				UnresolvedDeps: tw.UnresolvedDeps,
+				Name:                  tw.Name,
+				TestType:              tw.TestType,
+				Tags:                  tw.Tags,
+				StepCount:             len(tw.Steps),
+				SourceFile:            tw.SourceFile,
+				SourceLine:            tw.SourceLine,
+				Priority:              tw.Priority,
+				Confidence:            tw.Confidence,
+				ImportState:           tw.ImportState,
+				EmptyReason:           tw.EmptyReason,
+				UnresolvedDeps:        tw.UnresolvedDeps,
+				ConfidenceExplanation: buildConfidenceExplanation(tw),
+				Classification:        tw.Classification,
+				UnsupportedPatterns:   tw.UnsupportedPatterns,
+				RouteDetails:          tw.RouteDetails,
 			}
 			for _, uh := range tw.UnresolvedHelpers {
 				td.UnresolvedHelpers = append(td.UnresolvedHelpers, uh.ObjectName+"."+uh.MethodName+"()")
@@ -112,6 +116,12 @@ func BuildResult(
 
 	// Pre-run validation
 	result.Validation = computeValidation(classified, index, result)
+
+	// Run readiness
+	result.RunReadiness = computeRunReadiness(result)
+
+	// Enrich classified data for the health report
+	enrichClassifiedData(classified)
 
 	return result
 }
@@ -218,6 +228,256 @@ func FlattenVariables(classified *models.ClassifiedVariables) []models.VariableD
 	return all
 }
 
+// buildConfidenceExplanation analyses a TestWorkflow and produces a
+// detailed factor-by-factor confidence breakdown.
+func buildConfidenceExplanation(tw TestWorkflow) *ConfidenceExplanation {
+	var factors []ConfidenceFactor
+
+	// Factor 1: Steps extracted from Playwright actions
+	concreteSteps := 0
+	aiSteps := 0
+	helperSteps := 0
+	hasAssertions := false
+	hasNavigation := false
+	hasDynamic := false
+	hasNormalized := false
+
+	for _, step := range tw.Steps {
+		meta := step.Metadata
+		if meta != nil {
+			if v, ok := meta["ai_expanded"]; ok && v == true {
+				aiSteps++
+			}
+			if v, ok := meta["confidence_reason"]; ok {
+				reason, _ := v.(string)
+				if strings.Contains(reason, "AI") {
+					aiSteps++
+				}
+			}
+		}
+		switch {
+		case step.Type == "unresolved_helper" || step.Type == "helper_call":
+			helperSteps++
+		case step.Type == "network_route":
+			// Network route steps are detected but not executable
+			concreteSteps++
+		default:
+			concreteSteps++
+		}
+		if step.Type == "assert" || strings.HasPrefix(step.Action, "assert") {
+			hasAssertions = true
+			if meta != nil {
+				if _, ok := meta["matcher_expression"]; ok {
+					hasNormalized = true
+				}
+			}
+		}
+		if step.Type == "navigate" {
+			hasNavigation = true
+		}
+		if step.Value != "" && (strings.Contains(step.Value, "${") || strings.Contains(step.Value, "process.env")) {
+			hasDynamic = true
+		}
+	}
+
+	totalSteps := len(tw.Steps)
+
+	// Concrete steps extracted
+	if concreteSteps > 0 {
+		factors = append(factors, ConfidenceFactor{
+			Label:  "Steps extracted from Playwright actions",
+			Status: "pass",
+			Impact: 0,
+		})
+	} else if totalSteps == 0 {
+		factors = append(factors, ConfidenceFactor{
+			Label:  "No extractable steps found",
+			Status: "fail",
+			Impact: -50,
+		})
+	}
+
+	// Selectors resolved
+	resolvedSelectors := 0
+	for _, step := range tw.Steps {
+		if step.Selector != "" {
+			resolvedSelectors++
+		}
+	}
+	if resolvedSelectors > 0 {
+		factors = append(factors, ConfidenceFactor{
+			Label:  "Selectors resolved (" + itoa(resolvedSelectors) + " steps)",
+			Status: "pass",
+			Impact: 0,
+		})
+	}
+
+	// Navigation present
+	if hasNavigation {
+		factors = append(factors, ConfidenceFactor{
+			Label:  "Navigation step detected",
+			Status: "pass",
+			Impact: 0,
+		})
+	}
+
+	// Assertions present
+	if hasAssertions {
+		factors = append(factors, ConfidenceFactor{
+			Label:  "Assertions present",
+			Status: "pass",
+			Impact: 0,
+		})
+	} else if totalSteps > 0 {
+		factors = append(factors, ConfidenceFactor{
+			Label:  "No assertions — test has no verification",
+			Status: "warn",
+			Impact: -5,
+		})
+	}
+
+	// Normalized assertions
+	if hasNormalized {
+		factors = append(factors, ConfidenceFactor{
+			Label:  "Assertion expressions normalized",
+			Status: "warn",
+			Impact: 0,
+		})
+	}
+
+	// AI-expanded steps
+	if aiSteps > 0 {
+		factors = append(factors, ConfidenceFactor{
+			Label:  "AI-expanded steps (" + itoa(aiSteps) + ") — review recommended",
+			Status: "warn",
+			Impact: -10,
+		})
+	}
+
+	// Unresolved helpers
+	if len(tw.UnresolvedHelpers) > 0 {
+		names := make([]string, 0, len(tw.UnresolvedHelpers))
+		for _, uh := range tw.UnresolvedHelpers {
+			names = append(names, uh.ObjectName+"."+uh.MethodName+"()")
+		}
+		factors = append(factors, ConfidenceFactor{
+			Label:  "Unresolved helpers: " + strings.Join(names, ", "),
+			Status: "fail",
+			Impact: -20,
+		})
+	}
+
+	// Network routing / unsupported patterns
+	if len(tw.UnsupportedPatterns) > 0 {
+		factors = append(factors, ConfidenceFactor{
+			Label:  "Network routing APIs detected: " + strings.Join(tw.UnsupportedPatterns, ", "),
+			Status: "warn",
+			Impact: -15,
+		})
+		// Show route details if available
+		for _, rd := range tw.RouteDetails {
+			label := "Route: " + rd.URLPattern
+			if rd.Alias != "" {
+				label = "Route: " + rd.Alias + " (" + rd.URLPattern + ")"
+			}
+			if rd.Behavior != "" && rd.Behavior != "unknown" {
+				label += " → " + rd.Behavior
+			}
+			status := "warn"
+			impact := -5
+			if !rd.IsResolved {
+				status = "fail"
+				impact = -10
+				label += " [unresolved variable: " + rd.Variable + "]"
+			}
+			factors = append(factors, ConfidenceFactor{
+				Label:  label,
+				Status: status,
+				Impact: impact,
+			})
+		}
+	}
+
+	// Classification-based factors
+	if tw.Classification == ClassificationNetworkRouting {
+		factors = append(factors, ConfidenceFactor{
+			Label:  "Test classified as Network Routing — validates network interception behavior",
+			Status: "warn",
+			Impact: -5,
+		})
+	} else if tw.Classification == ClassificationFrameworkBehavior {
+		factors = append(factors, ConfidenceFactor{
+			Label:  "Test classified as Framework Behavior — validates Playwright internals",
+			Status: "warn",
+			Impact: -5,
+		})
+	}
+
+	// Blocking first step — test cannot start execution
+	if len(tw.Steps) > 0 && (tw.Steps[0].Type == "unresolved_helper" || tw.Steps[0].Type == "helper_call") {
+		factors = append(factors, ConfidenceFactor{
+			Label:  "First step is unresolved — test cannot execute",
+			Status: "fail",
+			Impact: -40,
+		})
+	}
+
+	// Dynamic variables
+	if hasDynamic {
+		factors = append(factors, ConfidenceFactor{
+			Label:  "Dynamic variable detected in step values",
+			Status: "warn",
+			Impact: -5,
+		})
+	}
+
+	// Unresolved dependencies
+	if len(tw.UnresolvedDeps) > 0 {
+		for _, dep := range tw.UnresolvedDeps {
+			factors = append(factors, ConfidenceFactor{
+				Label:  "Unresolved " + dep.Kind + ": " + dep.Name,
+				Status: "warn",
+				Impact: -5,
+			})
+		}
+	}
+
+	level := "high"
+	if tw.Confidence < 80 {
+		level = "medium"
+	}
+	if tw.Confidence < 50 {
+		level = "low"
+	}
+
+	return &ConfidenceExplanation{
+		Score:   tw.Confidence,
+		Level:   level,
+		Factors: factors,
+	}
+}
+
+// itoa converts int to string without importing strconv.
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	s := ""
+	neg := false
+	if n < 0 {
+		neg = true
+		n = -n
+	}
+	for n > 0 {
+		s = string(rune('0'+n%10)) + s
+		n /= 10
+	}
+	if neg {
+		s = "-" + s
+	}
+	return s
+}
+
 // InferBaseURL extracts a base URL from workflow navigate steps when
 // no baseURL was found in config.
 func InferBaseURL(workflows []Workflow) string {
@@ -242,4 +502,179 @@ func InferBaseURL(workflows []Workflow) string {
 		}
 	}
 	return ""
+}
+
+// computeRunReadiness calculates how many tests are ready to execute.
+func computeRunReadiness(result *ImportResult) *RunReadiness {
+	rr := &RunReadiness{}
+	for _, sd := range result.SuiteDetails {
+		for _, td := range sd.Tests {
+			rr.Total++
+			switch td.ImportState {
+			case StateFullyImported:
+				rr.TestsReady++
+			case StateNeedsConfig:
+				rr.TestsNeedConfig++
+			case StatePartialImport:
+				rr.TestsPartial++
+			case StateSourceLinkedOnly:
+				rr.TestsPartial++
+			default:
+				if td.Confidence >= 80 {
+					rr.TestsReady++
+				} else {
+					rr.TestsPartial++
+				}
+			}
+		}
+	}
+	if rr.Total > 0 {
+		rr.PercentReady = rr.TestsReady * 100 / rr.Total
+	}
+	return rr
+}
+
+// enrichClassifiedData adds ExampleValues to DynamicPatterns, Severity
+// and SuggestedFix to UnresolvedExprs, and deduplicates FrameworkConstructs.
+func enrichClassifiedData(classified *models.ClassifiedVariables) {
+	if classified == nil {
+		return
+	}
+
+	// 1. DynamicPattern example values
+	for i := range classified.DynamicPatterns {
+		dp := &classified.DynamicPatterns[i]
+		dp.ExampleValue = dynamicPatternExample(dp.Type, dp.Expression)
+	}
+
+	// 2. UnresolvedExpr severity & suggested fix
+	for i := range classified.Unresolved {
+		ue := &classified.Unresolved[i]
+		ue.Severity = classifyUnresolvedSeverity(ue)
+		ue.SuggestedFix = suggestedFixForUnresolved(ue)
+	}
+
+	// 3. Dedup FrameworkConstructs by expression
+	if len(classified.FrameworkConstructs) > 0 {
+		seen := map[string]int{} // expression -> index in deduped
+		var deduped []models.FrameworkConstruct
+		for _, fc := range classified.FrameworkConstructs {
+			if idx, ok := seen[fc.Expression]; ok {
+				deduped[idx].Count++
+			} else {
+				seen[fc.Expression] = len(deduped)
+				fc.Count = 1
+				deduped = append(deduped, fc)
+			}
+		}
+		classified.FrameworkConstructs = deduped
+	}
+}
+
+// dynamicPatternExample returns a representative generated value.
+func dynamicPatternExample(patternType, expression string) string {
+	lower := strings.ToLower(expression)
+	switch patternType {
+	case "faker":
+		if strings.Contains(lower, "firstname") || strings.Contains(lower, "first_name") {
+			return "Emily"
+		}
+		if strings.Contains(lower, "lastname") || strings.Contains(lower, "last_name") {
+			return "Johnson"
+		}
+		if strings.Contains(lower, "fullname") || strings.Contains(lower, "name") {
+			return "Emily Johnson"
+		}
+		if strings.Contains(lower, "email") {
+			return "emily.johnson@example.com"
+		}
+		if strings.Contains(lower, "phone") {
+			return "+1-555-0123"
+		}
+		if strings.Contains(lower, "company") {
+			return "Acme Corp"
+		}
+		if strings.Contains(lower, "address") || strings.Contains(lower, "street") {
+			return "123 Main St"
+		}
+		if strings.Contains(lower, "city") {
+			return "San Francisco"
+		}
+		if strings.Contains(lower, "word") {
+			return "lorem"
+		}
+		if strings.Contains(lower, "sentence") {
+			return "Lorem ipsum dolor sit amet."
+		}
+		if strings.Contains(lower, "number") || strings.Contains(lower, "int") {
+			return "42"
+		}
+		if strings.Contains(lower, "url") {
+			return "https://example.com/path"
+		}
+		return "<generated>"
+	case "uuid":
+		return "550e8400-e29b-41d4-a716-446655440000"
+	case "nanoid":
+		return "V1StGXR8_Z5jdHi6B-myT"
+	case "timestamp":
+		return "1719849600000"
+	case "random":
+		if strings.Contains(lower, "math.random") {
+			return "0.7342"
+		}
+		return "8472"
+	}
+	return ""
+}
+
+// classifyUnresolvedSeverity determines the impact of an unresolved expression.
+func classifyUnresolvedSeverity(ue *models.UnresolvedExpr) string {
+	lower := strings.ToLower(ue.Expression)
+
+	// Blocking: navigation/setup-critical references
+	if strings.Contains(lower, "baseurl") || strings.Contains(lower, "base_url") ||
+		strings.Contains(lower, "login") || strings.Contains(lower, "auth") {
+		return "blocking"
+	}
+
+	// Execution risk: object references that will cause runtime errors
+	if ue.Context == "object_reference" || ue.Context == "spread_in_object" {
+		return "execution-risk"
+	}
+
+	// Assertion risk: used in expect/assert
+	if strings.Contains(lower, "expect") || strings.Contains(lower, "assert") ||
+		strings.Contains(lower, "tocontain") || strings.Contains(lower, "tobe") {
+		return "assertion-risk"
+	}
+
+	return "low-impact"
+}
+
+// suggestedFixForUnresolved returns a plain-text fix suggestion.
+func suggestedFixForUnresolved(ue *models.UnresolvedExpr) string {
+	lower := strings.ToLower(ue.Expression)
+
+	if ue.Context == "spread_in_object" {
+		return "Extract spread properties into explicit key-value pairs"
+	}
+	if ue.Context == "object_reference" {
+		return "Replace object reference with a variable or inline the value"
+	}
+	if strings.Contains(lower, "process.env") {
+		name := ue.Expression
+		if idx := strings.LastIndex(name, "."); idx >= 0 {
+			name = name[idx+1:]
+		}
+		return "Add " + name + " to project variables"
+	}
+	if strings.Contains(lower, "config") || strings.Contains(lower, "baseurl") {
+		return "Set value in project configuration"
+	}
+	if strings.Contains(lower, "helper") || strings.Contains(lower, "utils") {
+		return "Inline the helper logic or mark as fixture"
+	}
+
+	return "Review and replace with a literal value or variable"
 }

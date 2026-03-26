@@ -100,21 +100,22 @@ type ASTTest struct {
 }
 
 type ASTStep struct {
-	Type              string            `json:"type"`
-	Action            string            `json:"action"`
-	Method            string            `json:"method,omitempty"`
-	URL               string            `json:"url,omitempty"`
-	Selector          string            `json:"selector,omitempty"`
-	SelectorType      string            `json:"selectorType,omitempty"`
-	Value             string            `json:"value,omitempty"`
-	Target            string            `json:"target,omitempty"`
-	Description       string            `json:"description,omitempty"`
-	Headers           map[string]string `json:"headers,omitempty"`
-	Body              interface{}       `json:"body,omitempty"`
-	ResultVar         string            `json:"resultVar,omitempty"`
-	MatcherExpression string            `json:"matcher_expression,omitempty"`
-	Negated           bool              `json:"negated,omitempty"`
-	SubjectLabel      string            `json:"subject_label,omitempty"`
+	Type              string                 `json:"type"`
+	Action            string                 `json:"action"`
+	Method            string                 `json:"method,omitempty"`
+	URL               string                 `json:"url,omitempty"`
+	Selector          string                 `json:"selector,omitempty"`
+	SelectorType      string                 `json:"selectorType,omitempty"`
+	Value             string                 `json:"value,omitempty"`
+	Target            string                 `json:"target,omitempty"`
+	Description       string                 `json:"description,omitempty"`
+	Headers           map[string]string      `json:"headers,omitempty"`
+	Body              interface{}            `json:"body,omitempty"`
+	ResultVar         string                 `json:"resultVar,omitempty"`
+	MatcherExpression string                 `json:"matcher_expression,omitempty"`
+	Negated           bool                   `json:"negated,omitempty"`
+	SubjectLabel      string                 `json:"subject_label,omitempty"`
+	Metadata          map[string]interface{} `json:"metadata,omitempty"`
 }
 
 type ASTEnvRef struct {

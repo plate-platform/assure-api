@@ -13,13 +13,13 @@ import "strings"
 
 // AuthFlowResult captures detected authentication patterns.
 type AuthFlowResult struct {
-	HasLoginFlow    bool     `json:"has_login_flow"`
-	HasStorageState bool     `json:"has_storage_state"`
-	HasTokenAuth    bool     `json:"has_token_auth"`
-	LoginURLs       []string `json:"login_urls,omitempty"`
+	HasLoginFlow     bool     `json:"has_login_flow"`
+	HasStorageState  bool     `json:"has_storage_state"`
+	HasTokenAuth     bool     `json:"has_token_auth"`
+	LoginURLs        []string `json:"login_urls,omitempty"`
 	CredentialFields []string `json:"credential_fields,omitempty"`
-	AuthStepIndices []int    `json:"auth_step_indices,omitempty"` // indices into the step list
-	StorageStatePath string  `json:"storage_state_path,omitempty"`
+	AuthStepIndices  []int    `json:"auth_step_indices,omitempty"` // indices into the step list
+	StorageStatePath string   `json:"storage_state_path,omitempty"`
 }
 
 // DetectAuthFlows scans the semantic model for authentication patterns.

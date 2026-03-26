@@ -147,10 +147,10 @@ func RunImportPipeline(config *ImportConfig) (*ImportResult, error) {
 	classified, detectedTestData, classWarnings := ClassifyData(model, workflows, cache, config)
 	allWarnings = append(allWarnings, classWarnings...)
 	stages = append(stages, t6.success(map[string]int{
-		"secrets":       len(classified.Secrets),
-		"runtime_vars":  len(classified.RuntimeVariables),
-		"test_data":     len(classified.TestData),
-		"derived_hdrs":  len(classified.DerivedHeaders),
+		"secrets":      len(classified.Secrets),
+		"runtime_vars": len(classified.RuntimeVariables),
+		"test_data":    len(classified.TestData),
+		"derived_hdrs": len(classified.DerivedHeaders),
 	}))
 	fmt.Printf("[pipeline]   → %d secrets, %d runtime vars, %d test data, %d derived headers\n",
 		len(classified.Secrets), len(classified.RuntimeVariables),

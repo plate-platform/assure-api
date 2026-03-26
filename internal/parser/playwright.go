@@ -827,6 +827,11 @@ func resolveValueRef(raw string, ctx *parseContext) string {
 
 // parseLineWithContext tries context-aware parsing first, then falls back to standard parseLine.
 func parseLineWithContext(line string, stepNum int, ctx *parseContext) *models.TestStep {
+	// Try network routing pattern matching first
+	if step := matchNetworkRouting(line); step != nil {
+		step.StepNumber = stepNum
+		return step
+	}
 	// Try variable-based action matching first
 	if step := matchVarAction(line, ctx); step != nil {
 		step.StepNumber = stepNum
@@ -1099,6 +1104,169 @@ func matchAPIRequest(line string, ctx *parseContext) *models.TestStep {
 	return step
 }
 
+// matchNetworkRouting detects Playwright network routing/interception patterns
+// and produces structured metadata including resolved URL, route behavior, and
+// confidence level.
+func matchNetworkRouting(line string) *models.TestStep {
+	// page.route(pattern, handler) or context.route(pattern, handler)
+	routeRe := regexp.MustCompile(`(?:await\s+)?(?:page|context)\.route\s*\(\s*([^,]+)`)
+	if m := routeRe.FindStringSubmatch(line); m != nil {
+		raw := strings.TrimSpace(m[1])
+		url := strings.Trim(raw, `"'`+"`")
+		isResolved := strings.HasPrefix(url, "http") || strings.HasPrefix(url, "/") || strings.Contains(url, "*")
+		alias := deriveRouteAliasGo(url)
+		desc := "Intercept route: "
+		if alias != "" {
+			desc += alias
+		} else {
+			desc += url
+		}
+		meta := map[string]interface{}{
+			"network_action":     "set_route_handler",
+			"non_executable":     true,
+			"route_url":          url,
+			"route_url_resolved": isResolved,
+			"route_alias":        alias,
+			"confidence_level":   "high",
+		}
+		if !isResolved {
+			meta["route_variable"] = url
+			meta["confidence_level"] = "low"
+			meta["unresolved_warning"] = "Route pattern '" + url + "' could not be resolved to a URL"
+		}
+		return &models.TestStep{
+			Type: "network_route", Action: "set_route_handler",
+			Description: desc, URL: url, Target: "page.route",
+			Metadata: meta,
+		}
+	}
+	// page.routeFromHAR(...)
+	if regexp.MustCompile(`(?:await\s+)?(?:page|context)\.routeFromHAR\s*\(`).MatchString(line) {
+		return &models.TestStep{
+			Type: "network_route", Action: "route_from_har",
+			Description: "Route from HAR file",
+			Metadata: map[string]interface{}{
+				"network_action": "route_from_har", "non_executable": true,
+				"confidence_level": "medium",
+			},
+		}
+	}
+	// route.fulfill(), route.abort(), route.continue()
+	routeHandlerRe := regexp.MustCompile(`(?:await\s+)?route\.(fulfill|abort|continue|fetch)\s*\(`)
+	if m := routeHandlerRe.FindStringSubmatch(line); m != nil {
+		return &models.TestStep{
+			Type: "network_route", Action: "route_" + m[1],
+			Description: "Route handler: " + m[1] + "()",
+			Metadata: map[string]interface{}{
+				"network_action": "route_" + m[1], "non_executable": true,
+				"handler_method": m[1], "confidence_level": "high",
+			},
+		}
+	}
+	// page.waitForResponse(pattern) or page.waitForRequest(pattern)
+	waitRe := regexp.MustCompile(`(?:await\s+)?page\.(waitForResponse|waitForRequest)\s*\(\s*([^)]+)`)
+	if m := waitRe.FindStringSubmatch(line); m != nil {
+		raw := strings.Trim(strings.TrimSpace(m[2]), `"'`+"`")
+		isResolved := strings.HasPrefix(raw, "http") || strings.HasPrefix(raw, "/") || strings.Contains(raw, "*")
+		alias := deriveRouteAliasGo(raw)
+		desc := "Wait for "
+		if alias != "" {
+			desc += alias + " response"
+		} else {
+			desc += "response: " + raw
+		}
+		action := camelToSnake(m[1])
+		return &models.TestStep{
+			Type: "network_route", Action: action,
+			Description: desc, URL: raw,
+			Metadata: map[string]interface{}{
+				"network_action":     m[1],
+				"non_executable":     true,
+				"route_url":          raw,
+				"route_url_resolved": isResolved,
+				"route_alias":        alias,
+				"confidence_level":   ternaryStr(isResolved, "high", "low"),
+			},
+		}
+	}
+	// browser.newContext() or request.newContext()
+	if regexp.MustCompile(`(?:await\s+)?(?:browser|request)\.newContext\s*\(`).MatchString(line) {
+		return &models.TestStep{
+			Type: "network_route", Action: "new_context",
+			Description: "Create new browser/request context",
+			Metadata: map[string]interface{}{
+				"network_action": "new_context", "non_executable": true,
+				"lifecycle_action": "create", "confidence_level": "high",
+			},
+		}
+	}
+	// context.dispose(), apiContext.dispose(), *.close()
+	disposeRe := regexp.MustCompile(`(?:await\s+)?(\w*(?:context|ctx|Context)\w*)\.(?:dispose|close)\s*\(`)
+	if m := disposeRe.FindStringSubmatch(line); m != nil {
+		return &models.TestStep{
+			Type: "network_route", Action: "context_dispose",
+			Description: "Dispose context: " + m[1],
+			Metadata: map[string]interface{}{
+				"network_action": "context_dispose", "non_executable": true,
+				"lifecycle_action": "dispose", "target_object": m[1],
+				"confidence_level": "high",
+			},
+		}
+	}
+	// page.request.fetch(...)
+	if regexp.MustCompile(`(?:await\s+)?page\.request\.fetch\s*\(`).MatchString(line) {
+		return &models.TestStep{
+			Type: "network_route", Action: "request_fetch",
+			Description: "Fetch intercepted request via page.request",
+			Metadata: map[string]interface{}{
+				"network_action": "request_fetch", "non_executable": true,
+				"handler_method": "fetch", "fetch_type": "page_request",
+				"confidence_level": "high",
+			},
+		}
+	}
+	return nil
+}
+
+// deriveRouteAliasGo extracts a human-readable alias from a URL pattern.
+func deriveRouteAliasGo(url string) string {
+	if url == "" || url == "[complex]" {
+		return ""
+	}
+	clean := regexp.MustCompile(`\*+`).ReplaceAllString(url, "")
+	clean = strings.TrimRight(clean, "?&")
+	// Try path segment
+	segRe := regexp.MustCompile(`/([a-zA-Z][\w-]*)\s*$`)
+	if m := segRe.FindStringSubmatch(clean); m != nil {
+		seg := strings.ReplaceAll(m[1], "-", " ")
+		if len(seg) > 3 && strings.HasSuffix(seg, "s") {
+			seg = seg[:len(seg)-1]
+		}
+		return seg + " API"
+	}
+	// Try hostname
+	hostRe := regexp.MustCompile(`://(?:api\.)?([^./]+)`)
+	if m := hostRe.FindStringSubmatch(clean); m != nil {
+		return m[1] + " API"
+	}
+	return ""
+}
+
+// camelToSnake converts camelCase to snake_case.
+func camelToSnake(s string) string {
+	re := regexp.MustCompile(`[A-Z]`)
+	return re.ReplaceAllStringFunc(s, func(c string) string {
+		return "_" + strings.ToLower(c)
+	})
+}
+
+func ternaryStr(cond bool, a, b string) string {
+	if cond {
+		return a
+	}
+	return b
+}
+
 func matchPageAction(line string) *models.TestStep {
 	if regexp.MustCompile(`(?:page|this\.page)\.goBack\s*\(`).MatchString(line) {
 		return &models.TestStep{
@@ -1210,6 +1378,20 @@ func matchAssertWithContext(line string, ctx *parseContext) *models.TestStep {
 		SelectorType: loc.selectorType,
 		Target:       loc.value,
 		Value:        value,
+	}
+}
+
+// pageAssertionAction maps page-level Playwright assertions to executor actions.
+func pageAssertionAction(assertion string) string {
+	switch assertion {
+	case "toHaveURL":
+		return "assert_url"
+	case "toContainURL":
+		return "assert_url_contains"
+	case "toHaveTitle":
+		return "assert_title"
+	default:
+		return "assert"
 	}
 }
 
@@ -1762,9 +1944,10 @@ func matchAssert(line string) *models.TestStep {
 		}
 		value, _ := extractQuotedString(line, m[1])
 		if value != "" {
+			action := pageAssertionAction(assertion)
 			return &models.TestStep{
 				Type:        "assert",
-				Action:      "assert",
+				Action:      action,
 				Description: fmt.Sprintf("Assert page %s%s: %s", negStr, camelToWords(assertion), value),
 				Value:       value,
 			}

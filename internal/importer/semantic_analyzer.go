@@ -96,6 +96,7 @@ func AnalyzeSemantics(cache *ASTCache, index *FileIndex) (*SemanticModel, []stri
 				model.UnresolvedExprs = append(model.UnresolvedExprs, models.UnresolvedExpr{
 					Expression: u.Expression,
 					Context:    u.Context,
+					SourceFile: relPath,
 				})
 			}
 		}
@@ -152,6 +153,7 @@ func classifyStep(s parser.ASTStep, sourceFile string, context string) SemanticS
 		MatcherExpression: s.MatcherExpression,
 		Negated:           s.Negated,
 		SubjectLabel:      s.SubjectLabel,
+		Metadata:          s.Metadata,
 		Provenance: StepProvenance{
 			SourceFile:     sourceFile,
 			ExtractionPath: []string{context},
@@ -178,6 +180,8 @@ func classifyStep(s parser.ASTStep, sourceFile string, context string) SemanticS
 		sem.NodeType = NodeScreenshot
 	case "helper_call":
 		sem.NodeType = NodeHelperCall
+	case "network_route":
+		sem.NodeType = NodeNetworkRoute
 	default:
 		// UI actions: click, fill, check, hover, selectOption, press, dblclick, etc.
 		sem.NodeType = NodeUIAction

@@ -2,6 +2,7 @@ package importer
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/plate-platform/assure-api/internal/parser"
@@ -67,6 +68,24 @@ func resolveStepList(steps []SemanticStep, fixtures *FixtureMap, warnings *[]str
 		objectName := parts[0]
 		methodName := parts[1]
 
+		// ── API request fixture detection ──
+		// Patterns like apiRequest.post(url, body), request.get(url), etc.
+		if isAPIRequestObject(objectName) {
+			if apiStep, ok := resolveAPIRequestStep(step, objectName, methodName); ok {
+				resolved = append(resolved, apiStep)
+				continue
+			}
+		}
+
+		// ── Response operation detection ──
+		// Patterns like response.json(), response.status(), res.text(), etc.
+		if isResponseObject(objectName) {
+			if respStep, ok := resolveResponseStep(step, objectName, methodName); ok {
+				resolved = append(resolved, respStep)
+				continue
+			}
+		}
+
 		// Try to resolve via fixture map: objectName → ClassName
 		className, fixtured := fixtures.FixtureToClass[objectName]
 		if !fixtured {
@@ -94,6 +113,164 @@ func resolveStepList(steps []SemanticStep, fixtures *FixtureMap, warnings *[]str
 	}
 
 	return resolved
+}
+
+// ── API Request Fixture Detection ──────────────────────────────
+
+// isAPIRequestObject returns true if the object name is a known API
+// request fixture (apiRequest, request, api, apiContext, etc.).
+func isAPIRequestObject(name string) bool {
+	lower := strings.ToLower(name)
+	switch lower {
+	case "apirequest", "request", "api", "apicontext", "apirequestcontext":
+		return true
+	}
+	return false
+}
+
+// httpMethods maps method names to canonical HTTP verbs.
+var httpMethods = map[string]string{
+	"post":    "POST",
+	"get":     "GET",
+	"put":     "PUT",
+	"patch":   "PATCH",
+	"delete":  "DELETE",
+	"head":    "HEAD",
+	"options": "OPTIONS",
+	"fetch":   "GET",
+}
+
+// resolveAPIRequestStep converts e.g. apiRequest.post(/users/login, body)
+// into a proper NodeAPICall semantic step.
+func resolveAPIRequestStep(step SemanticStep, objectName, methodName string) (SemanticStep, bool) {
+	method, isHTTP := httpMethods[strings.ToLower(methodName)]
+	if !isHTTP {
+		return SemanticStep{}, false
+	}
+
+	// Extract URL and body from the step's existing fields or description.
+	url := step.URL
+	if url == "" {
+		url = step.Value
+	}
+	if url == "" {
+		url = extractURLFromDescription(step.Description)
+	}
+
+	apiStep := SemanticStep{
+		NodeType:    NodeAPICall,
+		Action:      "api_" + strings.ToLower(method),
+		Method:      method,
+		URL:         url,
+		Body:        step.Body,
+		Headers:     step.Headers,
+		Value:       step.Value,
+		Target:      fmt.Sprintf("%s %s", method, url),
+		Description: fmt.Sprintf("API %s %s", method, url),
+		Provenance: StepProvenance{
+			SourceFile:     step.Provenance.SourceFile,
+			ClassName:      "",
+			MethodName:     "",
+			ExtractionPath: []string{"spec", "fixture_api", objectName, methodName},
+			Stage:          "helper_resolver",
+		},
+		Confidence: StepConfidence{
+			Score:  85,
+			Reason: fmt.Sprintf("resolved API fixture %s.%s() → %s", objectName, methodName, method),
+		},
+	}
+	return apiStep, true
+}
+
+// extractURLFromDescription extracts a URL or path from a description string
+// like "Call apiRequest.post(/users/login, {email: ...})".
+func extractURLFromDescription(desc string) string {
+	// Look for a path starting with /
+	re := regexp.MustCompile(`\((/[^,)]+)`)
+	if m := re.FindStringSubmatch(desc); len(m) > 1 {
+		return strings.TrimSpace(m[1])
+	}
+	return ""
+}
+
+// ── Response Operation Detection ───────────────────────────────
+
+// isResponseObject returns true if the object name refers to an API response.
+func isResponseObject(name string) bool {
+	lower := strings.ToLower(name)
+	switch lower {
+	case "response", "resp", "res", "apiresponse":
+		return true
+	}
+	return false
+}
+
+// responseExtractionMethods maps response method calls to step types.
+var responseExtractionMethods = map[string]string{
+	"json":    "response_body",
+	"text":    "response_body",
+	"body":    "response_body",
+	"status":  "response_status",
+	"ok":      "response_status",
+	"headers": "response_headers",
+}
+
+// resolveResponseStep converts e.g. response.json() into a data
+// extraction step (EXTRACT_JSON, STORE response.body, etc.).
+func resolveResponseStep(step SemanticStep, objectName, methodName string) (SemanticStep, bool) {
+	stepType, known := responseExtractionMethods[strings.ToLower(methodName)]
+	if !known {
+		return SemanticStep{}, false
+	}
+
+	var nodeType SemanticNodeType
+	var desc, action string
+
+	switch stepType {
+	case "response_status":
+		// status() / ok() → assertion on the response status
+		nodeType = NodeAssertion
+		action = "assert_response_status"
+		desc = "Assert API response status"
+		if step.Value != "" {
+			desc = fmt.Sprintf("Assert response status is %s", step.Value)
+		}
+	case "response_headers":
+		nodeType = NodeDataExtraction
+		action = "extract_headers"
+		desc = "Extract response headers"
+	default:
+		// json() / text() / body() → data extraction, not a separate assertion
+		nodeType = NodeDataExtraction
+		action = "extract_json"
+		if strings.ToLower(methodName) == "text" {
+			action = "extract_text"
+		}
+		resultName := objectName
+		if step.ResultVar != "" {
+			resultName = step.ResultVar
+		}
+		desc = fmt.Sprintf("Store %s.body as JSON", resultName)
+	}
+
+	respStep := SemanticStep{
+		NodeType:    nodeType,
+		Action:      action,
+		Value:       step.Value,
+		Target:      objectName + "." + methodName + "()",
+		Description: desc,
+		ResultVar:   step.ResultVar,
+		Provenance: StepProvenance{
+			SourceFile:     step.Provenance.SourceFile,
+			ExtractionPath: []string{"spec", "response_op", objectName, methodName},
+			Stage:          "helper_resolver",
+		},
+		Confidence: StepConfidence{
+			Score:  95,
+			Reason: fmt.Sprintf("resolved response extraction %s.%s()", objectName, methodName),
+		},
+	}
+	return respStep, true
 }
 
 // inlineASTSteps converts AST steps from a helper method body
@@ -185,6 +362,8 @@ func CollectUnresolvedHelpers(steps []SemanticStep) []UnresolvedHelper {
 // ComputeConfidence calculates an import confidence score (0-100)
 // using per-step confidence scores when available, falling back to
 // resolved-vs-unresolved ratio.
+// If the first step is an unresolved helper (blocking setup position),
+// confidence is capped at 40 since the test cannot execute.
 func ComputeConfidence(steps []SemanticStep) int {
 	if len(steps) == 0 {
 		return 0
@@ -202,5 +381,13 @@ func ComputeConfidence(steps []SemanticStep) int {
 		}
 	}
 	_ = hasPerStep
-	return total / len(steps)
+	score := total / len(steps)
+
+	// Cap confidence when first step is an unresolved helper — the test
+	// cannot start execution, so it should never show as "high".
+	if steps[0].NodeType == NodeHelperCall && score > 40 {
+		score = 40
+	}
+
+	return score
 }

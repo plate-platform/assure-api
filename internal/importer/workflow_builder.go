@@ -101,15 +101,17 @@ func BuildWorkflows(model *SemanticModel, index *FileIndex) ([]Workflow, []strin
 				if step.Metadata == nil {
 					step.Metadata = make(map[string]interface{})
 				}
-				step.Metadata["provenance"] = map[string]interface{}{
-					"source_file":     sem.Provenance.SourceFile,
-					"class_name":      sem.Provenance.ClassName,
-					"method_name":     sem.Provenance.MethodName,
-					"extraction_path": sem.Provenance.ExtractionPath,
-					"stage":           sem.Provenance.Stage,
-				}
+				// Flat provenance for easy frontend access
+				step.Metadata["source_file"] = sem.Provenance.SourceFile
+				step.Metadata["class_name"] = sem.Provenance.ClassName
+				step.Metadata["method_name"] = sem.Provenance.MethodName
+				step.Metadata["extraction_path"] = strings.Join(sem.Provenance.ExtractionPath, " → ")
+				step.Metadata["stage"] = sem.Provenance.Stage
 				step.Metadata["confidence"] = sem.Confidence.Score
 				step.Metadata["confidence_reason"] = sem.Confidence.Reason
+
+				// Assign execution phase for frontend grouping
+				step.Metadata["execution_phase"] = classifyExecutionPhase(sem.NodeType)
 
 				// Carry AI-expansion provenance metadata
 				if sem.AIExpanded {
@@ -130,6 +132,12 @@ func BuildWorkflows(model *SemanticModel, index *FileIndex) ([]Workflow, []strin
 			tw.Tags = autoTag(test.Name, suite.Name)
 			tw.TestType = classifyWorkflowType(tw.Steps)
 			tw.Priority = detectWorkflowPriority(test.Name, tw.Tags)
+
+			// Classify test and detect unsupported patterns
+			tw.Classification, tw.UnsupportedPatterns = classifyTestNature(tw.Steps, allSteps)
+
+			// Extract structured route details from network routing steps
+			tw.RouteDetails = extractRouteDetails(tw.Steps, test.SourceFile)
 
 			// Compute import state and handle empty tests
 			tw.ImportState = computeWorkflowImportState(tw)
@@ -165,8 +173,14 @@ func semanticToTestStep(sem SemanticStep, stepNum int, baseURL string, defaultHe
 	// Resolve relative URLs
 	switch sem.NodeType {
 	case NodeNavigation:
-		if step.URL != "" && strings.HasPrefix(step.URL, "/") && baseURL != "" {
-			step.URL = strings.TrimRight(baseURL, "/") + step.URL
+		if step.URL == "" && baseURL != "" {
+			// No URL at all — use baseURL (e.g. page.goto() from config)
+			step.URL = strings.TrimRight(baseURL, "/")
+			step.Description = fmt.Sprintf("Navigate to %s", step.URL)
+			step.Target = step.URL
+		} else if step.URL != "" && !strings.HasPrefix(step.URL, "http") && baseURL != "" {
+			// Relative path — prepend baseURL
+			step.URL = strings.TrimRight(baseURL, "/") + "/" + strings.TrimLeft(step.URL, "/")
 			step.Description = fmt.Sprintf("Navigate to %s", step.URL)
 			step.Target = step.URL
 		}
@@ -209,6 +223,45 @@ func semanticToTestStep(sem SemanticStep, stepNum int, baseURL string, defaultHe
 				step.Metadata["subject_label"] = sem.SubjectLabel
 			}
 		}
+	case NodeDataExtraction:
+		// Data extraction steps (response.json(), response.text(), etc.)
+		if step.Metadata == nil {
+			step.Metadata = make(map[string]interface{})
+		}
+		step.Metadata["extraction_type"] = sem.Action
+		if sem.ResultVar != "" {
+			step.Metadata["result_var"] = sem.ResultVar
+		}
+	case NodeNetworkRoute:
+		// Network routing / interception steps — carry forward rich metadata from AST
+		if step.Metadata == nil {
+			step.Metadata = make(map[string]interface{})
+		}
+		step.Metadata["network_action"] = sem.Action
+		step.Metadata["non_executable"] = true
+		step.Metadata["import_note"] = "Network routing pattern detected. This step validates network behavior and cannot be converted to a UI step."
+		// Propagate structured route metadata from AST parser
+		if sem.Metadata != nil {
+			for _, key := range []string{
+				"route_url", "route_url_resolved", "route_alias", "route_variable",
+				"route_behavior", "handler_actions", "http_method", "confidence_level",
+				"unresolved_warning", "handler_method", "response_status", "content_type",
+				"lifecycle_action", "target_object", "fetch_type",
+			} {
+				if v, ok := sem.Metadata[key]; ok {
+					step.Metadata[key] = v
+				}
+			}
+		}
+		// Apply execution ordering hint
+		switch sem.Action {
+		case "set_route_handler", "route_from_har":
+			step.Metadata["execution_order"] = "before_navigation"
+		case "wait_for_response", "wait_for_request":
+			step.Metadata["execution_order"] = "after_navigation"
+		case "context_dispose":
+			step.Metadata["execution_order"] = "teardown"
+		}
 	}
 
 	return step
@@ -222,12 +275,16 @@ func semanticTypeToStepType(nodeType SemanticNodeType, action string) string {
 		return "api"
 	case NodeAssertion:
 		return "assert"
+	case NodeDataExtraction:
+		return "extract"
 	case NodeWait:
 		return "wait"
 	case NodeScreenshot:
 		return "screenshot"
 	case NodeHelperCall:
 		return "helper_call"
+	case NodeNetworkRoute:
+		return "network_route"
 	case NodeUIAction:
 		if action != "" {
 			return action
@@ -235,6 +292,23 @@ func semanticTypeToStepType(nodeType SemanticNodeType, action string) string {
 		return "click"
 	default:
 		return "click"
+	}
+}
+
+// classifyExecutionPhase returns a human-friendly phase label for
+// step grouping in the UI runner (e.g. "api_setup", "browser").
+func classifyExecutionPhase(nodeType SemanticNodeType) string {
+	switch nodeType {
+	case NodeAPICall, NodeDataExtraction:
+		return "api_setup"
+	case NodeNavigation, NodeUIAction, NodeWait, NodeScreenshot:
+		return "browser"
+	case NodeAssertion:
+		return "verification"
+	case NodeNetworkRoute:
+		return "network_setup"
+	default:
+		return "browser"
 	}
 }
 
@@ -274,16 +348,22 @@ func autoTag(testName, suiteName string) []string {
 func classifyWorkflowType(steps []models.TestStep) string {
 	hasUI := false
 	hasAPI := false
+	hasNetwork := false
 	for _, s := range steps {
 		switch s.Type {
 		case "api":
 			hasAPI = true
+		case "network_route":
+			hasNetwork = true
 		case "navigate", "click", "fill", "check", "hover", "selectOption",
 			"dblclick", "press", "type", "focus", "clear", "screenshot":
 			hasUI = true
 		case "assert":
 			// Assertions don't determine type
 		}
+	}
+	if hasNetwork {
+		return "e2e" // network routing tests are still e2e, classification handles the rest
 	}
 	if hasAPI && !hasUI {
 		return "api"
@@ -333,6 +413,9 @@ func computeWorkflowImportState(tw TestWorkflow) ImportState {
 	if usefulSteps == 0 {
 		return StateSourceLinkedOnly
 	}
+	if len(tw.UnsupportedPatterns) > 0 {
+		return StatePartialImport
+	}
 	if len(tw.UnresolvedHelpers) > 0 {
 		return StatePartialImport
 	}
@@ -360,4 +443,127 @@ func classifyEmptyReason(allSteps []SemanticStep) EmptyTestReason {
 	}
 
 	return EmptyNoSteps
+}
+
+// ─── Test Classification ───────────────────────────────────────
+
+// networkRouteActions are step actions that indicate network routing/interception.
+var networkRouteActions = map[string]string{
+	"set_route_handler":    "page.route()",
+	"route_from_har":       "page.routeFromHAR()",
+	"remove_route_handler": "page.unroute()",
+	"wait_for_response":    "page.waitForResponse()",
+	"wait_for_request":     "page.waitForRequest()",
+	"new_context":          "browser.newContext()",
+	"context_dispose":      "context.dispose()",
+	"route_fulfill":        "route.fulfill()",
+	"route_abort":          "route.abort()",
+	"route_continue":       "route.continue()",
+	"route_fetch":          "route.fetch()",
+	"request_fetch":        "page.request.fetch()",
+}
+
+// classifyTestNature determines the classification and unsupported patterns of a test.
+func classifyTestNature(steps []models.TestStep, semanticSteps []SemanticStep) (TestClassification, []string) {
+	hasUI := false
+	hasAPI := false
+	hasNetwork := false
+	var unsupported []string
+	seen := make(map[string]bool)
+
+	for _, s := range steps {
+		switch s.Type {
+		case "navigate", "click", "fill", "check", "hover", "selectOption",
+			"dblclick", "press", "type", "focus", "clear", "screenshot":
+			hasUI = true
+		case "api":
+			hasAPI = true
+		case "network_route":
+			hasNetwork = true
+			if label, ok := networkRouteActions[s.Action]; ok && !seen[label] {
+				unsupported = append(unsupported, label)
+				seen[label] = true
+			}
+		}
+	}
+
+	// Also check semantic steps for patterns that may have been filtered
+	for _, sem := range semanticSteps {
+		if sem.NodeType == NodeNetworkRoute {
+			hasNetwork = true
+			if label, ok := networkRouteActions[sem.Action]; ok && !seen[label] {
+				unsupported = append(unsupported, label)
+				seen[label] = true
+			}
+		}
+	}
+
+	if hasNetwork {
+		if hasUI || hasAPI {
+			return ClassificationNetworkRouting, unsupported
+		}
+		return ClassificationFrameworkBehavior, unsupported
+	}
+	if hasAPI && !hasUI {
+		return ClassificationAPITest, nil
+	}
+	if hasAPI && hasUI {
+		return ClassificationHybrid, nil
+	}
+	return ClassificationUIFlow, nil
+}
+
+// extractRouteDetails builds structured RouteDetail records from network routing steps.
+func extractRouteDetails(steps []models.TestStep, sourceFile string) []RouteDetail {
+	var details []RouteDetail
+	for _, s := range steps {
+		if s.Type != "network_route" {
+			continue
+		}
+		// Only produce RouteDetail for primary route actions, not handler internals
+		if s.Action != "set_route_handler" && s.Action != "wait_for_response" && s.Action != "wait_for_request" && s.Action != "route_from_har" {
+			continue
+		}
+		rd := RouteDetail{
+			SourceFile: sourceFile,
+			Confidence: "high",
+			IsResolved: true,
+		}
+		meta := s.Metadata
+		if meta != nil {
+			if v, ok := meta["route_url"].(string); ok && v != "" {
+				rd.URLPattern = v
+			}
+			if v, ok := meta["route_alias"].(string); ok && v != "" {
+				rd.Alias = v
+			}
+			if v, ok := meta["route_variable"].(string); ok && v != "" {
+				rd.Variable = v
+			}
+			if v, ok := meta["route_behavior"].(string); ok && v != "" {
+				rd.Behavior = v
+			}
+			if v, ok := meta["http_method"].(string); ok && v != "" {
+				rd.HTTPMethod = v
+			}
+			if v, ok := meta["confidence_level"].(string); ok && v != "" {
+				rd.Confidence = v
+			}
+			if v, ok := meta["route_url_resolved"].(bool); ok {
+				rd.IsResolved = v
+			}
+			if v, ok := meta["handler_actions"].([]interface{}); ok {
+				for _, a := range v {
+					if str, ok := a.(string); ok {
+						rd.Actions = append(rd.Actions, str)
+					}
+				}
+			}
+		}
+		if rd.URLPattern == "" {
+			rd.URLPattern = s.URL
+		}
+		details = append(details, rd)
+	}
+	return details
 }
