@@ -28,13 +28,17 @@ import (
 
 // BrowserbaseService handles cloud browser automation
 type BrowserbaseService struct {
-	config      *config.Config
-	db          *database.SupabaseClient
-	aiService   *AIService
-	robustClick *RobustClickService
-	httpClient  *http.Client
-	sessions    map[string]*BrowserSession
-	mu          sync.RWMutex
+	config        *config.Config
+	db            *database.SupabaseClient
+	aiService     *AIService
+	robustClick   *RobustClickService
+	healingEngine *HealingEngine
+	httpClient    *http.Client
+	sessions      map[string]*BrowserSession
+	mu            sync.RWMutex
+	// apiRunner is injected after construction so hybrid tests (API + UI)
+	// can execute API steps inline without spawning a second runner.
+	apiRunner *APIRunnerService
 }
 
 // BrowserSession represents an active browser session
@@ -98,12 +102,13 @@ func resolvePlaywrightLocator(selector string) string {
 func NewBrowserbaseService(cfg *config.Config, db *database.SupabaseClient, ai *AIService) *BrowserbaseService {
 
 	return &BrowserbaseService{
-		config:      cfg,
-		db:          db,
-		aiService:   ai,
-		robustClick: NewRobustClickService(),
-		httpClient:  &http.Client{Timeout: 30 * time.Second},
-		sessions:    make(map[string]*BrowserSession),
+		config:        cfg,
+		db:            db,
+		aiService:     ai,
+		robustClick:   NewRobustClickService(),
+		healingEngine: NewHealingEngine(),
+		httpClient:    &http.Client{Timeout: 30 * time.Second},
+		sessions:      make(map[string]*BrowserSession),
 	}
 }
 
@@ -887,7 +892,20 @@ func (s *BrowserbaseService) executeStep(ctx context.Context, step *models.TestS
 		if navURL == "" {
 			return fmt.Errorf("navigate step missing URL")
 		}
-		return chromedp.Run(ctx, chromedp.Navigate(navURL))
+		err := chromedp.Run(ctx, chromedp.Navigate(navURL))
+		if err != nil {
+			return err
+		}
+		// Detect auth redirect: if we navigated to a protected route
+		// but ended up on a login page, flag it as an auth/setup failure.
+		var currentURL string
+		if locErr := chromedp.Run(ctx, chromedp.Location(&currentURL)); locErr == nil {
+			if isAuthRedirect(navURL, currentURL) {
+				return fmt.Errorf("AUTH_REDIRECT: navigated to %s but was redirected to %s — this page requires authentication. Add a login step or configure session/cookies before this test",
+					extractURLPath(navURL), extractURLPath(currentURL))
+			}
+		}
+		return nil
 
 	case "click", "right_click", "double_click":
 		// === Datepicker Widget Convention (explicit metadata) ===
@@ -1085,6 +1103,15 @@ func (s *BrowserbaseService) executeStep(ctx context.Context, step *models.TestS
 		return nil
 
 	case "assert", "assert_contains":
+		// Before asserting, check if we've been redirected to a login page
+		var preAssertURL string
+		if locErr := chromedp.Run(ctx, chromedp.Location(&preAssertURL)); locErr == nil {
+			if isLoginPageURL(preAssertURL) {
+				return fmt.Errorf("AUTH_REDIRECT: assertion cannot succeed — page was redirected to login (%s). This test requires authentication setup before accessing the target page",
+					extractURLPath(preAssertURL))
+			}
+		}
+
 		if selector == "" {
 			// No selector — check page URL as fallback for page-level assertions
 			var currentURL string
@@ -1100,6 +1127,12 @@ func (s *BrowserbaseService) executeStep(ctx context.Context, step *models.TestS
 		var text string
 		err := chromedp.Run(ctx, chromedp.Text(selector, &text, selectorOption))
 		if err != nil {
+			// If we can't find the selector, check if it's because we're on a different page (auth redirect)
+			var urlAfterFail string
+			if locErr := chromedp.Run(ctx, chromedp.Location(&urlAfterFail)); locErr == nil && isLoginPageURL(urlAfterFail) {
+				return fmt.Errorf("AUTH_REDIRECT: element not found because page redirected to login (%s). Add authentication before this test",
+					extractURLPath(urlAfterFail))
+			}
 			return err
 		}
 		if step.Value != "" && !strings.Contains(text, step.Value) {
@@ -1236,9 +1269,10 @@ func (s *BrowserbaseService) executeStep(ctx context.Context, step *models.TestS
 
 	case "api_post", "api_get", "api_put", "api_delete", "api_patch", "api_head",
 		"assert_api":
-		// API steps should not be executed in the browser engine.
-		// They are handled by the APIRunnerService. Skip gracefully.
-		fmt.Printf("Skipping API step in browser engine: %s\n", actionType)
+		// API steps in a pure-browser context (non-hybrid) — skip gracefully.
+		// In hybrid tests these are handled earlier in ExecuteTestCase before
+		// executeStep is reached.
+		fmt.Printf("Skipping API step in browser engine (non-hybrid): %s\n", actionType)
 		return nil
 
 	case "helper_call", "unresolved_helper":
@@ -1282,6 +1316,17 @@ func (s *BrowserbaseService) executeStep(ctx context.Context, step *models.TestS
 	default:
 		return fmt.Errorf("unknown step type: %s", actionType)
 	}
+}
+
+// isAPIAssertAction returns true when a step action is an API-domain assertion
+// (status code check, response body check) that must be validated against
+// an HTTP response rather than a DOM element.
+func isAPIAssertAction(action string) bool {
+	switch action {
+	case "assert_equal", "assert_api", "assert_status", "assert_response":
+		return true
+	}
+	return false
 }
 
 // GetSession returns a session by ID
@@ -3623,7 +3668,7 @@ func (s *BrowserbaseService) ExecuteStepsOnSession(ctx context.Context, steps []
 	}, nil
 }
 
-func (s *BrowserbaseService) ExecuteTestCase(ctx context.Context, testCase *models.TestCase, browserType string, onStepComplete func(map[string]interface{})) (*TestCaseResult, error) {
+func (s *BrowserbaseService) ExecuteTestCase(ctx context.Context, testCase *models.TestCase, browserType string, stepDelayMs int, onStepComplete func(map[string]interface{})) (*TestCaseResult, error) {
 	// Create browser session with specified type
 	session, err := s.CreateSessionWithType(ctx, browserType)
 	if err != nil {
@@ -3679,12 +3724,24 @@ func (s *BrowserbaseService) ExecuteTestCase(ctx context.Context, testCase *mode
 	// Self-healing is enabled by default for test cases
 	selfHealingEnabled := s.aiService != nil
 
+	// Track API response state for hybrid tests.
+	// API setup steps (api_post, api_get, etc.) populate these fields so that
+	// subsequent API assertions (assert_equal, assert_api) can validate against
+	// the HTTP response rather than the browser DOM.
+	var lastAPIResponse *http.Response
+	var lastAPIBody string
+
 	for i, step := range steps {
 		// Check if context was cancelled (user clicked Stop)
 		if ctx.Err() != nil {
 			fmt.Printf("🛑 Test execution cancelled at step %d/%d\n", i+1, len(steps))
 			status = "cancelled"
 			break
+		}
+
+		// Inter-step delay (skip before the first step)
+		if i > 0 && stepDelayMs > 0 {
+			time.Sleep(time.Duration(stepDelayMs) * time.Millisecond)
 		}
 
 		stepResult := map[string]interface{}{
@@ -3696,16 +3753,175 @@ func (s *BrowserbaseService) ExecuteTestCase(ctx context.Context, testCase *mode
 			"status":      "running",
 		}
 
+		// ── Hybrid execution: API steps inside a browser test ────────────────
+		// When a test opens with API calls (e.g. POST /login) followed by UI
+		// interactions, the API steps are executed via the API runner inline so
+		// that both phases run in a single test pass.
+		if strings.HasPrefix(step.Action, "api_") && s.apiRunner != nil {
+			fmt.Printf("🔗 Hybrid: executing API step %d inline: %s\n", i+1, step.Action)
+			reqDetail, respDetail, resp, body, apiErr := s.apiRunner.executeAPIStep(ctx, &step)
+			lastAPIResponse = resp
+			lastAPIBody = body
+			if apiErr != nil {
+				stepResult["status"] = "failed"
+				stepResult["error"] = apiErr.Error()
+				failedSteps++
+				status = "failed"
+			} else {
+				stepResult["status"] = "passed"
+				passedSteps++
+				if respDetail != nil && respDetail.StatusCode >= 400 {
+					stepResult["api_error_message"] = fmt.Sprintf("API returned %d %s", respDetail.StatusCode, httpStatusText(respDetail.StatusCode))
+				}
+			}
+			if reqDetail != nil {
+				stepResult["request"] = map[string]interface{}{
+					"method":  reqDetail.Method,
+					"url":     reqDetail.URL,
+					"headers": reqDetail.Headers,
+					"body":    reqDetail.Body,
+				}
+			}
+			if respDetail != nil {
+				stepResult["response"] = map[string]interface{}{
+					"status_code":      respDetail.StatusCode,
+					"response_time_ms": respDetail.ResponseTime,
+					"body":             respDetail.Body,
+					"headers":          respDetail.Headers,
+				}
+			}
+			stepResults = append(stepResults, stepResult)
+			if onStepComplete != nil {
+				onStepComplete(stepResult)
+			}
+			continue
+		}
+
+		// ── Hybrid execution: API-domain assertion steps ─────────────────────
+		// assert_equal, assert_api, etc. that follow an API step are validated
+		// against the HTTP response, not the browser DOM.
+		if isAPIAssertAction(step.Action) && lastAPIResponse != nil && s.apiRunner != nil {
+			fmt.Printf("🔗 Hybrid: executing API assertion step %d inline: %s\n", i+1, step.Action)
+			assertErr := s.apiRunner.executeAssertStep(&step, lastAPIResponse, lastAPIBody)
+			if assertErr != nil {
+				stepResult["status"] = "failed"
+				stepResult["error"] = assertErr.Error()
+				failedSteps++
+				status = "failed"
+			} else {
+				stepResult["status"] = "passed"
+				passedSteps++
+			}
+			stepResult["response"] = map[string]interface{}{
+				"status_code": lastAPIResponse.StatusCode,
+				"body":        lastAPIBody,
+			}
+			stepResults = append(stepResults, stepResult)
+			if onStepComplete != nil {
+				onStepComplete(stepResult)
+			}
+			continue
+		}
+
+		// ── Hybrid execution: API data-extraction steps ──────────────────────
+		// extract_json, extract_text etc. following an API step are passed
+		// gracefully — variable injection from API→browser context is not yet
+		// supported but the step should not halt the test.
+		if (step.Type == "extract" || strings.HasPrefix(step.Action, "extract_") || strings.HasPrefix(step.Action, "response_")) && lastAPIResponse != nil {
+			fmt.Printf("🔗 Hybrid: passing API extraction step %d: %s\n", i+1, step.Action)
+			stepResult["status"] = "passed"
+			stepResult["note"] = "API data extraction (result not injectable into browser context yet)"
+			passedSteps++
+			stepResults = append(stepResults, stepResult)
+			if onStepComplete != nil {
+				onStepComplete(stepResult)
+			}
+			continue
+		}
+
 		err := s.executeStep(session.ChromeCtx, &step)
 
 		if err != nil {
-			// Try self-healing if enabled
-			if selfHealingEnabled && selfHealAttempts < maxSelfHealAttempts {
-				fmt.Printf("[SELF-HEAL] Step %d failed: %v. Attempting to heal...\n", i+1, err)
+			errMsg := err.Error()
 
-				healedSteps, healErr := s.attemptSelfHeal(ctx, session.ChromeCtx, &step, err.Error())
+			// ── Phase 1: Deterministic Candidate-Based Healing ──────────────
+			healed := false
+			if selfHealingEnabled && selfHealAttempts < maxSelfHealAttempts && IsHealableError(errMsg) {
+				fmt.Printf("[SELF-HEAL] Step %d failed: %v. Trying candidate healing...\n", i+1, err)
+
+				healResult, healErr := s.healingEngine.HealStep(ctx, session.ChromeCtx, &step, errMsg)
+				if healErr == nil && healResult != nil && (healResult.Decision == DecisionAutoHeal || healResult.Decision == DecisionSuggest) {
+					// Try executing with the winning selector
+					healedStep := step
+					healedStep.Selector = healResult.Selector
+					execErr := s.executeStep(session.ChromeCtx, &healedStep)
+					if execErr == nil {
+						healed = true
+						selfHealAttempts++
+
+						stepResult["status"] = "healed"
+						stepResult["original_error"] = errMsg
+						stepResult["healed_selector"] = healResult.Selector
+						stepResult["healing_strategy"] = "candidate"
+						stepResult["healing_score"] = healResult.Score
+						stepResult["healing_decision"] = healResult.Decision
+						stepResult["healing_candidates"] = healResult.Candidates
+
+						// Build healing info for persistence
+						healingInfo := BuildHealingInfo(&step, healResult)
+						stepResult["healing"] = healingInfo
+
+						passedSteps++
+						fmt.Printf("[SELF-HEAL] ✓ Candidate healed step %d: %s → %s (score: %.0f, decision: %s)\n",
+							i+1, step.Selector, healResult.Selector, healResult.Score, healResult.Decision)
+
+						// Safety guardrail: cross-role check
+						if !IsSafeCrossRoleHeal(step.Selector, healResult.Selector, healResult.Score) {
+							stepResult["healing_warning"] = "Cross-role heal detected — review recommended"
+						}
+
+						// ── Repair Persistence: update test case steps in-place ──
+						// The caller's testCase.Steps slice is mutated so the final
+						// UpdateTestCase call in the handler persists healed selectors.
+						if healResult.Decision == DecisionAutoHeal {
+							original := steps[i].Selector
+							steps[i].Selector = healResult.Selector
+							// Preserve original as fallback (avoid duplicates)
+							hasFallback := false
+							for _, fb := range steps[i].FallbackSelectors {
+								if fb == original {
+									hasFallback = true
+									break
+								}
+							}
+							if !hasFallback {
+								steps[i].FallbackSelectors = append(steps[i].FallbackSelectors, original)
+							}
+							steps[i].Healing = healingInfo
+							steps[i].HealingHistory = append(steps[i].HealingHistory, BuildHealingRecord(&step, healResult, ""))
+							fmt.Printf("[SELF-HEAL] Persisted healed selector for step %d: %s → %s\n", i+1, original, healResult.Selector)
+						}
+
+						stepResults = append(stepResults, stepResult)
+						if onStepComplete != nil {
+							onStepComplete(stepResult)
+						}
+						continue
+					}
+					fmt.Printf("[SELF-HEAL] Candidate execution failed: %v\n", execErr)
+				} else if healResult != nil {
+					// Record candidates even if healing wasn't attempted
+					stepResult["healing_candidates"] = healResult.Candidates
+					stepResult["healing_reason"] = healResult.Reason
+				}
+			}
+
+			// ── Phase 2: AI-Based Healing Fallback ──────────────────────────
+			if !healed && selfHealingEnabled && selfHealAttempts < maxSelfHealAttempts && s.aiService != nil {
+				fmt.Printf("[SELF-HEAL] Candidate healing insufficient for step %d. Trying AI healing...\n", i+1)
+
+				healedSteps, healErr := s.attemptSelfHeal(ctx, session.ChromeCtx, &step, errMsg)
 				if healErr == nil && len(healedSteps) > 0 {
-					// Try the healed steps sequentially
 					var sequenceErr error
 					var lastHealedSelector string
 					var combinedDescriptions strings.Builder
@@ -3723,13 +3939,49 @@ func (s *BrowserbaseService) ExecuteTestCase(ctx context.Context, testCase *mode
 					}
 
 					if sequenceErr == nil {
+						healed = true
+						selfHealAttempts++
+
 						stepResult["status"] = "healed"
-						stepResult["original_error"] = err.Error()
+						stepResult["original_error"] = errMsg
 						stepResult["healed_step"] = combinedDescriptions.String()
 						stepResult["healed_selector"] = lastHealedSelector
+						stepResult["healing_strategy"] = "ai"
+
 						passedSteps++
-						selfHealAttempts++
-						fmt.Printf("[SELF-HEAL] Successfully healed step %d with sequence: %v\n", i+1, combinedDescriptions.String())
+						fmt.Printf("[SELF-HEAL] ✓ AI healed step %d: %s\n", i+1, combinedDescriptions.String())
+
+						// Persist AI-healed selector as fallback for next run
+						if lastHealedSelector != "" && lastHealedSelector != step.Selector {
+							original := steps[i].Selector
+							hasFallback := false
+							for _, fb := range steps[i].FallbackSelectors {
+								if fb == original {
+									hasFallback = true
+									break
+								}
+							}
+							if !hasFallback {
+								steps[i].FallbackSelectors = append(steps[i].FallbackSelectors, original)
+							}
+							steps[i].Selector = lastHealedSelector
+							steps[i].Healing = &models.HealingInfo{
+								OriginalSelector: original,
+								HealedSelector:   lastHealedSelector,
+								HealedAt:         time.Now().Format(time.RFC3339),
+								Confidence:       0.7,
+								Reason:           combinedDescriptions.String(),
+								Strategy:         "ai",
+							}
+							steps[i].HealingHistory = append(steps[i].HealingHistory, models.HealingRecord{
+								FromSelector: original,
+								ToSelector:   lastHealedSelector,
+								Confidence:   0.7,
+								Strategy:     "ai",
+								Timestamp:    time.Now().Format(time.RFC3339),
+							})
+							fmt.Printf("[SELF-HEAL] Persisted AI-healed selector for step %d: %s → %s\n", i+1, original, lastHealedSelector)
+						}
 
 						stepResults = append(stepResults, stepResult)
 						if onStepComplete != nil {
@@ -3737,16 +3989,29 @@ func (s *BrowserbaseService) ExecuteTestCase(ctx context.Context, testCase *mode
 						}
 						continue
 					}
-					fmt.Printf("[SELF-HEAL] Healed sequence failed: %v\n", sequenceErr)
+					fmt.Printf("[SELF-HEAL] AI healed sequence failed: %v\n", sequenceErr)
 				} else {
-					fmt.Printf("[SELF-HEAL] Could not find a heal: %v\n", healErr)
+					fmt.Printf("[SELF-HEAL] AI could not find a heal: %v\n", healErr)
 				}
 			}
 
 			stepResult["status"] = "failed"
-			stepResult["error"] = err.Error()
+			stepResult["error"] = errMsg
 			failedSteps++
 			status = "failed"
+
+			// Classify the failure for frontend display
+			failureCategory := ClassifyFailure(errMsg)
+			stepResult["failure_category"] = string(failureCategory)
+
+			// For auth/setup failures, add actionable suggestions
+			if failureCategory == FailureAuthSetup {
+				stepResult["suggestions"] = []map[string]string{
+					{"type": "insert_login", "title": "Insert login step", "description": "Add a login flow before this test to authenticate first"},
+					{"type": "use_session", "title": "Use stored session", "description": "Load pre-authenticated cookies/session before test execution"},
+					{"type": "api_auth", "title": "Use API authentication", "description": "Authenticate via API call before running this UI test"},
+				}
+			}
 
 			// Capture screenshot on failure
 			var failureScreenshot []byte
@@ -5324,4 +5589,136 @@ func (s *BrowserbaseService) SetDatepickerDate(
 	}
 
 	return fmt.Errorf("could not find day %d in calendar grid", day)
+}
+
+// ─── Failure Classification ────────────────────────────────────
+
+// FailureCategory classifies a step failure for UI display.
+type FailureCategory string
+
+const (
+	FailureSelector   FailureCategory = "selector_failure"   // Element not found, hidden, stale
+	FailureAssertion  FailureCategory = "assertion_failure"  // Content mismatch, wrong text
+	FailureAuthSetup  FailureCategory = "environment_setup"  // Auth redirect, missing precondition
+	FailureTimeout    FailureCategory = "timeout"            // Step timed out
+	FailureNavigation FailureCategory = "navigation_failure" // Page load error
+	FailureUnresolved FailureCategory = "unresolved_step"    // Helper/fixture not resolved
+	FailureUnknown    FailureCategory = "unknown"
+)
+
+// ClassifyFailure determines the failure category from an error message.
+func ClassifyFailure(errMsg string) FailureCategory {
+	lower := strings.ToLower(errMsg)
+
+	// Auth / setup failures
+	if strings.HasPrefix(errMsg, "AUTH_REDIRECT:") {
+		return FailureAuthSetup
+	}
+	if strings.Contains(lower, "requires authentication") ||
+		strings.Contains(lower, "missing precondition") ||
+		strings.Contains(lower, "session expired") {
+		return FailureAuthSetup
+	}
+
+	// Assertion failures
+	if strings.Contains(lower, "assertion failed") ||
+		strings.Contains(lower, "expected text to contain") ||
+		strings.Contains(lower, "expected url to contain") ||
+		strings.Contains(lower, "expected count") ||
+		strings.Contains(lower, "expected element to be") {
+		// Check if the assertion failed because of an auth redirect
+		if strings.Contains(lower, "/login") || strings.Contains(lower, "/auth") ||
+			strings.Contains(lower, "/signin") || strings.Contains(lower, "/sign-in") {
+			return FailureAuthSetup
+		}
+		return FailureAssertion
+	}
+
+	// Selector failures
+	if strings.Contains(lower, "element not found") ||
+		strings.Contains(lower, "not found on page") ||
+		strings.Contains(lower, "waiting for selector") ||
+		strings.Contains(lower, "could not find") ||
+		strings.Contains(lower, "no node found") ||
+		strings.Contains(lower, "hidden (zero size)") {
+		return FailureSelector
+	}
+
+	// Timeout failures
+	if strings.Contains(lower, "context deadline exceeded") ||
+		strings.Contains(lower, "timeout") ||
+		strings.Contains(lower, "timed out") {
+		return FailureTimeout
+	}
+
+	// Navigation failures
+	if strings.Contains(lower, "net::err_") ||
+		strings.Contains(lower, "navigate") ||
+		strings.Contains(lower, "page crashed") {
+		return FailureNavigation
+	}
+
+	// Unresolved step failures
+	if strings.Contains(lower, "unresolved helper") ||
+		strings.Contains(lower, "network routing step") {
+		return FailureUnresolved
+	}
+
+	return FailureUnknown
+}
+
+// isAuthRedirect detects if a navigation resulted in an unexpected redirect to a login page.
+func isAuthRedirect(intendedURL, actualURL string) bool {
+	if intendedURL == "" || actualURL == "" {
+		return false
+	}
+	intendedLower := strings.ToLower(intendedURL)
+	actualLower := strings.ToLower(actualURL)
+
+	// If the intended URL is itself a login page, this is NOT a redirect
+	loginPatterns := []string{"/login", "/signin", "/sign-in", "/auth/login", "/auth/signin", "/oauth", "/sso"}
+	for _, lp := range loginPatterns {
+		if strings.Contains(intendedLower, lp) {
+			return false
+		}
+	}
+
+	// Check if we ended up on a login page instead
+	for _, lp := range loginPatterns {
+		if strings.Contains(actualLower, lp) {
+			return true
+		}
+	}
+	return false
+}
+
+// extractURLPath returns just the path portion of a URL for cleaner error messages.
+func extractURLPath(rawURL string) string {
+	idx := strings.Index(rawURL, "://")
+	if idx >= 0 {
+		rest := rawURL[idx+3:]
+		slashIdx := strings.Index(rest, "/")
+		if slashIdx >= 0 {
+			return rest[slashIdx:]
+		}
+	}
+	if strings.HasPrefix(rawURL, "/") {
+		return rawURL
+	}
+	return rawURL
+}
+
+// isLoginPageURL checks if a URL is a login/auth page.
+func isLoginPageURL(rawURL string) bool {
+	if rawURL == "" {
+		return false
+	}
+	lower := strings.ToLower(rawURL)
+	patterns := []string{"/login", "/signin", "/sign-in", "/auth/login", "/auth/signin", "/authenticate", "/sso", "/oauth"}
+	for _, p := range patterns {
+		if strings.Contains(lower, p) {
+			return true
+		}
+	}
+	return false
 }

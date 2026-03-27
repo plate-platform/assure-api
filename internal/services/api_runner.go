@@ -58,17 +58,50 @@ type APIResponseDetail struct {
 	ResponseTime int64             `json:"response_time_ms"`
 }
 
-// IsAPITestCase returns true if the test case's steps indicate it should run headlessly via HTTP.
-func IsAPITestCase(tc *models.TestCase) bool {
-	for _, s := range tc.Steps {
-		if strings.HasPrefix(s.Action, "api_") || s.Action == "assert_api" {
-			return true
-		}
+// isUIStep returns true when the step's type or action indicates a browser UI interaction.
+func isUIStep(s models.TestStep) bool {
+	uiActions := map[string]bool{
+		"navigate": true, "goto": true, "click": true, "fill": true, "check": true,
+		"hover": true, "selectOption": true, "dblclick": true, "press": true,
+		"type": true, "focus": true, "clear": true, "screenshot": true,
+		"type_text": true, "pressSequentially": true, "drag": true, "scroll": true,
 	}
+	return uiActions[s.Type] || uiActions[s.Action]
+}
+
+// IsAPITestCase returns true only when the test is a PURE API test —
+// it has at least one API step and NO browser UI interaction steps.
+// Hybrid tests (API setup + UI interactions) return false and are routed
+// to the browser runner, which executes API steps inline.
+func IsAPITestCase(tc *models.TestCase) bool {
 	if tc.TestType == "api" {
 		return true
 	}
-	return false
+	hasAPIStep := false
+	for _, s := range tc.Steps {
+		if strings.HasPrefix(s.Action, "api_") || s.Action == "assert_api" {
+			hasAPIStep = true
+		}
+		if isUIStep(s) {
+			return false // has UI steps → not a pure API test
+		}
+	}
+	return hasAPIStep
+}
+
+// IsHybridTestCase returns true when the test has both API steps AND UI interaction steps.
+func IsHybridTestCase(tc *models.TestCase) bool {
+	hasAPI := false
+	hasUI := false
+	for _, s := range tc.Steps {
+		if strings.HasPrefix(s.Action, "api_") || s.Action == "assert_api" {
+			hasAPI = true
+		}
+		if isUIStep(s) {
+			hasUI = true
+		}
+	}
+	return hasAPI && hasUI
 }
 
 // ExecuteTestCase executes an API test case by sending HTTP requests and validating responses.

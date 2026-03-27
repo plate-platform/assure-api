@@ -186,6 +186,22 @@ func RunImportPipeline(config *ImportConfig) (*ImportResult, error) {
 	fmt.Printf("[pipeline]   → %d UI tests, %d API tests, %d hybrid tests\n",
 		len(executionPlan.UITests), len(executionPlan.APITests), len(executionPlan.HybridTests))
 
+	// ── Stage 7b: Auth Requirement Analysis ────────────────────
+	t7b := startStage("Stage 7b: Analysing auth requirements")
+	AnalyzeAllAuthRequirements(workflows, authResult)
+	authWarningCount := 0
+	for _, wf := range workflows {
+		for _, tw := range wf.Tests {
+			if tw.AuthAnalysis != nil && tw.AuthAnalysis.Severity == "warning" {
+				authWarningCount++
+			}
+		}
+	}
+	stages = append(stages, t7b.success(map[string]int{"tests_needing_auth": authWarningCount}))
+	if authWarningCount > 0 {
+		fmt.Printf("[pipeline]   → %d tests require authentication setup\n", authWarningCount)
+	}
+
 	// ── Stage 8: Result Builder ────────────────────────────────
 	t8 := startStage("Stage 8: Building result")
 	result := BuildResult(index, graph, workflows, classified, detectedTestData, executionPlan, allWarnings, allErrors)

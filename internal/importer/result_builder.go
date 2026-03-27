@@ -68,6 +68,20 @@ func BuildResult(
 
 			sd.StepCount += len(tw.Steps)
 
+			// Track problematic test counts
+			usefulSteps := 0
+			for _, s := range tw.Steps {
+				if s.Type != "unresolved_helper" {
+					usefulSteps++
+				}
+			}
+			if usefulSteps == 0 {
+				result.Stats.ZeroStepTests++
+			}
+			if tw.ImportState == StateAssertionOnly || tw.ImportState == StateSourceLinkedOnly {
+				result.Stats.UnsupportedTests++
+			}
+
 			td := TestDetail{
 				Name:                  tw.Name,
 				TestType:              tw.TestType,
@@ -96,6 +110,7 @@ func BuildResult(
 			}
 		}
 
+		sd.SuiteHealth = computeSuiteHealth(sd.Tests)
 		result.SuiteDetails = append(result.SuiteDetails, sd)
 	}
 
@@ -114,6 +129,9 @@ func BuildResult(
 	// Project-level import state
 	result.ProjectState = computeProjectState(result)
 
+	// Banner signal: successful vs. completed-with-warnings
+	result.SummaryStatus = computeSummaryStatus(result)
+
 	// Pre-run validation
 	result.Validation = computeValidation(classified, index, result)
 
@@ -130,6 +148,9 @@ func BuildResult(
 func computeProjectState(result *ImportResult) ImportState {
 	hasPartial := false
 	hasSourceOnly := false
+	hasAssertionOnly := false
+	fullyImportedCount := 0
+	totalCount := result.Stats.TestCases
 
 	for _, sd := range result.SuiteDetails {
 		for _, td := range sd.Tests {
@@ -140,14 +161,27 @@ func computeProjectState(result *ImportResult) ImportState {
 				hasPartial = true
 			case StateNeedsConfig:
 				hasPartial = true
+			case StateAssertionOnly:
+				hasAssertionOnly = true
+			case StateFullyImported:
+				if td.Confidence == 0 || td.Confidence >= 80 {
+					fullyImportedCount++
+				} else {
+					// Low-confidence tests are effectively partial
+					hasPartial = true
+				}
 			}
 		}
 	}
 
-	if hasSourceOnly && !hasPartial && result.Stats.TestCases > 0 {
+	// All tests are assertion-only (no executable flow steps)
+	if hasAssertionOnly && !hasPartial && !hasSourceOnly && fullyImportedCount == 0 && totalCount > 0 {
+		return StateAssertionOnly
+	}
+	if hasSourceOnly && !hasPartial && !hasAssertionOnly && fullyImportedCount == 0 && totalCount > 0 {
 		return StateSourceLinkedOnly
 	}
-	if hasPartial || hasSourceOnly {
+	if hasPartial || hasSourceOnly || hasAssertionOnly {
 		return StatePartialImport
 	}
 	if result.Validation != nil && !result.Validation.IsRunnable {
@@ -214,6 +248,82 @@ func computeImportStatus(confidence int, unresolvedCount int, stepCount int) str
 		return "complete"
 	}
 	return "needs_review"
+}
+
+// computeSuiteHealth classifies a suite by its worst-case test state.
+// Returns: "fully_imported", "partial", "needs_configuration", "unsupported", or "empty".
+func computeSuiteHealth(tests []TestDetail) string {
+	if len(tests) == 0 {
+		return "empty"
+	}
+	allEmpty := true
+	for _, td := range tests {
+		if td.StepCount > 0 {
+			allEmpty = false
+			break
+		}
+	}
+	if allEmpty {
+		return "empty"
+	}
+	allUnsupported := true
+	for _, td := range tests {
+		if td.ImportState != StateAssertionOnly && td.ImportState != StateSourceLinkedOnly {
+			allUnsupported = false
+			break
+		}
+	}
+	if allUnsupported {
+		return "unsupported"
+	}
+	hasNeedsConfig := false
+	hasPartial := false
+	for _, td := range tests {
+		switch td.ImportState {
+		case StateNeedsConfig:
+			hasNeedsConfig = true
+		case StatePartialImport, StateAssertionOnly, StateSourceLinkedOnly:
+			hasPartial = true
+		case StateFullyImported:
+			if td.Confidence > 0 && td.Confidence < 80 {
+				hasPartial = true
+			}
+		}
+	}
+	if hasNeedsConfig {
+		return "needs_configuration"
+	}
+	if hasPartial {
+		return "partial"
+	}
+	return "fully_imported"
+}
+
+// computeSummaryStatus returns the import health banner signal.
+// "import_successful"              — everything fully imported at >=80% confidence.
+// "import_completed_with_warnings" — any partial, zero-step, or low-confidence tests.
+func computeSummaryStatus(result *ImportResult) string {
+	if result.Stats.ZeroStepTests > 0 || result.Stats.UnsupportedTests > 0 {
+		return "import_completed_with_warnings"
+	}
+	if result.ProjectConfidence > 0 && result.ProjectConfidence < 80 {
+		return "import_completed_with_warnings"
+	}
+	switch result.ProjectState {
+	case StatePartialImport, StateSourceLinkedOnly, StateNeedsConfig, StateAssertionOnly:
+		return "import_completed_with_warnings"
+	}
+	if result.Validation != nil && !result.Validation.IsRunnable {
+		return "import_completed_with_warnings"
+	}
+	for _, sd := range result.SuiteDetails {
+		for _, td := range sd.Tests {
+			if len(td.UnresolvedHelpers) > 0 {
+				return "import_completed_with_warnings"
+			}
+		}
+	}
+	return "import_successful"
 }
 
 // FlattenVariables returns all user-facing variables (secrets + runtime)
@@ -512,12 +622,21 @@ func computeRunReadiness(result *ImportResult) *RunReadiness {
 			rr.Total++
 			switch td.ImportState {
 			case StateFullyImported:
-				rr.TestsReady++
+				// Low-confidence "fully imported" tests still need review
+				if td.Confidence > 0 && td.Confidence < 80 {
+					rr.TestsPartial++
+				} else {
+					rr.TestsReady++
+				}
 			case StateNeedsConfig:
 				rr.TestsNeedConfig++
 			case StatePartialImport:
 				rr.TestsPartial++
 			case StateSourceLinkedOnly:
+				// Zero-step tests cannot be executed
+				rr.TestsPartial++
+			case StateAssertionOnly:
+				// Assertion-only tests cannot replay the intended user flow
 				rr.TestsPartial++
 			default:
 				if td.Confidence >= 80 {

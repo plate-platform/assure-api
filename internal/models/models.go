@@ -34,25 +34,27 @@ type TestSuite struct {
 
 // TestCase represents an individual test case within a suite
 type TestCase struct {
-	ID                      string               `json:"id,omitempty"`
-	SuiteID                 string               `json:"suite_id"`
-	Name                    string               `json:"name"`
-	Description             string               `json:"description,omitempty"`
-	Status                  string               `json:"status,omitempty"`   // draft, active, archived
-	Priority                string               `json:"priority,omitempty"` // low, medium, high, critical
-	Tags                    []string             `json:"tags,omitempty"`
-	TestType                string               `json:"test_type,omitempty"`   // e2e, auth, crud, negative, critical, smoke
-	SourceFile              string               `json:"source_file,omitempty"` // Original source file path
-	SourceLine              int                  `json:"source_line,omitempty"` // Line number in source file
-	GeneratedCode           string               `json:"generated_code,omitempty"`
-	Steps                   []TestStep           `json:"steps,omitempty"`
-	SelfHealingEnabled      bool                 `json:"self_healing_enabled"`
-	VisualValidationEnabled bool                 `json:"visual_validation_enabled"`
-	RobustClickEnabled      bool                 `json:"robust_click_enabled"`
-	FeatureToggles          *FeatureToggleConfig `json:"feature_toggles,omitempty"`
-	CreatedAt               *time.Time           `json:"created_at,omitempty"`
-	UpdatedAt               *time.Time           `json:"updated_at,omitempty"`
-	Suite                   *TestSuite           `json:"suite,omitempty"`
+	ID                      string                 `json:"id,omitempty"`
+	SuiteID                 string                 `json:"suite_id"`
+	Name                    string                 `json:"name"`
+	Description             string                 `json:"description,omitempty"`
+	Status                  string                 `json:"status,omitempty"`   // draft, active, archived
+	Priority                string                 `json:"priority,omitempty"` // low, medium, high, critical
+	Tags                    []string               `json:"tags,omitempty"`
+	TestType                string                 `json:"test_type,omitempty"`   // e2e, auth, crud, negative, critical, smoke
+	SourceFile              string                 `json:"source_file,omitempty"` // Original source file path
+	SourceLine              int                    `json:"source_line,omitempty"` // Line number in source file
+	GeneratedCode           string                 `json:"generated_code,omitempty"`
+	Steps                   []TestStep             `json:"steps,omitempty"`
+	SelfHealingEnabled      bool                   `json:"self_healing_enabled"`
+	VisualValidationEnabled bool                   `json:"visual_validation_enabled"`
+	RobustClickEnabled      bool                   `json:"robust_click_enabled"`
+	FeatureToggles          *FeatureToggleConfig   `json:"feature_toggles,omitempty"`
+	AuthRequirements        map[string]interface{} `json:"auth_requirements,omitempty"` // Auth analysis from import
+	ImportState             string                 `json:"import_state,omitempty"`      // fully_imported, partially_imported, assertion_only, source_linked_only
+	CreatedAt               *time.Time             `json:"created_at,omitempty"`
+	UpdatedAt               *time.Time             `json:"updated_at,omitempty"`
+	Suite                   *TestSuite             `json:"suite,omitempty"`
 }
 
 // TestScenario represents a test scenario with AI-generated steps
@@ -93,6 +95,8 @@ type TestStep struct {
 	Reasoning            string                 `json:"reasoning,omitempty"`             // AI reasoning for this step
 	VisualValidation     *VisualValidation      `json:"visual_validation,omitempty"`     // Screenshot comparison config
 	Healing              *HealingInfo           `json:"healing,omitempty"`               // Self-healing metadata
+	HealingHistory       []HealingRecord        `json:"healing_history,omitempty"`       // Historical healing events
+	FallbackSelectors    []string               `json:"fallback_selectors,omitempty"`    // Ordered fallback selectors from healing
 	AlternativeSelectors []string               `json:"alternative_selectors,omitempty"` // Backup selectors
 	SelectorCandidates   []SelectorCandidate    `json:"selector_candidates,omitempty"`   // Robust selector options
 	FeatureToggles       *FeatureToggleConfig   `json:"feature_toggles,omitempty"`       // Feature toggle configuration
@@ -124,12 +128,34 @@ type VisualValidation struct {
 
 // HealingInfo contains self-healing metadata for a step
 type HealingInfo struct {
-	OriginalSelector string   `json:"original_selector,omitempty"`
-	HealedSelector   string   `json:"healed_selector,omitempty"`
-	HealedAt         string   `json:"healed_at,omitempty"`
-	Confidence       float64  `json:"confidence,omitempty"`
-	Reason           string   `json:"reason,omitempty"`
-	Alternatives     []string `json:"alternatives,omitempty"`
+	OriginalSelector string             `json:"original_selector,omitempty"`
+	HealedSelector   string             `json:"healed_selector,omitempty"`
+	HealedAt         string             `json:"healed_at,omitempty"`
+	Confidence       float64            `json:"confidence,omitempty"`
+	Reason           string             `json:"reason,omitempty"`
+	Alternatives     []string           `json:"alternatives,omitempty"`
+	Strategy         string             `json:"strategy,omitempty"` // candidate, ai, robust_click
+	Candidates       []HealingCandidate `json:"candidates,omitempty"`
+}
+
+// HealingCandidate represents a single candidate selector with scoring breakdown
+type HealingCandidate struct {
+	Selector     string             `json:"selector"`
+	SelectorType string             `json:"selector_type"` // testid, role, text, css, xpath, label, placeholder
+	Score        float64            `json:"score"`         // 0-100 composite score
+	Breakdown    map[string]float64 `json:"breakdown"`     // e.g. {"testid_match": 40, "text_match": 30}
+	Tried        bool               `json:"tried"`         // whether execution was attempted
+	Success      bool               `json:"success"`       // whether execution succeeded
+}
+
+// HealingRecord stores a single healing event for history tracking
+type HealingRecord struct {
+	FromSelector string  `json:"from"`
+	ToSelector   string  `json:"to"`
+	Confidence   float64 `json:"confidence"`
+	Strategy     string  `json:"strategy"` // candidate, ai
+	Timestamp    string  `json:"timestamp"`
+	RunID        string  `json:"run_id,omitempty"`
 }
 
 // TestData is a flexible key-value store for test data
@@ -445,9 +471,11 @@ type DynamicPattern struct {
 
 // UnresolvedExpr represents an expression the parser could not fully resolve.
 type UnresolvedExpr struct {
-	Expression   string `json:"expression"`
-	Context      string `json:"context"`                 // "value", "object_reference", "spread_in_object"
-	SourceFile   string `json:"source_file,omitempty"`   // File where the expression was found
-	Severity     string `json:"severity,omitempty"`      // blocking, execution-risk, assertion-risk, low-impact
-	SuggestedFix string `json:"suggested_fix,omitempty"` // Auto-fix suggestion
+	Expression   string   `json:"expression"`
+	Context      string   `json:"context"`                 // "value", "object_reference", "spread_in_object"
+	SourceFile   string   `json:"source_file,omitempty"`   // Primary file where the expression was found
+	SourceFiles  []string `json:"source_files,omitempty"`  // All files where the expression was found
+	Severity     string   `json:"severity,omitempty"`      // blocking, execution-risk, assertion-risk, low-impact
+	SuggestedFix string   `json:"suggested_fix,omitempty"` // Auto-fix suggestion
+	Count        int      `json:"count,omitempty"`         // Number of occurrences (after dedup)
 }

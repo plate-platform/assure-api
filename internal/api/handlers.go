@@ -450,7 +450,7 @@ func (s *Server) RunTestSuite(ctx context.Context, input *RunTestSuiteInput) (*R
 				result, err = s.services.APIRunner.ExecuteTestCase(ctx, &tc, nil)
 			} else {
 				// UI test: run via browser
-				result, err = s.services.Browserbase.ExecuteTestCase(ctx, &tc, browserType, nil)
+				result, err = s.services.Browserbase.ExecuteTestCase(ctx, &tc, browserType, 1000, nil)
 			}
 
 			if err != nil {
@@ -672,6 +672,7 @@ type ExecuteTestCaseInput struct {
 	Body struct {
 		Environment string `json:"environment,omitempty" doc:"Target environment for test execution"`
 		BrowserType string `json:"browser_type,omitempty" doc:"Browser type: 'local' for Chromium, 'cloud' for Browserbase"`
+		StepDelayMs int    `json:"step_delay_ms,omitempty" doc:"Delay in milliseconds between steps (default: 1000)"`
 	}
 }
 
@@ -834,7 +835,11 @@ func (s *Server) ExecuteTestCase(ctx context.Context, input *ExecuteTestCaseInpu
 	} else if s.services.Browserbase != nil {
 		// UI test: run via browser
 		browserType := input.Body.BrowserType
-		result, err := s.services.Browserbase.ExecuteTestCase(ctx, testCase, browserType, onStepComplete)
+		stepDelayMs := input.Body.StepDelayMs
+		if stepDelayMs == 0 {
+			stepDelayMs = 1000 // Default 1 second between steps
+		}
+		result, err := s.services.Browserbase.ExecuteTestCase(ctx, testCase, browserType, stepDelayMs, onStepComplete)
 		if err != nil {
 			fmt.Printf("Test case execution failed: %v\n", err)
 			failedSteps = totalSteps
@@ -896,6 +901,7 @@ type ReplayTestStepsInput struct {
 		FromStep    int    `json:"from_step" doc:"Start step index (0-based, inclusive)"`
 		ToStep      int    `json:"to_step" doc:"End step index (0-based, inclusive). -1 means last step."`
 		BrowserType string `json:"browser_type,omitempty" doc:"Browser type: local, cloud, headless"`
+		StepDelayMs int    `json:"step_delay_ms,omitempty" doc:"Delay in milliseconds between steps (default: 1000)"`
 		SessionID   string `json:"session_id,omitempty" doc:"Existing session ID to reuse (for step-by-step replay)"`
 		KeepSession bool   `json:"keep_session,omitempty" doc:"If true, keep the browser session open after execution"`
 	}
@@ -1049,7 +1055,11 @@ func (s *Server) ReplayTestSteps(ctx context.Context, input *ReplayTestStepsInpu
 				stepResults = append(stepResults, stepResult)
 			}
 
-			result, execErr := s.services.Browserbase.ExecuteTestCase(ctx, replayCase, browserType, onStepComplete)
+			stepDelayMs := input.Body.StepDelayMs
+			if stepDelayMs == 0 {
+				stepDelayMs = 1000
+			}
+			result, execErr := s.services.Browserbase.ExecuteTestCase(ctx, replayCase, browserType, stepDelayMs, onStepComplete)
 			if execErr != nil {
 				output.Body.Status = "failed"
 				output.Body.FailedSteps = len(stepsToReplay)
@@ -1442,6 +1452,7 @@ type ImportedTestInfo struct {
 	Classification        importer.TestClassification     `json:"classification,omitempty"`
 	UnsupportedPatterns   []string                        `json:"unsupported_patterns,omitempty"`
 	RouteDetails          []importer.RouteDetail          `json:"route_details,omitempty"`
+	AuthAnalysis          *importer.AuthAnalysis          `json:"auth_analysis,omitempty"`
 }
 
 func (s *Server) ImportFromGitHub(ctx context.Context, input *ImportFromGitHubInput) (*ImportFromGitHubOutput, error) {
@@ -1528,6 +1539,11 @@ func (s *Server) ImportFromGitHub(ctx context.Context, input *ImportFromGitHubIn
 				TestType:    tw.TestType,
 				SourceFile:  tw.SourceFile,
 				SourceLine:  tw.SourceLine,
+				ImportState: string(tw.ImportState),
+			}
+			// Persist auth analysis so the UI can show warnings
+			if tw.AuthAnalysis != nil && tw.AuthAnalysis.RequiresAuth {
+				tc.AuthRequirements = authAnalysisToMap(tw.AuthAnalysis)
 			}
 			if err := s.services.DB.CreateTestCase(tc); err != nil {
 				dbErrors = append(dbErrors, fmt.Sprintf("failed to create test %s: %v", tw.Name, err))
@@ -1620,6 +1636,7 @@ func (s *Server) ImportFromGitHub(ctx context.Context, input *ImportFromGitHubIn
 				Classification:        td.Classification,
 				UnsupportedPatterns:   td.UnsupportedPatterns,
 				RouteDetails:          td.RouteDetails,
+				AuthAnalysis:          td.AuthAnalysis,
 			})
 		}
 		suiteDetails = append(suiteDetails, info)
@@ -1656,6 +1673,43 @@ func (s *Server) ImportFromGitHub(ctx context.Context, input *ImportFromGitHubIn
 	return result, nil
 }
 
+// authAnalysisToMap converts an AuthAnalysis to a generic map for JSON storage.
+func authAnalysisToMap(a *importer.AuthAnalysis) map[string]interface{} {
+	if a == nil {
+		return nil
+	}
+	m := map[string]interface{}{
+		"requires_auth":  a.RequiresAuth,
+		"severity":       a.Severity,
+		"has_login_step": a.HasLoginStep,
+	}
+	if len(a.Reasons) > 0 {
+		m["reasons"] = a.Reasons
+	}
+	if len(a.ProtectedRoutes) > 0 {
+		m["protected_routes"] = a.ProtectedRoutes
+	}
+	if len(a.Suggestions) > 0 {
+		suggestions := make([]map[string]interface{}, len(a.Suggestions))
+		for i, s := range a.Suggestions {
+			suggestions[i] = map[string]interface{}{
+				"type": s.Type, "title": s.Title, "description": s.Description, "priority": s.Priority,
+			}
+		}
+		m["suggestions"] = suggestions
+	}
+	if len(a.UserSpecificAssertions) > 0 {
+		uas := make([]map[string]interface{}, len(a.UserSpecificAssertions))
+		for i, ua := range a.UserSpecificAssertions {
+			uas[i] = map[string]interface{}{
+				"step_index": ua.StepIndex, "description": ua.Description, "value": ua.Value, "reason": ua.Reason,
+			}
+		}
+		m["user_specific_assertions"] = uas
+	}
+	return m
+}
+
 // DeleteProjectTestRunsInput for clearing project test history
 type DeleteProjectTestRunsInput struct {
 	ID string `path:"id" doc:"Project ID"`
@@ -1672,4 +1726,175 @@ func (s *Server) HandleDeleteProjectTestRuns(ctx context.Context, input *DeleteP
 	}
 
 	return nil, nil // 204 No Content
+}
+
+// === Healing Endpoints ===
+
+type GetHealingHistoryInput struct {
+	ID string `path:"id" doc:"Test case ID"`
+}
+
+type HealingHistoryEntry struct {
+	StepIndex         int                    `json:"step_index"`
+	StepNumber        int                    `json:"step_number"`
+	Description       string                 `json:"description"`
+	CurrentSelector   string                 `json:"current_selector"`
+	Healing           *models.HealingInfo    `json:"healing,omitempty"`
+	HealingHistory    []models.HealingRecord `json:"healing_history,omitempty"`
+	FallbackSelectors []string               `json:"fallback_selectors,omitempty"`
+}
+
+type GetHealingHistoryOutput struct {
+	Body struct {
+		TestCaseID  string                `json:"test_case_id"`
+		Entries     []HealingHistoryEntry `json:"entries"`
+		TotalHealed int                   `json:"total_healed"`
+	}
+}
+
+func (s *Server) GetHealingHistory(ctx context.Context, input *GetHealingHistoryInput) (*GetHealingHistoryOutput, error) {
+	if s.services.DB == nil {
+		return nil, fmt.Errorf("database not configured")
+	}
+
+	testCase, err := s.services.DB.GetTestCase(input.ID)
+	if err != nil {
+		return nil, fmt.Errorf("test case not found: %w", err)
+	}
+
+	var entries []HealingHistoryEntry
+	totalHealed := 0
+	for i, step := range testCase.Steps {
+		if step.Healing != nil || len(step.HealingHistory) > 0 || len(step.FallbackSelectors) > 0 {
+			entries = append(entries, HealingHistoryEntry{
+				StepIndex:         i,
+				StepNumber:        step.StepNumber,
+				Description:       step.Description,
+				CurrentSelector:   step.Selector,
+				Healing:           step.Healing,
+				HealingHistory:    step.HealingHistory,
+				FallbackSelectors: step.FallbackSelectors,
+			})
+			if step.Healing != nil {
+				totalHealed++
+			}
+		}
+	}
+
+	output := &GetHealingHistoryOutput{}
+	output.Body.TestCaseID = input.ID
+	output.Body.Entries = entries
+	output.Body.TotalHealed = totalHealed
+	return output, nil
+}
+
+type ApplyHealInput struct {
+	ID        string `path:"id" doc:"Test case ID"`
+	StepIndex int    `path:"stepIndex" doc:"Step index (0-based)"`
+}
+
+type ApplyHealOutput struct {
+	Body struct {
+		Success          bool   `json:"success"`
+		PreviousSelector string `json:"previous_selector"`
+		AppliedSelector  string `json:"applied_selector"`
+	}
+}
+
+func (s *Server) ApplyHeal(ctx context.Context, input *ApplyHealInput) (*ApplyHealOutput, error) {
+	if s.services.DB == nil {
+		return nil, fmt.Errorf("database not configured")
+	}
+
+	testCase, err := s.services.DB.GetTestCase(input.ID)
+	if err != nil {
+		return nil, fmt.Errorf("test case not found: %w", err)
+	}
+
+	if input.StepIndex < 0 || input.StepIndex >= len(testCase.Steps) {
+		return nil, fmt.Errorf("step index %d out of range (0-%d)", input.StepIndex, len(testCase.Steps)-1)
+	}
+
+	step := &testCase.Steps[input.StepIndex]
+	if step.Healing == nil {
+		return nil, fmt.Errorf("no pending heal for step %d", input.StepIndex)
+	}
+
+	// The selector was already updated during execution for auto-heals.
+	// For suggested heals, apply the healed selector now.
+	previousSelector := step.Healing.OriginalSelector
+	appliedSelector := step.Healing.HealedSelector
+
+	// Ensure the healed selector is the current one
+	step.Selector = appliedSelector
+
+	// Clear the healing info (it's now permanently applied)
+	step.Healing = nil
+
+	if err := s.services.DB.UpdateTestCase(input.ID, testCase); err != nil {
+		return nil, fmt.Errorf("failed to persist heal: %w", err)
+	}
+
+	output := &ApplyHealOutput{}
+	output.Body.Success = true
+	output.Body.PreviousSelector = previousSelector
+	output.Body.AppliedSelector = appliedSelector
+	return output, nil
+}
+
+type RejectHealInput struct {
+	ID        string `path:"id" doc:"Test case ID"`
+	StepIndex int    `path:"stepIndex" doc:"Step index (0-based)"`
+}
+
+type RejectHealOutput struct {
+	Body struct {
+		Success          bool   `json:"success"`
+		RestoredSelector string `json:"restored_selector"`
+	}
+}
+
+func (s *Server) RejectHeal(ctx context.Context, input *RejectHealInput) (*RejectHealOutput, error) {
+	if s.services.DB == nil {
+		return nil, fmt.Errorf("database not configured")
+	}
+
+	testCase, err := s.services.DB.GetTestCase(input.ID)
+	if err != nil {
+		return nil, fmt.Errorf("test case not found: %w", err)
+	}
+
+	if input.StepIndex < 0 || input.StepIndex >= len(testCase.Steps) {
+		return nil, fmt.Errorf("step index %d out of range (0-%d)", input.StepIndex, len(testCase.Steps)-1)
+	}
+
+	step := &testCase.Steps[input.StepIndex]
+	if step.Healing == nil {
+		return nil, fmt.Errorf("no pending heal for step %d", input.StepIndex)
+	}
+
+	// Revert to original selector
+	originalSelector := step.Healing.OriginalSelector
+	step.Selector = originalSelector
+
+	// Remove the original from fallback list if it was added (since we're reverting)
+	filtered := make([]string, 0, len(step.FallbackSelectors))
+	for _, fb := range step.FallbackSelectors {
+		if fb != originalSelector {
+			filtered = append(filtered, fb)
+		}
+	}
+	step.FallbackSelectors = filtered
+
+	// Clear healing info
+	step.Healing = nil
+
+	if err := s.services.DB.UpdateTestCase(input.ID, testCase); err != nil {
+		return nil, fmt.Errorf("failed to persist rejection: %w", err)
+	}
+
+	output := &RejectHealOutput{}
+	output.Body.Success = true
+	output.Body.RestoredSelector = originalSelector
+	return output, nil
 }

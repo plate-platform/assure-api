@@ -71,6 +71,14 @@ type ASTFixtureClassMap struct {
 type ASTClassDef struct {
 	Name    string           `json:"name"`
 	Methods []ASTClassMethod `json:"methods"`
+	Fields  []ASTClassField  `json:"fields,omitempty"`
+}
+
+// ASTClassField holds a resolved locator field from a page-object class.
+type ASTClassField struct {
+	Name         string `json:"name"`
+	Selector     string `json:"selector"`
+	SelectorType string `json:"selectorType"`
 }
 
 // ASTClassMethod holds a single class method with its extracted Playwright steps.
@@ -115,6 +123,8 @@ type ASTStep struct {
 	MatcherExpression string                 `json:"matcher_expression,omitempty"`
 	Negated           bool                   `json:"negated,omitempty"`
 	SubjectLabel      string                 `json:"subject_label,omitempty"`
+	Confidence        *int                   `json:"confidence,omitempty"`         // explicit per-step confidence override
+	UnresolvedLocator bool                   `json:"unresolved_locator,omitempty"` // page-object chain not resolved
 	Metadata          map[string]interface{} `json:"metadata,omitempty"`
 }
 

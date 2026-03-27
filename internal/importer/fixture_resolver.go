@@ -27,6 +27,7 @@ func ResolveFixtures(cache *ASTCache) (*FixtureMap, []string) {
 	fm := &FixtureMap{
 		FixtureToClass: make(map[string]string),
 		ClassMethods:   make(map[string][]parser.ASTStep),
+		ClassFields:    make(map[string]map[string]parser.ASTClassField),
 	}
 
 	// Pass 1: collect all class definitions across all files
@@ -37,6 +38,15 @@ func ResolveFixtures(cache *ASTCache) (*FixtureMap, []string) {
 				warnings = append(warnings, fmt.Sprintf("duplicate class %q in %s", cd.Name, relPath))
 			}
 			classIndex[cd.Name] = cd.Methods
+			// Index class fields for POM field resolution
+			if len(cd.Fields) > 0 {
+				if _, exists := fm.ClassFields[cd.Name]; !exists {
+					fm.ClassFields[cd.Name] = make(map[string]parser.ASTClassField)
+				}
+				for _, f := range cd.Fields {
+					fm.ClassFields[cd.Name][f.Name] = f
+				}
+			}
 		}
 	}
 

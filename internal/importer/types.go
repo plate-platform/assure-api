@@ -96,6 +96,8 @@ type FixtureMap struct {
 	FixtureToClass map[string]string
 	// ClassMethods maps className.methodName → resolved steps
 	ClassMethods map[string][]parser.ASTStep
+	// ClassFields maps className → fieldName → ASTClassField (selector + selectorType)
+	ClassFields map[string]map[string]parser.ASTClassField
 }
 
 // ─── Stage 4: Semantic Model ───────────────────────────────────
@@ -127,6 +129,9 @@ const (
 	ClassificationNetworkRouting    TestClassification = "network_routing"
 	ClassificationFrameworkBehavior TestClassification = "framework_behavior"
 	ClassificationHybrid            TestClassification = "hybrid"
+	// assertion_only: test has no real user/business actions — only navigate + assertions.
+	// The full setup/flow was not imported. This is a red flag for misleading runnable tests.
+	ClassificationAssertionOnly TestClassification = "assertion_only"
 )
 
 // StepProvenance records exactly where a step came from so users
@@ -248,6 +253,7 @@ const (
 	StateNeedsConfig      ImportState = "needs_configuration" // steps ok but env vars/secrets missing
 	StatePartialImport    ImportState = "partially_imported"  // some helpers unresolved
 	StateSourceLinkedOnly ImportState = "source_linked_only"  // test identified but 0 extractable steps
+	StateAssertionOnly    ImportState = "assertion_only"      // only navigate+assert imported, missing setup/flow
 )
 
 // EmptyTestReason explains why a test produced zero steps.
@@ -259,6 +265,7 @@ const (
 	EmptyParseFailure EmptyTestReason = "parse_failure"         // AST parser could not parse the file
 	EmptyDynamicOnly  EmptyTestReason = "dynamic_only"          // test uses only dynamic/generated code
 	EmptyConditional  EmptyTestReason = "conditional_flow"      // steps are behind conditionals we can't resolve
+	EmptyMissingAuth  EmptyTestReason = "missing_auth_setup"    // 0 useful steps because auth helper is unresolved
 )
 
 // UnresolvedDependency captures anything the import couldn't resolve.
@@ -307,6 +314,7 @@ type TestWorkflow struct {
 	Classification      TestClassification     // ui_flow, api_test, network_routing, etc.
 	UnsupportedPatterns []string               // detected but non-executable patterns
 	RouteDetails        []RouteDetail          // structured metadata per route step
+	AuthAnalysis        *AuthAnalysis          // auth requirement analysis
 }
 
 // RouteDetail describes a single network route interception found in the test.
@@ -352,13 +360,15 @@ type ExecutionPlan struct {
 
 // ImportStats holds aggregate counts for the import.
 type ImportStats struct {
-	Files       int
-	Suites      int
-	TestCases   int
-	Steps       int
-	APITests    int
-	UITests     int
-	HybridTests int
+	Files            int
+	Suites           int
+	TestCases        int
+	Steps            int
+	APITests         int
+	UITests          int
+	HybridTests      int
+	ZeroStepTests    int // Tests with no executable steps (source_linked_only)
+	UnsupportedTests int // Tests classified as assertion_only or network-routing-only
 }
 
 // ConfidenceFactor is a single factor contributing to a confidence score.
@@ -377,11 +387,13 @@ type ConfidenceExplanation struct {
 
 // SuiteDetail provides per-suite summary information.
 type SuiteDetail struct {
-	Name       string       `json:"name"`
-	SourceFile string       `json:"source_file"`
-	TestCount  int          `json:"test_count"`
-	StepCount  int          `json:"step_count"`
-	Tests      []TestDetail `json:"tests"`
+	Name       string `json:"name"`
+	SourceFile string `json:"source_file"`
+	TestCount  int    `json:"test_count"`
+	StepCount  int    `json:"step_count"`
+	// SuiteHealth summarises import completeness: fully_imported, partial, needs_configuration, unsupported, empty
+	SuiteHealth string       `json:"suite_health"`
+	Tests       []TestDetail `json:"tests"`
 }
 
 // TestDetail provides per-test summary information.
@@ -403,6 +415,7 @@ type TestDetail struct {
 	Classification        TestClassification     `json:"classification,omitempty"`
 	UnsupportedPatterns   []string               `json:"unsupported_patterns,omitempty"`
 	RouteDetails          []RouteDetail          `json:"route_details,omitempty"`
+	AuthAnalysis          *AuthAnalysis          `json:"auth_analysis,omitempty"`
 }
 
 // ImportResult is the final output of the entire import pipeline.
@@ -435,6 +448,11 @@ type ImportResult struct {
 	// Project-level confidence (0-100)
 	ProjectConfidence int         `json:"project_confidence"`
 	ProjectState      ImportState `json:"project_state"`
+
+	// Whether the import has issues:
+	// "import_successful" — all tests fully imported at high confidence
+	// "import_completed_with_warnings" — partial/unsupported/low-confidence tests present
+	SummaryStatus string `json:"summary_status"`
 
 	// Pipeline observability
 	Trace *PipelineTrace `json:"trace,omitempty"`
