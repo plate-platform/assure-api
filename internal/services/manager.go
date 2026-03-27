@@ -46,8 +46,7 @@ func NewManager(cfg *config.Config) *Manager {
 	// Initialize API Runner service (no dependencies needed - uses plain HTTP)
 	m.APIRunner = NewAPIRunnerService()
 
-	// Wire API runner into Browserbase so hybrid tests (API + UI) can execute
-	// API steps inline within a browser session.
+	// Wire API runner into Browserbase for hybrid test execution (API + UI steps).
 	if m.Browserbase != nil {
 		m.Browserbase.apiRunner = m.APIRunner
 	}

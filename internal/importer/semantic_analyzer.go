@@ -138,13 +138,6 @@ func analysePlaywrightSuite(astSuite parser.ASTSuite, ast *parser.ASTParseResult
 // classifyStep maps a framework-specific AST step to a semantic node.
 // This is the core mapping function — extend for Cypress, Selenium, etc.
 func classifyStep(s parser.ASTStep, sourceFile string, context string) SemanticStep {
-	// Determine initial confidence: use explicit override from AST parser if present,
-	// otherwise default to 100 for direct extractions.
-	confidence := StepConfidence{Score: 100, Reason: "direct AST extraction"}
-	if s.Confidence != nil {
-		confidence = StepConfidence{Score: *s.Confidence, Reason: "AST: unresolved page-object locator in assertion"}
-	}
-
 	sem := SemanticStep{
 		Action:            s.Action,
 		Selector:          s.Selector,
@@ -166,16 +159,7 @@ func classifyStep(s parser.ASTStep, sourceFile string, context string) SemanticS
 			ExtractionPath: []string{context},
 			Stage:          "semantic_analyzer",
 		},
-		Confidence: confidence,
-	}
-
-	// Carry unresolved-locator flag into metadata for downstream use
-	if s.UnresolvedLocator {
-		if sem.Metadata == nil {
-			sem.Metadata = make(map[string]interface{})
-		}
-		sem.Metadata["unresolved_locator"] = true
-		sem.Metadata["import_note"] = "Assertion subject is an unresolved page-object chain. Helper/fixture resolution is required to execute this step."
+		Confidence: StepConfidence{Score: 100, Reason: "direct AST extraction"},
 	}
 
 	switch s.Type {

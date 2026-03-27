@@ -133,7 +133,8 @@ function collectTopLevel(ast, ctx) {
       const className = node.id.name;
       const classFields = extractClassFields(node.body.body);
       const methods = extractClassMethods(node.body.body, ctx, classFields);
-      ctx.classDefs[className] = { methods, fields: classFields, loc: locOf(node) };
+      const locatorFactories = extractLocatorFactories(node.body.body, classFields);
+      ctx.classDefs[className] = { methods, fields: classFields, locatorFactories, loc: locOf(node) };
     }
 
     // Also handle: const ClassName = class { ... } or export default class { ... }
@@ -143,7 +144,8 @@ function collectTopLevel(ast, ctx) {
           const className = decl.id.name;
           const classFields = extractClassFields(decl.init.body.body);
           const methods = extractClassMethods(decl.init.body.body, ctx, classFields);
-          ctx.classDefs[className] = { methods, fields: classFields, loc: locOf(node) };
+          const locatorFactories = extractLocatorFactories(decl.init.body.body, classFields);
+          ctx.classDefs[className] = { methods, fields: classFields, locatorFactories, loc: locOf(node) };
         }
       }
     }
@@ -154,7 +156,8 @@ function collectTopLevel(ast, ctx) {
         const className = node.declaration.id.name;
         const classFields = extractClassFields(node.declaration.body.body);
         const methods = extractClassMethods(node.declaration.body.body, ctx, classFields);
-        ctx.classDefs[className] = { methods, fields: classFields, loc: locOf(node) };
+        const locatorFactories = extractLocatorFactories(node.declaration.body.body, classFields);
+        ctx.classDefs[className] = { methods, fields: classFields, locatorFactories, loc: locOf(node) };
       }
     }
   }
@@ -595,19 +598,10 @@ function extractStepsFromStatement(stmt, ctx, testCtx, code) {
     const inner = t.isAwaitExpression(expr) ? expr.argument : expr;
 
     if (t.isCallExpression(inner)) {
-      // ── Special: expect(...).toPass(callback) / expect.poll(fn) ──────────
-      // Instead of treating toPass/poll as a fake assertion step, extract the
-      // real steps from the callback body so we surface the actual business logic.
-      const toPassSteps = extractToPassCallbackSteps(inner, ctx, code);
-      if (toPassSteps !== null) {
-        for (const s of toPassSteps) {
-          s.loc = s.loc || locOf(stmt);
-          s.metadata = Object.assign(s.metadata || {}, {
-            wrapped_in: "toPass",
-            import_note: "Extracted from expect(...).toPass() retry wrapper",
-          });
-          testCtx.steps.push(s);
-        }
+      // expect(async () => { ... }).toPass() should expand the callback body
+      // into concrete test steps, otherwise entire login/checkout flows collapse
+      // into a single opaque assertion step.
+      if (extractToPassSteps(inner, ctx, testCtx, code)) {
         return;
       }
 
@@ -623,6 +617,12 @@ function extractStepsFromStatement(stmt, ctx, testCtx, code) {
   // Variable declarations: const resp = await request.post(...)
   if (t.isVariableDeclaration(stmt)) {
     for (const decl of stmt.declarations) {
+      // Track page-object instances to resolve chains like homePage.addToCart.click()
+      if (t.isIdentifier(decl.id) && t.isNewExpression(decl.init) && t.isIdentifier(decl.init.callee)) {
+        if (!ctx.instanceClasses) ctx.instanceClasses = {};
+        ctx.instanceClasses[decl.id.name] = decl.init.callee.name;
+      }
+
       if (decl.init) {
         const inner = t.isAwaitExpression(decl.init) ? decl.init.argument : decl.init;
         if (t.isCallExpression(inner)) {
@@ -657,58 +657,40 @@ function extractStepsFromStatement(stmt, ctx, testCtx, code) {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Detect & unwrap expect(...).toPass(callback) / expect.poll(fn) wrappers.
-// Returns the array of extracted steps if a toPass/poll wrapper is found,
-// or null if this is not a toPass wrapper (caller falls through normally).
-// ---------------------------------------------------------------------------
-const ASSERTION_WRAPPER_MATCHERS = new Set(["toPass", "toFail", "toPassAsync"]);
+// Extract inner steps from expect(...).toPass() callback bodies.
+function extractToPassSteps(callExpr, ctx, testCtx, code) {
+  if (!t.isCallExpression(callExpr) || !t.isMemberExpression(callExpr.callee)) return false;
 
-function extractToPassCallbackSteps(callExpr, ctx, code) {
-  const callee = callExpr.callee;
-  if (!t.isMemberExpression(callee)) return null;
+  const matcher = callExpr.callee.property.name || callExpr.callee.property.value;
+  if (matcher !== "toPass") return false;
 
-  const methodName = callee.property.name || callee.property.value || "";
+  let expectCall = callExpr.callee.object;
 
-  // ── expect(...).toPass(callback) ──────────────────────────────────────────
-  if (ASSERTION_WRAPPER_MATCHERS.has(methodName)) {
-    // The callback is the first argument to toPass()
-    const cbArg = callExpr.arguments[0];
-    const steps = [];
-    if (cbArg && (t.isArrowFunctionExpression(cbArg) || t.isFunctionExpression(cbArg))) {
-      extractStepsFromFn(cbArg, ctx, { steps }, code);
-    }
-    // If we extracted real steps, return them; if not, return empty array to
-    // suppress the fake "Assert [complex] toPass [complex]" step.
-    return steps;
-  }
-
-  // ── expect.poll(fn) / expect.poll(fn).toBe(x) ────────────────────────────
-  // expect.poll(fn) — the callee.object might be expect or expect(x).something
-  // We detect the poll() call on expect object
-  if (methodName === "poll" && t.isMemberExpression(callee.object)) {
-    // noop — poll is handled below as part of the outer chain, skip it
-  }
-  // Top-level: expect.poll(fn).toXxx() — the outer call has .toXxx as method,
-  // inner callee.object is expect.poll(fn).
-  // We need to check if the inner chain contains poll.
-  if (t.isCallExpression(callee.object)) {
-    const innerCallee = callee.object.callee;
-    if (t.isMemberExpression(innerCallee)) {
-      const innerMethod = innerCallee.property.name || innerCallee.property.value || "";
-      if (innerMethod === "poll") {
-        // Extract the poll callback
-        const pollFn = callee.object.arguments[0];
-        const steps = [];
-        if (pollFn && (t.isArrowFunctionExpression(pollFn) || t.isFunctionExpression(pollFn))) {
-          extractStepsFromFn(pollFn, ctx, { steps }, code);
-        }
-        return steps;
-      }
+  // Handle optional .not chain: expect(fn).not.toPass()
+  if (t.isMemberExpression(expectCall)) {
+    const midProp = expectCall.property.name || expectCall.property.value;
+    if (midProp === "not" && t.isCallExpression(expectCall.object)) {
+      expectCall = expectCall.object;
     }
   }
 
-  return null;
+  if (!t.isCallExpression(expectCall)) return false;
+
+  const expectCallee = expectCall.callee;
+  let isExpect = false;
+  if (t.isIdentifier(expectCallee) && expectCallee.name === "expect") isExpect = true;
+  if (t.isMemberExpression(expectCallee) && t.isIdentifier(expectCallee.object) && expectCallee.object.name === "expect") {
+    isExpect = true;
+  }
+  if (!isExpect || expectCall.arguments.length === 0) return false;
+
+  const subjectNode = expectCall.arguments[0];
+  if (t.isArrowFunctionExpression(subjectNode) || t.isFunctionExpression(subjectNode)) {
+    extractStepsFromFn(subjectNode, ctx, testCtx, code);
+    return true;
+  }
+
+  return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -1050,67 +1032,6 @@ function matchPageAction(callExpr, ctx, code) {
 
   let { object, calls } = chain;
 
-  // --- Detect POM field access: homePage.addToCart.click() ---
-  // flattenMemberChain gives object="homePage.addToCart", calls=[{method:"click"}]
-  if (object.includes(".") && !object.startsWith("this.") && !object.startsWith("page.")) {
-    const lastDot = object.lastIndexOf(".");
-    const instanceName = object.slice(0, lastDot);
-    const fieldName = object.slice(lastDot + 1);
-    const rootName = instanceName.split(".")[0];
-    if (!PLAYWRIGHT_BUILT_IN_ROOTS.has(rootName) && calls.length > 0) {
-      const lastCall = calls[calls.length - 1];
-      if (PAGE_ACTIONS.has(lastCall.method)) {
-        let value = "";
-        const actionArgs = lastCall.args;
-        if ((lastCall.method === "fill" || lastCall.method === "type" || lastCall.method === "pressSequentially") && actionArgs.length > 0) {
-          value = resolveValue(actionArgs[0], ctx);
-        }
-        const typeMap = { fill: "fill", type: "fill", selectOption: "select",
-          click: "click", dblclick: "dblclick", check: "check", uncheck: "uncheck",
-          hover: "hover", press: "press_key", pressSequentially: "fill" };
-        return {
-          type: typeMap[lastCall.method] || lastCall.method,
-          action: lastCall.method,
-          selector: `${instanceName}.${fieldName}`,
-          selectorType: "pom_field",
-          value,
-          target: `${instanceName}.${fieldName}`,
-          description: buildPageActionDesc(lastCall.method, `${instanceName}.${fieldName}`, value),
-          metadata: { pom_instance: instanceName, pom_field: fieldName },
-        };
-      }
-    }
-  }
-
-  // --- Detect POM locator-factory call: homePage.productId(id).click() ---
-  // object="homePage", calls=[{method:"productId", args:[...]}, {method:"click"}]
-  if (!object.includes(".") && !PLAYWRIGHT_BUILT_IN_ROOTS.has(object) && calls.length >= 2) {
-    const lastCall = calls[calls.length - 1];
-    const factoryCall = calls[calls.length - 2];
-    if (PAGE_ACTIONS.has(lastCall.method) && !PAGE_ACTIONS.has(factoryCall.method) && !LOCATOR_METHODS.has(factoryCall.method)) {
-      let value = "";
-      const actionArgs = lastCall.args;
-      if ((lastCall.method === "fill" || lastCall.method === "type" || lastCall.method === "pressSequentially") && actionArgs.length > 0) {
-        value = resolveValue(actionArgs[0], ctx);
-      }
-      const factoryArgsStr = factoryCall.args.map(a => resolveValue(a, ctx)).join(", ");
-      const selectorExpr = `${object}.${factoryCall.method}(${factoryArgsStr})`;
-      const typeMap = { fill: "fill", type: "fill", selectOption: "select",
-        click: "click", dblclick: "dblclick", check: "check", uncheck: "uncheck",
-        hover: "hover", press: "press_key", pressSequentially: "fill" };
-      return {
-        type: typeMap[lastCall.method] || lastCall.method,
-        action: lastCall.method,
-        selector: selectorExpr,
-        selectorType: "pom_method",
-        value,
-        target: `${object}.${factoryCall.method}`,
-        description: buildPageActionDesc(lastCall.method, selectorExpr, value),
-        metadata: { pom_instance: object, pom_method: factoryCall.method, pom_method_args: factoryArgsStr },
-      };
-    }
-  }
-
   // --- Resolve locator factory calls: this.getInput('email').fill('test') ---
   if (ctx.locatorFactories && object === "this" && calls.length >= 2) {
     const firstCall = calls[0];
@@ -1144,8 +1065,14 @@ function matchPageAction(callExpr, ctx, code) {
     }
   }
 
-  // Accept "page", "this.page", or "<instance>.page" as the root
-  if (object !== "page" && object !== "this.page" && !object.endsWith(".page")) return null;
+  // Accept "page", "this.page", or "<instance>.page" as the root.
+  // Also support page-object chains rooted at test-local instances,
+  // e.g. homePage.addToCart.click(), checkoutPage.address.fill(...)
+  let pomRoot = null;
+  if (object !== "page" && object !== "this.page" && !object.endsWith(".page")) {
+    pomRoot = resolvePOMRoot(object, calls, ctx);
+    if (!pomRoot) return null;
+  }
 
   let selector = null;
   let selectorType = null;
@@ -1162,6 +1089,13 @@ function matchPageAction(callExpr, ctx, code) {
       action = method;
       actionArgs = methodArgs;
     }
+  }
+
+  // If this is a page-object rooted chain, use resolved selector from class fields
+  // or a stable chain fallback so the flow remains visible/imported.
+  if (!selector && pomRoot && pomRoot.selector) {
+    selector = pomRoot.selector;
+    selectorType = pomRoot.selectorType || "pom";
   }
 
   if (!action) return null;
@@ -1215,6 +1149,62 @@ function matchPageAction(callExpr, ctx, code) {
     target: selector || "",
     description: buildPageActionDesc(action, selector, value),
   };
+}
+
+// Resolve selectors for chains rooted at test-local page object instances.
+// Examples:
+//   homePage.addToCart.click() -> selector from HomePage.addToCart field
+//   checkoutPage.address.fill() -> selector from CheckoutPage.address field
+//   homePage.productId(id).click() -> fallback chain selector
+function resolvePOMRoot(object, calls, ctx) {
+  if (!ctx || !ctx.instanceClasses || !ctx.classDefs) return null;
+
+  const parts = object.split(".");
+  const instanceName = parts[0];
+  const className = ctx.instanceClasses[instanceName];
+  if (!className) return null;
+
+  const classDef = ctx.classDefs[className] || {};
+  const fields = classDef.fields || {};
+  const factories = classDef.locatorFactories || {};
+
+  // Case 1: instance.field.action() chains
+  if (parts.length >= 2) {
+    const fieldName = parts[1];
+    const f = fields[fieldName];
+    if (f && f.selector) {
+      return { selector: f.selector, selectorType: f.selectorType || "css" };
+    }
+    return { selector: object, selectorType: "pom" };
+  }
+
+  // Case 2: instance.factory(arg).action() chains
+  // Build selector from known locator factory when possible.
+  if (calls.length > 0) {
+    const first = calls[0];
+    const factory = factories[first.method];
+    if (factory) {
+      const argNode = first.args[factory.paramIndex];
+      if (argNode) {
+        if (factory.roleArg) {
+          const role = resolveValue(factory.roleArg, ctx);
+          const nameVal = resolveValue(argNode, ctx);
+          return { selector: `role=${role}[name="${nameVal}"]`, selectorType: "role" };
+        }
+        const loc = resolveLocator(factory.locatorMethod, [argNode], ctx);
+        if (loc && loc.selector) {
+          return { selector: loc.selector, selectorType: loc.selectorType || "css" };
+        }
+      }
+    }
+
+    // Fallback for instance.method(...).action()
+    const argText = (first.args || []).map((a) => resolveValue(a, ctx)).join(", ");
+    const fallback = `${instanceName}.${first.method}(${argText})`;
+    return { selector: fallback, selectorType: "pom" };
+  }
+
+  return { selector: object, selectorType: "pom" };
 }
 
 // Build a step from a resolved selector (field or locator factory) + remaining call chain
@@ -1373,12 +1363,6 @@ function matchExpect(callExpr, ctx, code) {
   let expectCall = callee.object;
   const assertion = callee.property.name || callee.property.value || "";
 
-  // Reject framework wrapper/retry matchers — these are not real assertion steps.
-  // They are handled by extractToPassCallbackSteps or suppressed entirely.
-  if (ASSERTION_WRAPPER_MATCHERS.has(assertion) || assertion === "poll") {
-    return null;
-  }
-
   // Check for .not: expect(x).not.toBeVisible() — callee.object is expect(x).not
   if (t.isMemberExpression(expectCall)) {
     const midProp = expectCall.property.name || expectCall.property.value;
@@ -1418,12 +1402,6 @@ function matchExpect(callExpr, ctx, code) {
   // Build a human-readable description
   const description = buildAssertionDescription(assertion, negated, locInfo, expected, subject);
 
-  // Detect unresolved page-object locator chains:
-  // e.g. checkoutPage.success.first(...) — a multi-hop chain that is NOT a Playwright
-  // page/locator method. These are page-object patterns that require helper resolution.
-  // We flag them with low confidence so the pipeline can downgrade accordingly.
-  const isUnresolvedPageObject = isPageObjectChain(subjectNode, ctx);
-
   return {
     type: "assert",
     action: assertion,
@@ -1435,46 +1413,7 @@ function matchExpect(callExpr, ctx, code) {
     matcher_expression: matcherExpression,
     negated,
     subject_label: locInfo.label || "",
-    confidence: isUnresolvedPageObject ? 30 : undefined,
-    unresolved_locator: isUnresolvedPageObject || undefined,
   };
-}
-
-// Detect whether a subject node is an unresolved page-object locator chain.
-// e.g. checkoutPage.success.first() — the root is not "page" or "request",
-// and it chains through member accesses that aren't Playwright built-in locators.
-const PLAYWRIGHT_BUILT_IN_ROOTS = new Set(["page", "request", "context", "browser", "response", "expect"]);
-
-function isPageObjectChain(node, ctx) {
-  if (!node) return false;
-  // Unwrap call expression — e.g. checkoutPage.success.first(...)
-  if (t.isCallExpression(node)) node = node.callee;
-
-  // Walk member chain to find root identifier
-  let cur = node;
-  let depth = 0;
-  while (t.isMemberExpression(cur)) {
-    cur = cur.object;
-    depth++;
-  }
-  // Unwrap call at root — e.g. checkoutPage.getList().first
-  if (t.isCallExpression(cur)) cur = cur.callee;
-  while (t.isMemberExpression(cur)) { cur = cur.object; depth++; }
-
-  if (!t.isIdentifier(cur)) return false;
-  const rootName = cur.name;
-
-  // If root is a known Playwright object, it's fine
-  if (PLAYWRIGHT_BUILT_IN_ROOTS.has(rootName)) return false;
-  // If root is "this", it's a class method — potentially a page object
-  if (rootName === "this") return depth > 0;
-  // If it's a known fixture (from ctx.fixtures) it's probably a page object
-  const isFixture = ctx.fixtures.some((f) => f.name === rootName);
-  if (isFixture && depth > 0) return true;
-  // Multi-hop chains on non-page, non-known objects → page object pattern
-  if (depth >= 1 && rootName[0] >= "a" && rootName[0] <= "z") return true;
-
-  return false;
 }
 
 // Extract locator info from the subject of an expect() call
@@ -2119,13 +2058,6 @@ function buildOutput(ctx) {
     classDefs: Object.entries(ctx.classDefs).map(([name, info]) => ({
       name,
       methods: info.methods,
-      fields: info.fields
-        ? Object.entries(info.fields).map(([fieldName, fi]) => ({
-            name: fieldName,
-            selector: fi.selector,
-            selectorType: fi.selectorType,
-          }))
-        : [],
       loc: info.loc,
     })),
     helpers: Object.entries(ctx.helpers).map(([name, info]) => ({

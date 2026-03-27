@@ -60,33 +60,56 @@ type APIResponseDetail struct {
 
 // isUIStep returns true when the step's type or action indicates a browser UI interaction.
 func isUIStep(s models.TestStep) bool {
+	t := strings.ToLower(strings.TrimSpace(s.Type))
+	a := strings.ToLower(strings.TrimSpace(s.Action))
+
 	uiActions := map[string]bool{
 		"navigate": true, "goto": true, "click": true, "fill": true, "check": true,
-		"hover": true, "selectOption": true, "dblclick": true, "press": true,
+		"hover": true, "selectoption": true, "dblclick": true, "press": true,
 		"type": true, "focus": true, "clear": true, "screenshot": true,
-		"type_text": true, "pressSequentially": true, "drag": true, "scroll": true,
+		"type_text": true, "presssequentially": true, "drag": true, "scroll": true,
+		"select": true, "upload": true, "wait": true,
 	}
-	return uiActions[s.Type] || uiActions[s.Action]
+
+	if uiActions[t] || uiActions[a] {
+		return true
+	}
+
+	// Helper/page-object actions are UI-domain when they are not API/assert ops.
+	if strings.Contains(a, ".") && !strings.HasPrefix(a, "api_") && !strings.HasPrefix(a, "assert") {
+		return true
+	}
+
+	return false
 }
 
 // IsAPITestCase returns true only when the test is a PURE API test —
-// it has at least one API step and NO browser UI interaction steps.
-// Hybrid tests (API setup + UI interactions) return false and are routed
-// to the browser runner, which executes API steps inline.
+// it has at least one api_* step and zero browser UI steps.
+// Tests that mix API + UI steps are run as hybrid tests via BrowserbaseService.
 func IsAPITestCase(tc *models.TestCase) bool {
-	if tc.TestType == "api" {
-		return true
-	}
 	hasAPIStep := false
+	hasUIStep := false
 	for _, s := range tc.Steps {
-		if strings.HasPrefix(s.Action, "api_") || s.Action == "assert_api" {
+		action := strings.ToLower(strings.TrimSpace(s.Action))
+		if strings.HasPrefix(action, "api_") || action == "assert_api" {
 			hasAPIStep = true
 		}
 		if isUIStep(s) {
-			return false // has UI steps → not a pure API test
+			hasUIStep = true
 		}
 	}
-	return hasAPIStep
+
+	// Mixed API + UI must run in Browserbase hybrid mode.
+	if hasAPIStep && hasUIStep {
+		return false
+	}
+
+	// Fallback for legacy records with stale test_type metadata.
+	if !hasAPIStep && strings.EqualFold(strings.TrimSpace(tc.TestType), "api") {
+		return true
+	}
+
+	return hasAPIStep && !hasUIStep
 }
 
 // IsHybridTestCase returns true when the test has both API steps AND UI interaction steps.

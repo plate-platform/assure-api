@@ -77,16 +77,6 @@ func BuildWorkflows(model *SemanticModel, index *FileIndex) ([]Workflow, []strin
 					if desc == "" {
 						desc = fmt.Sprintf("Unresolved helper: %s()", sem.Action)
 					}
-					// Categorize the unresolved helper so the UI and analysis can
-					// explain WHY steps are missing (auth, data setup, etc.).
-					helperCategory := categorizeUnresolvedHelper(sem.Action)
-					importNote := "Helper method could not be resolved. The underlying page-object steps were not found during import."
-					switch helperCategory {
-					case "auth":
-						importNote = "Authentication helper could not be resolved. Login / session setup steps are absent from this test — it will likely fail on protected routes without credentials."
-					case "data_setup":
-						importNote = "Data setup / seeding helper could not be resolved. Test preconditions (e.g. cart, order, user data) may be incomplete at run time."
-					}
 					step := models.TestStep{
 						StepNumber:  i + 1,
 						Type:        "unresolved_helper",
@@ -96,10 +86,9 @@ func BuildWorkflows(model *SemanticModel, index *FileIndex) ([]Workflow, []strin
 						Value:       sem.Value,
 						Selector:    sem.Selector,
 						Metadata: map[string]interface{}{
-							"unresolved":      true,
-							"helper_call":     sem.Action,
-							"helper_category": helperCategory,
-							"import_note":     importNote,
+							"unresolved":  true,
+							"helper_call": sem.Action,
+							"import_note": "Helper method could not be resolved. The underlying page-object steps were not found during import.",
 						},
 					}
 					tw.Steps = append(tw.Steps, step)
@@ -147,50 +136,6 @@ func BuildWorkflows(model *SemanticModel, index *FileIndex) ([]Workflow, []strin
 			// Classify test and detect unsupported patterns
 			tw.Classification, tw.UnsupportedPatterns = classifyTestNature(tw.Steps, allSteps)
 
-			// ── Assertion-only detection ────────────────────────────────────
-			// If the test contains no real business actions (only navigate + asserts),
-			// override classification and downgrade confidence. This prevents
-			// misleading "fully imported" runnable tests that are actually
-			// just final-state snapshots without any setup or workflow.
-			if isAssertionOnlyWorkflow(tw.Steps) {
-				tw.Classification = ClassificationAssertionOnly
-				// Check if the missing steps are specifically due to unresolved auth/setup helpers
-				// so we can give a more actionable error than generic "assertion_only".
-				missingAuthHelpers := collectUnresolvedHelpersByCategory(tw.Steps, "auth")
-				missingSetupHelpers := collectUnresolvedHelpersByCategory(tw.Steps, "data_setup")
-				if len(missingAuthHelpers) > 0 {
-					tw.UnsupportedPatterns = append(tw.UnsupportedPatterns,
-						"missing_auth_setup: authentication helper(s) unresolved ("+strings.Join(missingAuthHelpers, ", ")+
-							") — login/session steps are absent. The test navigates to protected routes without credentials.")
-				} else {
-					tw.UnsupportedPatterns = append(tw.UnsupportedPatterns,
-						"assertion_only_import: no business actions found — only navigate+assert. Full workflow was not imported.")
-				}
-				if len(missingSetupHelpers) > 0 {
-					tw.UnsupportedPatterns = append(tw.UnsupportedPatterns,
-						"missing_data_setup: data/environment setup helper(s) unresolved ("+strings.Join(missingSetupHelpers, ", ")+
-							") — test preconditions may be incomplete.")
-				}
-				// Downgrade confidence — this is not a valid runnable test
-				if tw.Confidence > 40 {
-					tw.Confidence = 40
-				}
-			} else {
-				// Even for partial imports, surface specifically which auth/setup helpers are missing.
-				missingAuthHelpers := collectUnresolvedHelpersByCategory(tw.Steps, "auth")
-				missingSetupHelpers := collectUnresolvedHelpersByCategory(tw.Steps, "data_setup")
-				if len(missingAuthHelpers) > 0 {
-					tw.UnsupportedPatterns = append(tw.UnsupportedPatterns,
-						"missing_auth_setup: authentication helper(s) unresolved ("+strings.Join(missingAuthHelpers, ", ")+
-							") — login/session steps are absent and the test may fail on protected routes.")
-				}
-				if len(missingSetupHelpers) > 0 {
-					tw.UnsupportedPatterns = append(tw.UnsupportedPatterns,
-						"missing_data_setup: data/environment setup helper(s) unresolved ("+strings.Join(missingSetupHelpers, ", ")+
-							") — test preconditions may be incomplete.")
-				}
-			}
-
 			// Extract structured route details from network routing steps
 			tw.RouteDetails = extractRouteDetails(tw.Steps, test.SourceFile)
 
@@ -199,9 +144,6 @@ func BuildWorkflows(model *SemanticModel, index *FileIndex) ([]Workflow, []strin
 			if tw.ImportState == StateSourceLinkedOnly {
 				tw.EmptyReason = classifyEmptyReason(allSteps)
 				warnings = append(warnings, fmt.Sprintf("test %q has 0 useful steps: %s", test.Name, tw.EmptyReason))
-			}
-			if tw.ImportState == StateAssertionOnly {
-				warnings = append(warnings, fmt.Sprintf("test %q is assertion-only (navigate+assert): missing setup/workflow steps", test.Name))
 			}
 
 			wf.Tests = append(wf.Tests, tw)
@@ -459,90 +401,6 @@ func detectWorkflowPriority(name string, tags []string) string {
 
 // ─── Import State Computation ──────────────────────────────────
 
-// authHelperPatterns are substrings matched case-insensitively against a helper
-// call action (e.g. "loginPage.login", "authHelper.signIn") to determine
-// whether the helper is an authentication / session-setup helper.
-var authHelperPatterns = []string{
-	"login", "signin", "sign_in", "logon", "log_on",
-	"authenticate", "auth", "gettoken", "get_token",
-	"setupauth", "setup_auth", "createsession", "create_session",
-	"setupsession", "setup_session", "usercredential",
-}
-
-// dataSetupHelperPatterns are substrings matched against a helper call action
-// to determine whether the helper is a data-seeding / environment-setup helper.
-var dataSetupHelperPatterns = []string{
-	"seed", "seeddata", "seed_data", "setupdata", "setup_data",
-	"createorder", "create_order", "setupcart", "setup_cart",
-	"createuser", "create_user", "setupuser", "setup_user",
-	"preparedata", "prepare_data", "initdata", "init_data",
-	"buildtestdata", "build_test_data",
-}
-
-// categorizeUnresolvedHelper returns the semantic category of an unresolved
-// helper call based on its action string (e.g. "loginPage.login").
-// Returns "auth", "data_setup", or "unknown".
-func categorizeUnresolvedHelper(action string) string {
-	lower := strings.ToLower(action)
-	for _, p := range authHelperPatterns {
-		if strings.Contains(lower, p) {
-			return "auth"
-		}
-	}
-	for _, p := range dataSetupHelperPatterns {
-		if strings.Contains(lower, p) {
-			return "data_setup"
-		}
-	}
-	return "unknown"
-}
-
-// collectUnresolvedHelpersByCategory returns the action names of all
-// unresolved_helper steps in the step list that belong to the given category.
-func collectUnresolvedHelpersByCategory(steps []models.TestStep, category string) []string {
-	var names []string
-	for _, s := range steps {
-		if s.Type != "unresolved_helper" {
-			continue
-		}
-		if cat, ok := s.Metadata["helper_category"].(string); ok && cat == category {
-			names = append(names, s.Action+"()")
-		}
-	}
-	return names
-}
-
-// isAssertionOnlyWorkflow returns true when a test contains no real business
-// actions — only navigate + assertion steps (and possibly waits/screenshots).
-// Such tests are not properly imported: they capture only the final state without
-// the workflow that leads to it (login, add to cart, etc.).
-func isAssertionOnlyWorkflow(steps []models.TestStep) bool {
-	if len(steps) == 0 {
-		return false
-	}
-	hasNavigation := false
-	hasAssertion := false
-	hasBusinessAction := false
-
-	for _, s := range steps {
-		switch s.Type {
-		case "navigate":
-			hasNavigation = true
-		case "assert":
-			hasAssertion = true
-		case "wait", "screenshot", "unresolved_helper", "network_route":
-			// neutral — don't count as business actions
-		default:
-			// click, fill, check, hover, selectOption, press, dblclick, type, etc.
-			// These are real user interactions — the test has actual business logic.
-			hasBusinessAction = true
-		}
-	}
-
-	// Assertion-only: has at least one navigation and assertion, but zero business actions
-	return hasNavigation && hasAssertion && !hasBusinessAction
-}
-
 // computeWorkflowImportState determines the replayability state of a test.
 func computeWorkflowImportState(tw TestWorkflow) ImportState {
 	usefulSteps := 0
@@ -554,10 +412,6 @@ func computeWorkflowImportState(tw TestWorkflow) ImportState {
 
 	if usefulSteps == 0 {
 		return StateSourceLinkedOnly
-	}
-	// Assertion-only tests are explicitly flagged — they have steps but are misleading
-	if tw.Classification == ClassificationAssertionOnly {
-		return StateAssertionOnly
 	}
 	if len(tw.UnsupportedPatterns) > 0 {
 		return StatePartialImport
@@ -578,18 +432,13 @@ func classifyEmptyReason(allSteps []SemanticStep) EmptyTestReason {
 	}
 
 	allHelpers := true
-	hasAuthHelper := false
 	for _, s := range allSteps {
 		if s.NodeType != NodeHelperCall {
 			allHelpers = false
-		} else if categorizeUnresolvedHelper(s.Action) == "auth" {
-			hasAuthHelper = true
+			break
 		}
 	}
 	if allHelpers {
-		if hasAuthHelper {
-			return EmptyMissingAuth
-		}
 		return EmptyAllHelpers
 	}
 

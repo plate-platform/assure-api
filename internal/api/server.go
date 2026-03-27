@@ -491,34 +491,6 @@ func (s *Server) setupRoutes() {
 		Tags:        []string{"Test Cases"},
 	}, s.ReplayTestSteps)
 
-	// === Self-Healing ===
-	huma.Register(s.api, huma.Operation{
-		OperationID: "get-healing-history",
-		Method:      "GET",
-		Path:        "/api/v1/test-cases/{id}/healing-history",
-		Summary:     "Get Healing History",
-		Description: "Get self-healing history for all steps in a test case",
-		Tags:        []string{"Self-Healing"},
-	}, s.GetHealingHistory)
-
-	huma.Register(s.api, huma.Operation{
-		OperationID: "apply-heal",
-		Method:      "POST",
-		Path:        "/api/v1/test-cases/{id}/steps/{stepIndex}/apply-heal",
-		Summary:     "Apply Heal",
-		Description: "Permanently apply a suggested heal for a step",
-		Tags:        []string{"Self-Healing"},
-	}, s.ApplyHeal)
-
-	huma.Register(s.api, huma.Operation{
-		OperationID: "reject-heal",
-		Method:      "POST",
-		Path:        "/api/v1/test-cases/{id}/steps/{stepIndex}/reject-heal",
-		Summary:     "Reject Heal",
-		Description: "Reject a suggested heal and revert to original selector",
-		Tags:        []string{"Self-Healing"},
-	}, s.RejectHeal)
-
 	// === Test Scenarios ===
 	huma.Register(s.api, huma.Operation{
 		OperationID: "list-test-scenarios",

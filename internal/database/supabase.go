@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"crypto/tls"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -25,9 +27,25 @@ type SupabaseClient struct {
 }
 
 func NewSupabaseClient(url, key string) *SupabaseClient {
-	// Create HTTP client with timeout
+	// Use a direct transport (no proxy) for Supabase REST calls to avoid
+	// local proxy/env misconfiguration causing long connection hangs.
+	transport := &http.Transport{
+		Proxy: nil,
+		DialContext: (&net.Dialer{
+			Timeout:   10 * time.Second,
+			KeepAlive: 0,
+		}).DialContext,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 20 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		DisableKeepAlives:     true,
+		ForceAttemptHTTP2:     false,
+		TLSNextProto:          map[string]func(string, *tls.Conn) http.RoundTripper{},
+	}
+
 	client := &http.Client{
-		Timeout: 30 * time.Second,
+		Timeout:   30 * time.Second,
+		Transport: transport,
 	}
 
 	return &SupabaseClient{

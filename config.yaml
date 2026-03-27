@@ -21,7 +21,7 @@ auth:
   
 database:
   supabase_url: "https://yppegjoodcblrewmpxoo.supabase.co"
-  supabase_key: "sb_secret_w-CGa6iCLEbCVU35-sx4gg_Ca9LQ4MB"
+  supabase_key: "sb_publishable_1gucnNN3PsV4R3M4uulLtQ_3mKUmpb_"
 
 browserbase:
   api_key: "bb_live_rGctRWgvBGarVO6PWd4o1enPl9Q"
