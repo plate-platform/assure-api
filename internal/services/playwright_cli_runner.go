@@ -3,9 +3,13 @@ package services
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/plate-platform/assure-api/internal/models"
@@ -46,7 +50,46 @@ func (r *PlaywrightCLIRunner) RunTest(ctx context.Context, repoDir, specFile, te
 		return nil, fmt.Errorf("playwright_cli: repo_dir not set — cannot run test via Playwright CLI")
 	}
 
-	// Resolve specFile to a path relative to repoDir if it is absolute.
+	// 1. Install npm dependencies if @playwright/test is not present.
+	pwModDir := filepath.Join(repoDir, "node_modules", "@playwright", "test")
+	if _, statErr := os.Stat(pwModDir); statErr != nil {
+		fmt.Printf("🎭 Playwright CLI: running npm install in %s\n", repoDir)
+		npmInstall := exec.CommandContext(ctx, "npm", "install", "--prefer-offline")
+		npmInstall.Dir = repoDir
+		var installBuf bytes.Buffer
+		npmInstall.Stdout = &installBuf
+		npmInstall.Stderr = &installBuf
+		if installErr := npmInstall.Run(); installErr != nil {
+			return nil, fmt.Errorf("npm install failed in %s: %w\n%s", repoDir, installErr, installBuf.String())
+		}
+		fmt.Printf("🎭 npm install complete\n")
+	}
+
+	// 2. Ensure Chromium browser binaries are installed.
+	// Browser binaries live in the shared Playwright cache (~/.cache/ms-playwright),
+	// not inside node_modules. We track installation with a version-aware marker so
+	// it re-runs automatically after Playwright upgrades.
+	//
+	// The marker name encodes a hash of package-lock.json (or package.json as
+	// fallback) so that upgrading @playwright/test invalidates the old marker.
+	markerVersion := playwrightLockHash(repoDir)
+	markerPath := filepath.Join(repoDir, ".assure", "browsers_ready_"+markerVersion)
+	if _, statErr := os.Stat(markerPath); statErr != nil {
+		fmt.Printf("🎭 Playwright CLI: installing Chromium browser binaries (lock hash %s)\n", markerVersion)
+		pwInstall := exec.CommandContext(ctx, r.npxCmd, "playwright", "install", "chromium")
+		pwInstall.Dir = repoDir
+		var pwBuf bytes.Buffer
+		pwInstall.Stdout = &pwBuf
+		pwInstall.Stderr = &pwBuf
+		if pwErr := pwInstall.Run(); pwErr != nil {
+			return nil, fmt.Errorf("playwright install chromium failed: %w\n%s", pwErr, pwBuf.String())
+		}
+		_ = os.MkdirAll(filepath.Dir(markerPath), 0755)
+		_ = os.WriteFile(markerPath, []byte("ok"), 0644)
+		fmt.Printf("🎭 Chromium installed\n")
+	}
+
+	// 3. Resolve specFile to a path relative to repoDir if it is absolute.
 	relSpec := specFile
 	if filepath.IsAbs(specFile) {
 		rel, err := filepath.Rel(repoDir, specFile)
@@ -55,8 +98,14 @@ func (r *PlaywrightCLIRunner) RunTest(ctx context.Context, repoDir, specFile, te
 		}
 	}
 
+	// 4. Run the test. Restrict to Chromium only (--project=chromium) and
+	// disable project dependencies/teardown (--no-deps) so we only execute
+	// exactly the selected test without side-effects from config setup projects.
+	// The --grep pattern is anchored so partial title matches are excluded.
 	args := []string{
 		"playwright", "test",
+		"--project", "chromium",
+		"--no-deps",
 		"--reporter", "list",
 		"--timeout", "60000",
 	}
@@ -64,7 +113,11 @@ func (r *PlaywrightCLIRunner) RunTest(ctx context.Context, repoDir, specFile, te
 		args = append(args, relSpec)
 	}
 	if testTitle != "" {
-		args = append(args, "--grep", testTitle)
+		// QuoteMeta escapes special regex chars for a literal substring match.
+		// No ^ anchor — Playwright matches against the full title including
+		// the describe block prefix (e.g. "Item › should allow me to edit an item").
+		// Anchor only the end so "foo bar" doesn't match "foo bar baz".
+		args = append(args, "--grep", regexp.QuoteMeta(testTitle)+"$")
 	}
 
 	cmd := exec.CommandContext(ctx, r.npxCmd, args...)
@@ -84,6 +137,20 @@ func (r *PlaywrightCLIRunner) RunTest(ctx context.Context, repoDir, specFile, te
 	return &PlaywrightCLIResult{Passed: true, Output: output}, nil
 }
 
+// playwrightLockHash returns an 8-char hex hash of package-lock.json (or
+// package.json as fallback). Used to version-stamp the browser bootstrap
+// marker so upgrades to @playwright/test trigger a fresh browser install.
+func playwrightLockHash(repoDir string) string {
+	for _, name := range []string{"package-lock.json", "pnpm-lock.yaml", "yarn.lock", "package.json"} {
+		data, err := os.ReadFile(filepath.Join(repoDir, name))
+		if err == nil {
+			sum := sha256.Sum256(data)
+			return hex.EncodeToString(sum[:])[:8]
+		}
+	}
+	return "default"
+}
+
 // IsAvailable checks whether npx and @playwright/test are accessible in the
 // given repoDir. Returns nil if available, an error with a hint otherwise.
 func (r *PlaywrightCLIRunner) IsAvailable(repoDir string) error {
@@ -94,6 +161,43 @@ func (r *PlaywrightCLIRunner) IsAvailable(repoDir string) error {
 		return fmt.Errorf("playwright_cli: npx playwright not available in %s: %w (output: %s)", repoDir, err, strings.TrimSpace(string(out)))
 	}
 	return nil
+}
+
+// extractCLIFailureReason pulls the most useful failure lines from Playwright CLI
+// output — error messages, assertion failures, and the final summary line.
+// Falls back to the last 20 lines if no known patterns are found.
+func extractCLIFailureReason(output string) string {
+	if output == "" {
+		return "Playwright CLI returned no output"
+	}
+	lines := strings.Split(output, "\n")
+	var relevant []string
+	for _, l := range lines {
+		tl := strings.TrimSpace(l)
+		if strings.HasPrefix(tl, "Error:") ||
+			strings.HasPrefix(tl, "expect(") ||
+			strings.HasPrefix(tl, "✘") ||
+			strings.HasPrefix(tl, "×") ||
+			strings.HasPrefix(tl, "FAILED") ||
+			strings.Contains(tl, "Expected") ||
+			strings.Contains(tl, "Received") ||
+			strings.Contains(tl, "TimeoutError") ||
+			strings.Contains(tl, "failed") && strings.Contains(tl, "test") {
+			relevant = append(relevant, l)
+		}
+	}
+	if len(relevant) > 0 {
+		// Cap to 30 lines to avoid overwhelming the UI
+		if len(relevant) > 30 {
+			relevant = relevant[:30]
+		}
+		return strings.Join(relevant, "\n")
+	}
+	// Fallback: last 20 lines
+	if len(lines) > 20 {
+		lines = lines[len(lines)-20:]
+	}
+	return strings.Join(lines, "\n")
 }
 
 // repoRuntimeProvenance scans steps for the first framework_runtime_required step

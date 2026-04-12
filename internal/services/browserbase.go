@@ -5036,6 +5036,7 @@ func (s *BrowserbaseService) ExecuteTestCase(ctx context.Context, testCase *mode
 				} else {
 					stepResult["status"] = "failed"
 					stepResult["output"] = cliResultCache.Output
+					stepResult["error"] = extractCLIFailureReason(cliResultCache.Output)
 					failedSteps++
 					status = "failed"
 				}
