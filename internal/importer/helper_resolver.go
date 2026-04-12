@@ -22,35 +22,37 @@ import (
 
 // ResolveHelpers processes the semantic model, inlining helper
 // method calls where possible and recording unresolved helpers.
-func ResolveHelpers(model *SemanticModel, fixtures *FixtureMap) (*SemanticModel, []string) {
+// standaloneHelpers provides steps for top-level function calls imported
+// from helper files (e.g. createDefaultTodos(page)); pass nil to skip.
+func ResolveHelpers(model *SemanticModel, fixtures *FixtureMap, standaloneHelpers *StandaloneHelperMap) (*SemanticModel, []string) {
 	var warnings []string
 
 	for si := range model.Suites {
 		suite := &model.Suites[si]
 
 		// Resolve helpers in beforeEach
-		suite.BeforeEach = resolveStepList(suite.BeforeEach, fixtures, &warnings)
+		suite.BeforeEach = resolveStepList(suite.BeforeEach, fixtures, standaloneHelpers, &warnings)
 
 		// Resolve helpers in afterEach
-		suite.AfterEach = resolveStepList(suite.AfterEach, fixtures, &warnings)
+		suite.AfterEach = resolveStepList(suite.AfterEach, fixtures, standaloneHelpers, &warnings)
 
 		// Resolve helpers in each test
 		for ti := range suite.Tests {
 			test := &suite.Tests[ti]
-			test.Steps = resolveStepList(test.Steps, fixtures, &warnings)
+			test.Steps = resolveStepList(test.Steps, fixtures, standaloneHelpers, &warnings)
 		}
 	}
 
 	// Also resolve global hooks
-	model.GlobalBeforeEach = resolveStepList(model.GlobalBeforeEach, fixtures, &warnings)
-	model.GlobalAfterEach = resolveStepList(model.GlobalAfterEach, fixtures, &warnings)
+	model.GlobalBeforeEach = resolveStepList(model.GlobalBeforeEach, fixtures, standaloneHelpers, &warnings)
+	model.GlobalAfterEach = resolveStepList(model.GlobalAfterEach, fixtures, standaloneHelpers, &warnings)
 
 	return model, warnings
 }
 
 // resolveStepList processes a list of semantic steps, expanding helper
 // calls into inline steps where possible.
-func resolveStepList(steps []SemanticStep, fixtures *FixtureMap, warnings *[]string) []SemanticStep {
+func resolveStepList(steps []SemanticStep, fixtures *FixtureMap, standaloneHelpers *StandaloneHelperMap, warnings *[]string) []SemanticStep {
 	var resolved []SemanticStep
 
 	for _, step := range steps {
@@ -59,8 +61,36 @@ func resolveStepList(steps []SemanticStep, fixtures *FixtureMap, warnings *[]str
 			continue
 		}
 
-		// Parse the helper call: Action is "objectName.methodName"
+		// unresolved_locator steps are already marked with a locator-specific message;
+		// they are NOT helper method calls so skip all resolution attempts for them.
+		if isLocatorRef, _ := step.Metadata["is_locator_ref"].(bool); isLocatorRef {
+			resolved = append(resolved, step)
+			continue
+		}
+
+		// Parse the helper call: Action is either "funcName" (standalone) or "obj.method" (POM).
 		parts := strings.SplitN(step.Action, ".", 2)
+
+		// Standalone function call (no dot): e.g. createDefaultTodos(page).
+		// Try to resolve from cross-file helper map before giving up.
+		if len(parts) == 1 && standaloneHelpers != nil {
+			if astSteps, ok := standaloneHelpers.Functions[parts[0]]; ok && len(astSteps) > 0 {
+				params := standaloneHelpers.Params[parts[0]]
+				// step.Value contains the comma-separated resolved call arguments.
+				inlined := inlineStandaloneSteps(astSteps, parts[0], params, step.Value)
+				resolved = append(resolved, inlined...)
+				continue
+			}
+			// Definition was found by the AST parser but produced 0 translatable steps.
+			// Preserve as framework_runtime_required — the helper exists, it just can't
+			// be decomposed into native Assure actions.
+			if standaloneHelpers.FoundFunctions[parts[0]] {
+				*warnings = append(*warnings, fmt.Sprintf("helper %s(): found but 0 translatable steps — preserved as framework_runtime_required", parts[0]))
+				resolved = append(resolved, makePreservedHelperStep(step, parts[0], ""))
+				continue
+			}
+		}
+
 		if len(parts) != 2 {
 			resolved = append(resolved, step)
 			continue
@@ -103,13 +133,25 @@ func resolveStepList(steps []SemanticStep, fixtures *FixtureMap, warnings *[]str
 			continue
 		}
 
-		// Resolution failed — keep as a marker step with helper_call type
 		if !found {
+			// Method definition genuinely not found — keep as unresolved helper_call.
+			reason := "method_not_found"
+			if !fixtured {
+				reason = "fixture_not_found"
+			}
 			*warnings = append(*warnings, fmt.Sprintf("helper %s.%s(): class %q method not found", objectName, methodName, className))
+			if step.Metadata == nil {
+				step.Metadata = map[string]interface{}{}
+			}
+			step.Metadata["unresolved_reason"] = reason
+			resolved = append(resolved, step)
 		} else {
-			*warnings = append(*warnings, fmt.Sprintf("helper %s.%s(): method body has 0 extractable steps", objectName, methodName))
+			// Method definition was found but has 0 extractable steps.
+			// Preserve as framework_runtime_required — the helper exists, it just can't
+			// be decomposed into native Assure actions.
+			*warnings = append(*warnings, fmt.Sprintf("helper %s.%s(): method body has 0 extractable steps — preserved as framework_runtime_required", objectName, methodName))
+			resolved = append(resolved, makePreservedHelperStep(step, objectName+"."+methodName, ""))
 		}
-		resolved = append(resolved, step)
 	}
 
 	return resolved
@@ -273,6 +315,81 @@ func resolveResponseStep(step SemanticStep, objectName, methodName string) (Sema
 	return respStep, true
 }
 
+// inlineStandaloneSteps converts AST steps from a top-level standalone helper
+// function (e.g. createDefaultTodos) into SemanticSteps with appropriate provenance.
+func inlineStandaloneSteps(astSteps []parser.ASTStep, funcName string, params []string, callArgs string) []SemanticStep {
+	// Build param→arg substitution map from the comma-separated callArgs string.
+	// callArgs is produced by the AST parser as resolveValue() of each argument,
+	// e.g. "{{page}}, 3" for checkNumberOfTodosInLocalStorage(page, 3).
+	argList := splitArgs(callArgs)
+	argMap := make(map[string]string, len(params))
+	for i, p := range params {
+		if i < len(argList) {
+			argMap[p] = argList[i]
+		}
+	}
+
+	var result []SemanticStep
+	for _, s := range astSteps {
+		// Substitute {{paramName}} placeholders with actual call argument values.
+		if len(argMap) > 0 {
+			s = substituteParams(s, argMap)
+		}
+		sem := classifyInlinedStep(s)
+		sem.Provenance = StepProvenance{
+			MethodName:     funcName,
+			ExtractionPath: []string{"spec", "standalone_helper", funcName},
+			Stage:          "helper_resolver",
+		}
+		sem.Confidence = StepConfidence{Score: 90, Reason: fmt.Sprintf("resolved from standalone helper %s()", funcName)}
+		if sem.Description == "" {
+			sem.Description = fmt.Sprintf("%s() → %s", funcName, sem.Action)
+		}
+		result = append(result, sem)
+	}
+	return result
+}
+
+// substituteParams replaces {{paramName}} placeholders in an ASTStep's
+// string fields with the resolved call argument values.
+func substituteParams(s parser.ASTStep, argMap map[string]string) parser.ASTStep {
+	repl := func(v string) string {
+		for param, arg := range argMap {
+			v = strings.ReplaceAll(v, "{{"+param+"}}", arg)
+		}
+		return v
+	}
+	s.Value = repl(s.Value)
+	s.Selector = repl(s.Selector)
+	s.URL = repl(s.URL)
+	s.Target = repl(s.Target)
+	s.Description = repl(s.Description)
+	if s.Metadata != nil {
+		newMeta := make(map[string]interface{}, len(s.Metadata))
+		for k, v := range s.Metadata {
+			if sv, ok := v.(string); ok {
+				newMeta[k] = repl(sv)
+			} else {
+				newMeta[k] = v
+			}
+		}
+		s.Metadata = newMeta
+	}
+	return s
+}
+
+// splitArgs splits a comma-separated argument string, trimming whitespace.
+func splitArgs(args string) []string {
+	if args == "" {
+		return nil
+	}
+	parts := strings.Split(args, ",")
+	for i, p := range parts {
+		parts[i] = strings.TrimSpace(p)
+	}
+	return parts
+}
+
 // inlineASTSteps converts AST steps from a helper method body
 // into SemanticSteps.
 func inlineASTSteps(astSteps []parser.ASTStep, objectName, methodName string) []SemanticStep {
@@ -296,6 +413,37 @@ func inlineASTSteps(astSteps []parser.ASTStep, objectName, methodName string) []
 	}
 
 	return result
+}
+
+// makePreservedHelperStep creates a framework_runtime_required SemanticStep for
+// a helper that was found (definition exists) but could not be translated into
+// native Assure steps. callerLabel is the call expression string shown in the UI.
+func makePreservedHelperStep(original SemanticStep, callerLabel, rawSource string) SemanticStep {
+	meta := make(map[string]interface{})
+	// Carry over existing metadata (e.g. raw_source from the AST parser).
+	for k, v := range original.Metadata {
+		meta[k] = v
+	}
+	meta["framework"] = "playwright"
+	meta["capability"] = "repo_runtime_required"
+	if rawSource != "" {
+		meta["raw_source"] = rawSource
+	} else if original.Description != "" {
+		meta["raw_source"] = original.Description
+	}
+	meta["helper_label"] = callerLabel
+	return SemanticStep{
+		NodeType:    NodeFrameworkRuntime,
+		Action:      "repo_runtime_required",
+		Target:      callerLabel,
+		Description: fmt.Sprintf("Helper %s — will run via Playwright CLI from the original repo. Native translation not available.", callerLabel),
+		Metadata:    meta,
+		Provenance:  original.Provenance,
+		Confidence: StepConfidence{
+			Score:  70,
+			Reason: fmt.Sprintf("helper %s found but not natively translatable — runs via Playwright CLI repo runtime", callerLabel),
+		},
+	}
 }
 
 // classifyInlinedStep maps an AST step from a helper method to a
@@ -332,6 +480,20 @@ func classifyInlinedStep(s parser.ASTStep) SemanticStep {
 		sem.NodeType = NodeScreenshot
 	case "helper_call":
 		sem.NodeType = NodeHelperCall
+	case "js_eval":
+		sem.NodeType = NodeUIAction
+	case "page_eval":
+		sem.NodeType = NodeUIAction
+	case "code_exec":
+		sem.NodeType = NodeUIAction
+	case "framework_runtime_required":
+		sem.NodeType = NodeFrameworkRuntime
+		if sem.Metadata == nil {
+			sem.Metadata = map[string]interface{}{}
+		}
+		for k, v := range s.Metadata {
+			sem.Metadata[k] = v
+		}
 	default:
 		sem.NodeType = NodeUIAction
 	}
@@ -347,12 +509,18 @@ func CollectUnresolvedHelpers(steps []SemanticStep) []UnresolvedHelper {
 		if s.NodeType != NodeHelperCall {
 			continue
 		}
+		reason := "method_not_resolved"
+		if s.Metadata != nil {
+			if v, ok := s.Metadata["unresolved_reason"].(string); ok && v != "" {
+				reason = v
+			}
+		}
 		parts := strings.SplitN(s.Action, ".", 2)
 		if len(parts) == 2 {
 			unresolved = append(unresolved, UnresolvedHelper{
 				ObjectName: parts[0],
 				MethodName: parts[1],
-				Reason:     "method_not_resolved",
+				Reason:     reason,
 			})
 		}
 	}

@@ -164,14 +164,21 @@ const JS_ROBUST_CLICK = `
         buttons: buttons
     };
 
+    // For double-click: use elementFromPoint so events fire on the precise child element
+    // (e.g. <label> inside a <li>) rather than the matched container. This is critical
+    // for event-delegated handlers (jQuery, React) that check event.target.
+    const dispatchTarget = (clickType === 'double' || clickType === 'triple')
+        ? (document.elementFromPoint(x, y) || element)
+        : element;
+
     const events = ['pointerdown', 'mousedown', 'pointerup', 'mouseup', eventTypeClick];
-    
+
     if (clickType === 'double' || clickType === 'triple') {
         events.push('dblclick');
     }
 
     const clickCycles = (clickType === 'triple') ? 3 : (clickType === 'double' ? 2 : 1);
-    
+
     for (let i = 1; i <= clickCycles; i++) {
         events.forEach(eventType => {
             let event;
@@ -181,12 +188,12 @@ const JS_ROBUST_CLICK = `
             } else {
                 event = new MouseEvent(eventType, cycleOptions);
             }
-            element.dispatchEvent(event);
+            dispatchTarget.dispatchEvent(event);
         });
     }
 
     // 7. Force Click (only for standard left click to be safe, standard click handles navigation)
-    if (clickType !== 'right' && element.click) {
+    if (clickType !== 'right' && clickType !== 'double' && clickType !== 'triple' && element.click) {
         element.click();
     }
 

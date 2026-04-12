@@ -13,17 +13,43 @@ import (
 	"github.com/plate-platform/assure-api/internal/models"
 )
 
+// InterStepDelayKey is the context key used to pass a per-run delay override (ms) to runner services.
+type InterStepDelayKey struct{}
+
 // APIRunnerService executes API test cases using HTTP requests (no browser).
 type APIRunnerService struct {
-	httpClient *http.Client
+	httpClient     *http.Client
+	interStepDelay time.Duration
 }
 
 // NewAPIRunnerService creates a new API runner.
-func NewAPIRunnerService() *APIRunnerService {
+func NewAPIRunnerService(interRequestDelayMs int) *APIRunnerService {
+	if interRequestDelayMs <= 0 {
+		interRequestDelayMs = 1000
+	}
 	return &APIRunnerService{
 		httpClient: &http.Client{
 			Timeout: 30 * time.Second,
 		},
+		interStepDelay: time.Duration(interRequestDelayMs) * time.Millisecond,
+	}
+}
+
+func (r *APIRunnerService) waitInterStepDelay(ctx context.Context, stepIndex int, totalSteps int) error {
+	delay := r.interStepDelay
+	if v, ok := ctx.Value(InterStepDelayKey{}).(int); ok && v >= 0 {
+		delay = time.Duration(v) * time.Millisecond
+	}
+	if delay <= 0 || stepIndex >= totalSteps-1 {
+		return nil
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
 	}
 }
 
@@ -219,6 +245,18 @@ func (r *APIRunnerService) ExecuteTestCase(ctx context.Context, tc *models.TestC
 			if onStepComplete != nil {
 				onStepComplete(stepResult)
 			}
+			if err := r.waitInterStepDelay(ctx, i, len(tc.Steps)); err != nil {
+				status = "cancelled"
+				break
+			}
+			if err := r.waitInterStepDelay(ctx, i, len(tc.Steps)); err != nil {
+				status = "cancelled"
+				break
+			}
+			if err := r.waitInterStepDelay(ctx, i, len(tc.Steps)); err != nil {
+				status = "cancelled"
+				break
+			}
 			continue
 		}
 
@@ -322,6 +360,11 @@ func (r *APIRunnerService) ExecuteTestCase(ctx context.Context, tc *models.TestC
 				}
 				skippedSteps++
 			}
+			break
+		}
+
+		if err := r.waitInterStepDelay(ctx, i, len(tc.Steps)); err != nil {
+			status = "cancelled"
 			break
 		}
 	}

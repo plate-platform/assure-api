@@ -1,6 +1,7 @@
 package importer
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -160,7 +161,7 @@ func TestBuildWorkflows_MergesHooks(t *testing.T) {
 	graph, _ := ResolveDependencies(index, dir)
 	cache, _ := ParseFiles(index, graph)
 	model, _ := AnalyzeSemantics(cache, index)
-	workflows, _ := BuildWorkflows(model, index)
+	workflows, _ := BuildWorkflows(model, index, nil)
 
 	if len(workflows) == 0 {
 		t.Fatal("expected at least one workflow")
@@ -190,7 +191,7 @@ func TestBuildWorkflows_AutoTagsTests(t *testing.T) {
 	graph, _ := ResolveDependencies(index, dir)
 	cache, _ := ParseFiles(index, graph)
 	model, _ := AnalyzeSemantics(cache, index)
-	workflows, _ := BuildWorkflows(model, index)
+	workflows, _ := BuildWorkflows(model, index, nil)
 
 	// The login spec should get an "auth" tag
 	for _, wf := range workflows {
@@ -219,7 +220,7 @@ func TestGenerateExecutionModel_SplitsCorrectly(t *testing.T) {
 	graph, _ := ResolveDependencies(index, dir)
 	cache, _ := ParseFiles(index, graph)
 	model, _ := AnalyzeSemantics(cache, index)
-	workflows, _ := BuildWorkflows(model, index)
+	workflows, _ := BuildWorkflows(model, index, nil)
 	plan := GenerateExecutionModel(workflows)
 
 	total := len(plan.UITests) + len(plan.APITests) + len(plan.HybridTests)
@@ -251,7 +252,7 @@ func TestBuildResult_AggregatesStats(t *testing.T) {
 	graph, _ := ResolveDependencies(index, dir)
 	cache, _ := ParseFiles(index, graph)
 	model, _ := AnalyzeSemantics(cache, index)
-	workflows, _ := BuildWorkflows(model, index)
+	workflows, _ := BuildWorkflows(model, index, nil)
 	plan := GenerateExecutionModel(workflows)
 	result := BuildResult(index, graph, workflows, nil, nil, plan, nil, nil)
 
@@ -277,7 +278,7 @@ func TestBuildResult_AggregatesStats(t *testing.T) {
 func TestRunImportPipeline_FullRun(t *testing.T) {
 	dir := setupTestRepo(t)
 
-	result, err := RunImportPipeline(&ImportConfig{
+	result, err := RunImportPipeline(context.Background(), &ImportConfig{
 		RepoDir:  dir,
 		Owner:    "testowner",
 		RepoName: "testrepo",

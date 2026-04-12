@@ -59,7 +59,7 @@ func TestAPIRunnerExecuteGET(t *testing.T) {
 	}))
 	defer server.Close()
 
-	runner := NewAPIRunnerService()
+	runner := NewAPIRunnerService(1000)
 	tc := &models.TestCase{
 		Steps: []models.TestStep{
 			{Type: "api", Action: "api_get", URL: server.URL + "/test"},
@@ -89,7 +89,7 @@ func TestAPIRunnerExecutePOST(t *testing.T) {
 	}))
 	defer server.Close()
 
-	runner := NewAPIRunnerService()
+	runner := NewAPIRunnerService(1000)
 	tc := &models.TestCase{
 		Steps: []models.TestStep{
 			{Type: "api", Action: "api_post", URL: server.URL + "/issues", Value: `{"title": "Test Issue"}`},
@@ -112,7 +112,7 @@ func TestAPIRunnerAssertStatusCodeFail(t *testing.T) {
 	}))
 	defer server.Close()
 
-	runner := NewAPIRunnerService()
+	runner := NewAPIRunnerService(1000)
 	tc := &models.TestCase{
 		Steps: []models.TestStep{
 			{Type: "api", Action: "api_get", URL: server.URL + "/missing"},
@@ -137,7 +137,7 @@ func TestAPIRunnerResponseCapture(t *testing.T) {
 	}))
 	defer server.Close()
 
-	runner := NewAPIRunnerService()
+	runner := NewAPIRunnerService(1000)
 	var capturedSteps []map[string]interface{}
 	tc := &models.TestCase{
 		Steps: []models.TestStep{
@@ -175,7 +175,7 @@ func TestAPIRunnerWithHeaders(t *testing.T) {
 	}))
 	defer server.Close()
 
-	runner := NewAPIRunnerService()
+	runner := NewAPIRunnerService(1000)
 	tc := &models.TestCase{
 		Steps: []models.TestStep{
 			{
@@ -198,7 +198,7 @@ func TestAPIRunnerWithHeaders(t *testing.T) {
 }
 
 func TestAPIRunnerSkipsNonAPISteps(t *testing.T) {
-	runner := NewAPIRunnerService()
+	runner := NewAPIRunnerService(1000)
 	tc := &models.TestCase{
 		Steps: []models.TestStep{
 			{Type: "navigate", Action: "navigate", URL: "https://example.com"},

@@ -1,6 +1,7 @@
 package github
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -60,14 +61,14 @@ func ParseRepoURL(rawURL string) (owner, repo, cloneURL string, err error) {
 
 // CloneRepo clones a GitHub repository into a temporary directory.
 // Returns the path to the cloned repo. Caller is responsible for cleanup.
-func CloneRepo(cloneURL string) (string, error) {
+func CloneRepo(ctx context.Context, cloneURL string) (string, error) {
 	tmpDir, err := os.MkdirTemp("", "assure-import-*")
 	if err != nil {
 		return "", fmt.Errorf("failed to create temp directory: %w", err)
 	}
 
 	// Shallow clone with depth 1 for speed
-	cmd := exec.Command("git", "clone", "--depth", "1", "--single-branch", cloneURL, tmpDir)
+	cmd := exec.CommandContext(ctx, "git", "clone", "--depth", "1", "--single-branch", cloneURL, tmpDir)
 	cmd.Env = append(os.Environ(),
 		"GIT_TERMINAL_PROMPT=0", // Disable interactive prompts
 	)

@@ -75,13 +75,14 @@ func (h *SSEHub) Publish(event SSEEvent) {
 }
 
 type Server struct {
-	config       *config.Config
-	services     *services.Manager
-	router       *gin.Engine
-	api          huma.API
-	runningTests map[string]context.CancelFunc // test run ID -> cancel function
-	runMu        sync.Mutex                    // protects runningTests
-	sseHub       *SSEHub                       // SSE event hub for real-time updates
+	config        *config.Config
+	services      *services.Manager
+	router        *gin.Engine
+	api           huma.API
+	runningTests  map[string]context.CancelFunc // test run ID -> cancel function
+	runMu         sync.Mutex                    // protects runningTests
+	sseHub        *SSEHub                       // SSE event hub for real-time updates
+	workspaceRoot string                        // base dir for persisted repo clones
 }
 
 func NewServer(cfg *config.Config, serviceManager *services.Manager) *Server {
@@ -175,13 +176,23 @@ func NewServer(cfg *config.Config, serviceManager *services.Manager) *Server {
 		c.Redirect(301, "/openapi.json")
 	})
 
+	// Resolve workspace root: config → env → default ~/.plate/workspaces
+	workspaceRoot := cfg.Server.WorkspaceRoot
+	if workspaceRoot == "" {
+		workspaceRoot = filepath.Join(os.Getenv("HOME"), ".plate", "workspaces")
+	}
+	if err := os.MkdirAll(workspaceRoot, 0755); err != nil {
+		fmt.Printf("Warning: could not create workspace root %s: %v\n", workspaceRoot, err)
+	}
+
 	server := &Server{
-		config:       cfg,
-		services:     serviceManager,
-		router:       router,
-		api:          api,
-		runningTests: make(map[string]context.CancelFunc),
-		sseHub:       NewSSEHub(),
+		config:        cfg,
+		services:      serviceManager,
+		router:        router,
+		api:           api,
+		runningTests:  make(map[string]context.CancelFunc),
+		sseHub:        NewSSEHub(),
+		workspaceRoot: workspaceRoot,
 	}
 
 	server.setupRoutes()
@@ -362,6 +373,43 @@ func (s *Server) setupRoutes() {
 		Description: "Clone a GitHub repository with Playwright tests and import them as an Assure project",
 		Tags:        []string{"Import"},
 	}, s.ImportFromGitHub)
+
+	// === Workspace ===
+	huma.Register(s.api, huma.Operation{
+		OperationID: "get-workspace",
+		Method:      "GET",
+		Path:        "/api/v1/projects/{projectId}/workspace",
+		Summary:     "Get Workspace",
+		Description: "Get workspace metadata for a project",
+		Tags:        []string{"Workspace"},
+	}, s.GetWorkspace)
+
+	huma.Register(s.api, huma.Operation{
+		OperationID: "get-workspace-tree",
+		Method:      "GET",
+		Path:        "/api/v1/projects/{projectId}/workspace/tree",
+		Summary:     "Get Workspace File Tree",
+		Description: "Return the file tree of the cloned repository workspace",
+		Tags:        []string{"Workspace"},
+	}, s.GetWorkspaceTree)
+
+	huma.Register(s.api, huma.Operation{
+		OperationID: "read-workspace-file",
+		Method:      "POST",
+		Path:        "/api/v1/projects/{projectId}/workspace/file/read",
+		Summary:     "Read Workspace File",
+		Description: "Read a file from the cloned repository workspace",
+		Tags:        []string{"Workspace"},
+	}, s.ReadWorkspaceFile)
+
+	huma.Register(s.api, huma.Operation{
+		OperationID: "write-workspace-file",
+		Method:      "POST",
+		Path:        "/api/v1/projects/{projectId}/workspace/file/write",
+		Summary:     "Write Workspace File",
+		Description: "Write (save) a file in the cloned repository workspace",
+		Tags:        []string{"Workspace"},
+	}, s.WriteWorkspaceFile)
 
 	// === Test Suites ===
 	huma.Register(s.api, huma.Operation{
@@ -898,4 +946,59 @@ func (s *Server) setupRoutes() {
 		Description: "Scan a test case for ${VAR} template expressions and return detected variables",
 		Tags:        []string{"Variables"},
 	}, s.DetectTestCaseVariables)
+
+	// === Agent Bridge ===
+	huma.Register(s.api, huma.Operation{
+		OperationID: "list-agent-suggestions",
+		Method:      "GET",
+		Path:        "/api/v1/projects/{projectId}/agent/suggestions",
+		Summary:     "List Agent Suggestions",
+		Description: "Get pending AI agent suggestions for a project",
+		Tags:        []string{"Agent"},
+	}, s.ListAgentSuggestions)
+
+	huma.Register(s.api, huma.Operation{
+		OperationID: "accept-agent-suggestion",
+		Method:      "POST",
+		Path:        "/api/v1/agent/suggestions/{id}/accept",
+		Summary:     "Accept Agent Suggestion",
+		Description: "Accept an AI agent's suggested repair or step generation",
+		Tags:        []string{"Agent"},
+	}, s.AcceptAgentSuggestion)
+
+	huma.Register(s.api, huma.Operation{
+		OperationID: "reject-agent-suggestion",
+		Method:      "POST",
+		Path:        "/api/v1/agent/suggestions/{id}/reject",
+		Summary:     "Reject Agent Suggestion",
+		Description: "Reject an AI agent's suggested repair or step generation",
+		Tags:        []string{"Agent"},
+	}, s.RejectAgentSuggestion)
+
+	huma.Register(s.api, huma.Operation{
+		OperationID: "get-agent-config",
+		Method:      "GET",
+		Path:        "/api/v1/projects/{projectId}/agent/config",
+		Summary:     "Get Agent Config",
+		Description: "Get the agent bridge configuration for a project",
+		Tags:        []string{"Agent"},
+	}, s.GetAgentConfig)
+
+	huma.Register(s.api, huma.Operation{
+		OperationID: "update-agent-config",
+		Method:      "PUT",
+		Path:        "/api/v1/projects/{projectId}/agent/config",
+		Summary:     "Update Agent Config",
+		Description: "Update the agent bridge configuration for a project",
+		Tags:        []string{"Agent"},
+	}, s.UpdateAgentConfig)
+
+	huma.Register(s.api, huma.Operation{
+		OperationID: "get-agent-stats",
+		Method:      "GET",
+		Path:        "/api/v1/projects/{projectId}/agent/stats",
+		Summary:     "Get Agent Stats",
+		Description: "Get aggregated agent suggestion statistics for a project",
+		Tags:        []string{"Agent"},
+	}, s.GetAgentStats)
 }

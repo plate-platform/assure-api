@@ -2,6 +2,7 @@ package config
 
 import (
 	"os"
+	"strconv"
 
 	"gopkg.in/yaml.v3"
 )
@@ -11,7 +12,12 @@ type Config struct {
 	Auth        AuthConfig        `yaml:"auth"`
 	Database    DatabaseConfig    `yaml:"database"`
 	Browserbase BrowserbaseConfig `yaml:"browserbase"`
+	Execution   ExecutionConfig   `yaml:"execution"`
 	AI          AIConfig          `yaml:"ai"`
+}
+
+type ExecutionConfig struct {
+	InterRequestDelayMs int `yaml:"inter_request_delay_ms"`
 }
 
 type AuthConfig struct {
@@ -25,8 +31,9 @@ type AuthConfig struct {
 }
 
 type ServerConfig struct {
-	Port int    `yaml:"port"`
-	Host string `yaml:"host"`
+	Port          int    `yaml:"port"`
+	Host          string `yaml:"host"`
+	WorkspaceRoot string `yaml:"workspace_root"` // base dir for persistent repo clones; defaults to ~/.plate/workspaces
 }
 
 type DatabaseConfig struct {
@@ -43,10 +50,10 @@ type BrowserbaseConfig struct {
 }
 
 type AIConfig struct {
-	Provider  string         `yaml:"provider"` // openai, anthropic, gemini
-	OpenAI    OpenAIConfig   `yaml:"openai"`
+	Provider  string          `yaml:"provider"` // openai, anthropic, gemini
+	OpenAI    OpenAIConfig    `yaml:"openai"`
 	Anthropic AnthropicConfig `yaml:"anthropic"`
-	Gemini    GeminiConfig   `yaml:"gemini"`
+	Gemini    GeminiConfig    `yaml:"gemini"`
 }
 
 type OpenAIConfig struct {
@@ -124,6 +131,17 @@ func LoadConfig(path string) (*Config, error) {
 	if provider := os.Getenv("AI_PROVIDER"); provider != "" {
 		cfg.AI.Provider = provider
 	}
+	if root := os.Getenv("WORKSPACE_ROOT"); root != "" {
+		cfg.Server.WorkspaceRoot = root
+	}
+	if delay := os.Getenv("EXECUTION_INTER_REQUEST_DELAY_MS"); delay != "" {
+		if parsed, parseErr := strconv.Atoi(delay); parseErr == nil {
+			cfg.Execution.InterRequestDelayMs = parsed
+		}
+	}
+	if cfg.Execution.InterRequestDelayMs <= 0 {
+		cfg.Execution.InterRequestDelayMs = 1000
+	}
 
 	return &cfg, nil
 }
@@ -142,6 +160,9 @@ func DefaultConfig() *Config {
 			APIKey:    os.Getenv("BROWSERBASE_API_KEY"),
 			ProjectID: os.Getenv("BROWSERBASE_PROJECT_ID"),
 			BaseURL:   "https://www.browserbase.com",
+		},
+		Execution: ExecutionConfig{
+			InterRequestDelayMs: 1000,
 		},
 		AI: AIConfig{
 			Provider: "openai",

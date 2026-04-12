@@ -84,11 +84,12 @@ func BuildResult(
 				Classification:        tw.Classification,
 				UnsupportedPatterns:   tw.UnsupportedPatterns,
 				RouteDetails:          tw.RouteDetails,
+				DataDriven:            tw.DataDriven,
 			}
 			for _, uh := range tw.UnresolvedHelpers {
 				td.UnresolvedHelpers = append(td.UnresolvedHelpers, uh.ObjectName+"."+uh.MethodName+"()")
 			}
-			td.ImportStatus = computeImportStatus(tw.Confidence, len(tw.UnresolvedHelpers), len(tw.Steps))
+			td.ImportStatus = computeImportStatus(tw)
 			sd.Tests = append(sd.Tests, td)
 
 			for _, tag := range tw.Tags {
@@ -96,6 +97,7 @@ func BuildResult(
 			}
 		}
 
+		sd.SuiteHealth = computeSuiteHealth(sd)
 		result.SuiteDetails = append(result.SuiteDetails, sd)
 	}
 
@@ -106,19 +108,26 @@ func BuildResult(
 		result.Stats.HybridTests = len(executionPlan.HybridTests)
 	}
 
-	// Project-level confidence
-	if testCount > 0 {
-		result.ProjectConfidence = totalConfidence / testCount
-	}
-
-	// Project-level import state
-	result.ProjectState = computeProjectState(result)
-
 	// Pre-run validation
 	result.Validation = computeValidation(classified, index, result)
 
 	// Run readiness
 	result.RunReadiness = computeRunReadiness(result)
+
+	// Project-level confidence, adjusted for replayability health.
+	if testCount > 0 {
+		avg := totalConfidence / testCount
+		result.ProjectConfidence = adjustProjectConfidence(avg, result)
+	}
+
+	// Project-level import state
+	result.ProjectState = computeProjectState(result)
+
+	// User-facing import report metadata
+	result.DetectedBaseURL = index.BaseURL
+	result.BaseURLAutoDetected = index.BaseURL != "" && !index.ConfigFound
+	result.PartialDetails = buildPartialImportDetails(result)
+	result.OverallStatus = computeOverallStatus(result)
 
 	// Enrich classified data for the health report
 	enrichClassifiedData(classified)
@@ -130,6 +139,7 @@ func BuildResult(
 func computeProjectState(result *ImportResult) ImportState {
 	hasPartial := false
 	hasSourceOnly := false
+	hasNeedsConfig := false
 
 	for _, sd := range result.SuiteDetails {
 		for _, td := range sd.Tests {
@@ -139,11 +149,14 @@ func computeProjectState(result *ImportResult) ImportState {
 			case StatePartialImport:
 				hasPartial = true
 			case StateNeedsConfig:
-				hasPartial = true
+				hasNeedsConfig = true
 			}
 		}
 	}
 
+	if hasNeedsConfig {
+		return StateNeedsConfig
+	}
 	if hasSourceOnly && !hasPartial && result.Stats.TestCases > 0 {
 		return StateSourceLinkedOnly
 	}
@@ -187,6 +200,19 @@ func computeValidation(classified *models.ClassifiedVariables, index *FileIndex,
 				v.BlockingReasons = append(v.BlockingReasons, "No base URL configured for suite: "+wf.SuiteName)
 			}
 		}
+		fixtureSet := map[string]bool{}
+		for _, sd := range result.SuiteDetails {
+			for _, td := range sd.Tests {
+				for _, dep := range td.UnresolvedDeps {
+					if dep.Kind == "fixture" && dep.Name != "" && !isBrowserAPICall(dep.Name) {
+						fixtureSet[dep.Name] = true
+					}
+				}
+			}
+		}
+		for fixture := range fixtureSet {
+			v.MissingFixtures = append(v.MissingFixtures, fixture)
+		}
 	}
 
 	// Mark as not runnable if blocking issues exist
@@ -198,22 +224,40 @@ func computeValidation(classified *models.ClassifiedVariables, index *FileIndex,
 		v.BlockingReasons = append(v.BlockingReasons, "Missing required environment variables: "+strings.Join(v.MissingEnvVars, ", "))
 		v.IsRunnable = false
 	}
+	if len(v.MissingFixtures) > 0 {
+		v.BlockingReasons = append(v.BlockingReasons, "Missing fixture mappings: "+strings.Join(v.MissingFixtures, ", "))
+		v.IsRunnable = false
+	}
 
 	return v
 }
 
 // computeImportStatus determines the badge label for a test case.
-func computeImportStatus(confidence int, unresolvedCount int, stepCount int) string {
+func computeLegacyImportStatus(confidence int, unresolvedCount int, stepCount int) string {
 	if stepCount == 0 {
 		return "needs_review"
 	}
-	if unresolvedCount > 0 || (confidence > 0 && confidence < 80) {
+	if unresolvedCount > 0 || (confidence > 0 && confidence < 75) {
 		return "partial"
 	}
-	if confidence >= 80 || confidence == 0 {
+	if confidence >= 75 || confidence == 0 {
 		return "complete"
 	}
 	return "needs_review"
+}
+
+// computeImportStatus determines a test-level badge from replayability state.
+func computeImportStatus(tw TestWorkflow) string {
+	if len(tw.Steps) == 0 || tw.ImportState == StateSourceLinkedOnly {
+		return "needs_review"
+	}
+	if tw.ImportState == StateNeedsConfig {
+		return "needs_review"
+	}
+	if tw.ImportState == StatePartialImport {
+		return "partial"
+	}
+	return computeLegacyImportStatus(tw.Confidence, len(tw.UnresolvedHelpers), len(tw.Steps))
 }
 
 // FlattenVariables returns all user-facing variables (secrets + runtime)
@@ -256,7 +300,7 @@ func buildConfidenceExplanation(tw TestWorkflow) *ConfidenceExplanation {
 			}
 		}
 		switch {
-		case step.Type == "unresolved_helper" || step.Type == "helper_call":
+		case step.Type == "unresolved_helper" || step.Type == "helper_call" || step.Type == "unresolved_locator":
 			helperSteps++
 		case step.Type == "network_route":
 			// Network route steps are detected but not executable
@@ -414,7 +458,7 @@ func buildConfidenceExplanation(tw TestWorkflow) *ConfidenceExplanation {
 	}
 
 	// Blocking first step — test cannot start execution
-	if len(tw.Steps) > 0 && (tw.Steps[0].Type == "unresolved_helper" || tw.Steps[0].Type == "helper_call") {
+	if len(tw.Steps) > 0 && (tw.Steps[0].Type == "unresolved_helper" || tw.Steps[0].Type == "helper_call" || tw.Steps[0].Type == "unresolved_locator") {
 		factors = append(factors, ConfidenceFactor{
 			Label:  "First step is unresolved — test cannot execute",
 			Status: "fail",
@@ -485,8 +529,7 @@ func InferBaseURL(workflows []Workflow) string {
 		for _, tw := range wf.Tests {
 			for _, step := range tw.Steps {
 				if step.Type == "navigate" && step.URL != "" &&
-					(strings.HasPrefix(step.URL, "http://") || strings.HasPrefix(step.URL, "https://")) &&
-					!strings.Contains(step.URL, "localhost") {
+					(strings.HasPrefix(step.URL, "http://") || strings.HasPrefix(step.URL, "https://")) {
 					after := strings.Index(step.URL, "://")
 					if after < 0 {
 						continue
@@ -531,7 +574,190 @@ func computeRunReadiness(result *ImportResult) *RunReadiness {
 	if rr.Total > 0 {
 		rr.PercentReady = rr.TestsReady * 100 / rr.Total
 	}
+	rr.TestsRequireReview = rr.TestsPartial + rr.TestsNeedConfig
+	rr.ReplayabilityLabel = itoa(rr.TestsReady) + "/" + itoa(rr.Total) + " tests replayable"
 	return rr
+}
+
+func adjustProjectConfidence(avg int, result *ImportResult) int {
+	score := avg
+	if result.RunReadiness != nil {
+		score -= result.RunReadiness.TestsPartial * 4
+		score -= result.RunReadiness.TestsNeedConfig * 5
+	}
+	if result.Validation != nil {
+		score -= len(result.Validation.MissingFixtures) * 5
+		score -= len(result.Validation.MissingEnvVars) * 3
+		score -= len(result.Validation.MissingSecrets) * 3
+		if result.Validation.AuthRequired && !result.Validation.IsRunnable {
+			score -= 6
+		}
+	}
+	if score < 0 {
+		return 0
+	}
+	if score > 100 {
+		return 100
+	}
+	return score
+}
+
+func computeSuiteHealth(sd SuiteDetail) SuiteHealth {
+	if len(sd.Tests) == 0 {
+		return SuiteHealthNeedsReview
+	}
+	allFull := true
+	for _, td := range sd.Tests {
+		if td.ImportState == StateSourceLinkedOnly || td.ImportState == StateNeedsConfig {
+			return SuiteHealthNeedsReview
+		}
+		if td.ImportState != StateFullyImported {
+			allFull = false
+		}
+	}
+	if allFull {
+		return SuiteHealthFullyImported
+	}
+	return SuiteHealthPartial
+}
+
+func buildPartialImportDetails(result *ImportResult) *PartialImportDetails {
+	pd := &PartialImportDetails{}
+	if result == nil {
+		return nil
+	}
+
+	for _, sd := range result.SuiteDetails {
+		for _, td := range sd.Tests {
+			for _, h := range td.UnresolvedHelpers {
+				pd.UnresolvedHelpers = append(pd.UnresolvedHelpers, h)
+			}
+			for _, dep := range td.UnresolvedDeps {
+				switch dep.Kind {
+				case "fixture":
+					pd.MissingFixtures = append(pd.MissingFixtures, dep.Name)
+				case "env_var":
+					pd.MissingEnvVars = append(pd.MissingEnvVars, dep.Name)
+				case "auth_setup":
+					pd.AuthSetupDependencies = append(pd.AuthSetupDependencies, dep.Name)
+				case "wrapper_pattern":
+					pd.RetryWrappers = append(pd.RetryWrappers, dep.Name)
+				case "unsupported_pattern":
+					pd.UnsupportedPatterns = append(pd.UnsupportedPatterns, dep.Name)
+				}
+			}
+		}
+	}
+
+	if result.Validation != nil {
+		pd.MissingEnvVars = append(pd.MissingEnvVars, result.Validation.MissingEnvVars...)
+		if result.Validation.AuthRequired {
+			pd.AuthSetupDependencies = append(pd.AuthSetupDependencies, "Authentication setup required")
+		}
+	}
+
+	if result.ClassifiedData != nil {
+		for _, ue := range result.ClassifiedData.Unresolved {
+			if ue.Severity == "assertion-risk" {
+				pd.UnresolvedAssertions = append(pd.UnresolvedAssertions, ue.Expression)
+			}
+		}
+	}
+
+	pd.UnresolvedHelpers = dedupeStrings(pd.UnresolvedHelpers)
+	pd.MissingFixtures = dedupeStrings(pd.MissingFixtures)
+	pd.MissingEnvVars = dedupeStrings(pd.MissingEnvVars)
+	pd.RetryWrappers = dedupeStrings(pd.RetryWrappers)
+	pd.UnsupportedPatterns = dedupeStrings(pd.UnsupportedPatterns)
+	pd.AuthSetupDependencies = dedupeStrings(pd.AuthSetupDependencies)
+	pd.UnresolvedAssertions = dedupeStrings(pd.UnresolvedAssertions)
+
+	if len(pd.UnresolvedHelpers) == 0 && len(pd.MissingFixtures) == 0 && len(pd.MissingEnvVars) == 0 &&
+		len(pd.RetryWrappers) == 0 && len(pd.UnsupportedPatterns) == 0 && len(pd.AuthSetupDependencies) == 0 && len(pd.UnresolvedAssertions) == 0 {
+		return nil
+	}
+	return pd
+}
+
+func computeOverallStatus(result *ImportResult) string {
+	if result == nil {
+		return "Needs Review"
+	}
+	rr := result.RunReadiness
+	if rr == nil {
+		if result.ProjectState == StateFullyImported {
+			return "Import Successful"
+		}
+		return "Needs Review"
+	}
+
+	if rr.Total == 0 || result.ProjectState == StateSourceLinkedOnly || result.ProjectState == StateNeedsConfig {
+		return "Needs Review"
+	}
+	if result.ProjectState == StatePartialImport || rr.TestsPartial > 0 {
+		return "Partial Import"
+	}
+	if rr.TestsReady == rr.Total && len(result.Warnings) == 0 && len(result.Errors) == 0 {
+		return "Import Successful"
+	}
+	if rr.TestsReady == rr.Total {
+		return "Import Completed with Warnings"
+	}
+	return "Import Completed with Warnings"
+}
+
+func dedupeStrings(items []string) []string {
+	if len(items) == 0 {
+		return items
+	}
+	seen := map[string]bool{}
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		if item == "" || seen[item] {
+			continue
+		}
+		seen[item] = true
+		out = append(out, item)
+	}
+	return out
+}
+
+// isBrowserAPICall returns true when the dependency name looks like a Playwright
+// browser/context/locator API call rather than a real test-fixture helper.
+// These are recorded as "fixture" kind because the variable appears as a test
+// parameter, but they are built-in Playwright APIs — not missing fixtures.
+//
+// Examples that should return true:
+//
+//	adminContext.newPage()   customerContext.newPage()
+//	skeletonLocator.locator()   imageBox.evaluate()
+//	browser.newContext()
+func isBrowserAPICall(name string) bool {
+	// Extract the method part after the last dot (before the parentheses)
+	// e.g. "adminContext.newPage()" → "newPage"
+	clean := strings.TrimSuffix(name, "()")
+	dot := strings.LastIndex(clean, ".")
+	if dot < 0 {
+		return false
+	}
+	method := clean[dot+1:]
+	// Playwright BrowserContext / Page / Locator built-in methods that are NOT fixtures
+	playwrightBuiltins := map[string]bool{
+		"newPage":         true,
+		"newContext":      true,
+		"locator":         true,
+		"evaluate":        true,
+		"evaluateHandle":  true,
+		"waitForSelector": true,
+		"waitForResponse": true,
+		"waitForRequest":  true,
+		"waitForEvent":    true,
+		"route":           true,
+		"unroute":         true,
+		"close":           true,
+		"reload":          true,
+	}
+	return playwrightBuiltins[method]
 }
 
 // enrichClassifiedData adds ExampleValues to DynamicPatterns, Severity

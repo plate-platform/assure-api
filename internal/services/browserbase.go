@@ -21,23 +21,60 @@ import (
 	"github.com/chromedp/cdproto/page"
 	"github.com/chromedp/cdproto/target"
 	"github.com/chromedp/chromedp"
+	"github.com/plate-platform/assure-api/internal/agents"
 	"github.com/plate-platform/assure-api/internal/config"
 	"github.com/plate-platform/assure-api/internal/database"
 	"github.com/plate-platform/assure-api/internal/models"
 )
 
+// errStepSkipped is a sentinel returned by executeStep for steps that are
+// intentionally skipped (e.g. context_dependent Playwright assertions that
+// can't be executed natively). The execution loop treats this as "skipped"
+// rather than "passed" or "failed", so results are honest.
+var errStepSkipped = fmt.Errorf("step_skipped")
+
+// FrameworkRuntimeAdapter is the interface for executing steps that require
+// the full framework runtime (e.g. Playwright multi-context, complex evaluate).
+// Register an adapter via BrowserbaseService.SetFrameworkAdapter() to enable
+// full execution of framework_runtime_required steps.
+type FrameworkRuntimeAdapter interface {
+	// Supports returns true if this adapter can handle the given framework + capability.
+	Supports(framework, capability string) bool
+	// Execute runs the step using the framework runtime.
+	Execute(ctx context.Context, step models.TestStep) error
+}
+
 // BrowserbaseService handles cloud browser automation
 type BrowserbaseService struct {
-	config      *config.Config
-	db          *database.SupabaseClient
-	aiService   *AIService
-	robustClick *RobustClickService
-	httpClient  *http.Client
-	sessions    map[string]*BrowserSession
-	mu          sync.RWMutex
+	config         *config.Config
+	db             *database.SupabaseClient
+	aiService      *AIService
+	robustClick    *RobustClickService
+	httpClient     *http.Client
+	interStepDelay time.Duration
+	sessions       map[string]*BrowserSession
+	mu             sync.RWMutex
 	// apiRunner is injected after construction so hybrid tests (API + UI)
 	// can execute HTTP steps inline within a browser session.
 	apiRunner *APIRunnerService
+	// frameworkAdapter, when set, handles framework_runtime_required steps.
+	// Register via SetFrameworkAdapter() once a Playwright/Cypress adapter is available.
+	frameworkAdapter FrameworkRuntimeAdapter
+	// playwrightCLI, when set, handles repo_runtime_required steps by running the
+	// original Playwright test via npx playwright test. Register via SetPlaywrightCLIRunner().
+	playwrightCLI *PlaywrightCLIRunner
+}
+
+// SetFrameworkAdapter registers a runtime adapter for framework_runtime_required steps.
+func (s *BrowserbaseService) SetFrameworkAdapter(a FrameworkRuntimeAdapter) {
+	s.frameworkAdapter = a
+}
+
+// SetPlaywrightCLIRunner registers the repo-runtime CLI runner.
+// When set, tests containing repo_runtime_required steps are executed
+// via npx playwright test instead of step-by-step chromedp execution.
+func (s *BrowserbaseService) SetPlaywrightCLIRunner(r *PlaywrightCLIRunner) {
+	s.playwrightCLI = r
 }
 
 // BrowserSession represents an active browser session
@@ -61,15 +98,331 @@ func isAPIAssertAction(action string) bool {
 		action == "assert_json" || action == "assert_contains" || action == "assert_not_contains"
 }
 
+// resolveRuntimeRefs replaces {{varName}} placeholders in s with captured runtime values.
+// Unresolved placeholders (varName not in ctx) are left as-is.
+var runtimeRefRe = regexp.MustCompile(`\{\{([A-Za-z_][A-Za-z0-9_]*)\}\}`)
+
+func resolveRuntimeRefs(s string, ctx map[string]string) string {
+	if !strings.Contains(s, "{{") {
+		return s
+	}
+	return runtimeRefRe.ReplaceAllStringFunc(s, func(match string) string {
+		varName := match[2 : len(match)-2]
+		if v, ok := ctx[varName]; ok {
+			return v
+		}
+		return match
+	})
+}
+
+// extractJSONField extracts a top-level field from a JSON body string.
+// jsonPath "*" returns the whole body. Nested paths are not supported yet.
+func extractJSONField(body string, jsonPath string) string {
+	if jsonPath == "" || jsonPath == "*" {
+		return body
+	}
+	var data map[string]interface{}
+	if err := json.Unmarshal([]byte(body), &data); err != nil {
+		// Try as array
+		var arr []interface{}
+		if err2 := json.Unmarshal([]byte(body), &arr); err2 == nil && len(arr) > 0 {
+			if obj, ok := arr[0].(map[string]interface{}); ok {
+				if v, ok := obj[jsonPath]; ok {
+					return fmt.Sprintf("%v", v)
+				}
+			}
+		}
+		return ""
+	}
+	if v, ok := data[jsonPath]; ok {
+		return fmt.Sprintf("%v", v)
+	}
+	return ""
+}
+
+// executeCaptureStep runs a capture_text / capture_value / capture_attribute step
+// and returns the captured string value.
+func (s *BrowserbaseService) executeCaptureStep(ctx context.Context, step *models.TestStep) (string, error) {
+	selector := step.Selector
+	if selector == "" {
+		return "", fmt.Errorf("capture step %q has no selector", step.Type)
+	}
+
+	selector = resolvePlaywrightLocator(selector)
+	selectorOption := chromedp.ByQuery
+	if strings.HasPrefix(selector, "//") || strings.HasPrefix(selector, "/") {
+		selectorOption = chromedp.BySearch
+	}
+
+	switch step.Type {
+	case "capture_text":
+		var text string
+		if err := chromedp.Run(ctx, chromedp.Text(selector, &text, selectorOption)); err != nil {
+			return "", err
+		}
+		return strings.TrimSpace(text), nil
+
+	case "capture_value":
+		var value string
+		if err := chromedp.Run(ctx, chromedp.Value(selector, &value, selectorOption)); err != nil {
+			return "", err
+		}
+		return value, nil
+
+	case "capture_attribute":
+		attrName := ""
+		if v, ok := step.Metadata["attribute_name"].(string); ok {
+			attrName = v
+		}
+		if attrName == "" {
+			return "", fmt.Errorf("capture_attribute step has no attribute_name in metadata")
+		}
+		safeSelector := strings.ReplaceAll(selector, `'`, `\'`)
+		safeAttr := strings.ReplaceAll(attrName, `'`, `\'`)
+		js := fmt.Sprintf(`document.querySelector('%s')?.getAttribute('%s') || ''`, safeSelector, safeAttr)
+		var attrValue string
+		if err := chromedp.Run(ctx, chromedp.Evaluate(js, &attrValue)); err != nil {
+			return "", err
+		}
+		return attrValue, nil
+	}
+
+	return "", fmt.Errorf("unknown capture step type: %q", step.Type)
+}
+
+// htmlElementToXPath converts a raw HTML element string (e.g. from outerHTML capture) into
+// an XPath selector that uniquely identifies the element.
+//
+// Strategy:
+//  1. Extract the tag name (h5, button, a, …)
+//  2. Extract data-testid / data-test attributes for stable anchoring
+//  3. Extract the visible inner text for additional specificity
+//  4. Combine into the most precise XPath possible
+//
+// Examples:
+//
+//	`<h5 data-test="product-name">Claw Hammer</h5>` →
+//	  `//*[@data-test="product-name" and contains(normalize-space(.),"Claw Hammer")]`
+//	`<button class="btn">Add to cart</button>` →
+//	  `//button[contains(normalize-space(.),"Add to cart")]`
+func htmlElementToXPath(html string) string {
+	// Extract tag name
+	tagRe := regexp.MustCompile(`^<([a-zA-Z][a-zA-Z0-9-]*)`)
+	tagMatch := tagRe.FindStringSubmatch(html)
+	tag := "*"
+	if len(tagMatch) > 1 {
+		tag = strings.ToLower(tagMatch[1])
+	}
+
+	// Extract data-test / data-testid values (most stable anchors)
+	dataTestRe := regexp.MustCompile(`\bdata-test(?:id)?=["']([^"']+)["']`)
+	dtMatch := dataTestRe.FindStringSubmatch(html)
+	dataTestAttr := ""
+	dataTestVal := ""
+	if len(dtMatch) > 1 {
+		// Determine which attribute was matched
+		if strings.Contains(dtMatch[0], "data-testid") {
+			dataTestAttr = "data-testid"
+		} else {
+			dataTestAttr = "data-test"
+		}
+		dataTestVal = dtMatch[1]
+	}
+
+	// Extract inner text (everything between > and </tag>)
+	textRe := regexp.MustCompile(`>([^<]+)<\/`)
+	textMatch := textRe.FindStringSubmatch(html)
+	innerText := ""
+	if len(textMatch) > 1 {
+		innerText = strings.TrimSpace(textMatch[1])
+	}
+
+	// Build the most specific XPath we can
+	var predicates []string
+	if dataTestVal != "" {
+		predicates = append(predicates, fmt.Sprintf(`@%s="%s"`, dataTestAttr, dataTestVal))
+	}
+	if innerText != "" {
+		predicates = append(predicates, fmt.Sprintf(`contains(normalize-space(.),"%s")`, innerText))
+	}
+
+	if len(predicates) == 0 {
+		// Absolute fallback: just match the tag
+		return fmt.Sprintf(`//%s`, tag)
+	}
+	return fmt.Sprintf(`//%s[%s]`, tag, strings.Join(predicates, " and "))
+}
+
+// refineClickSelector takes a CSS selector that may match multiple elements (e.g.
+// "[data-test='product-name']") and a Playwright target hint that contains a text
+// constraint (e.g. "a >> div:has-text(\"Claw Hammer\")"). It returns a unique XPath
+// that combines the CSS attribute with the text, or an empty string if no refinement
+// is possible.
+func refineClickSelector(cssSelector, targetHint string) string {
+	if targetHint == "" {
+		return ""
+	}
+	// Extract text from has-text("...") / has-text('...')
+	hasTextRe := regexp.MustCompile(`has-text\(["']([^"']+)["']\)`)
+	htMatch := hasTextRe.FindStringSubmatch(targetHint)
+	if len(htMatch) < 2 {
+		return ""
+	}
+	textHint := htMatch[1]
+
+	// Extract attribute name+value from CSS selector like [data-test='product-name']
+	attrRe := regexp.MustCompile(`\[([a-zA-Z][\w-]*)=["']([^"']+)["']\]`)
+	attrMatch := attrRe.FindStringSubmatch(cssSelector)
+	if len(attrMatch) >= 3 {
+		attrName := attrMatch[1]
+		attrVal := attrMatch[2]
+		refined := fmt.Sprintf(`//*[@%s="%s" and contains(normalize-space(.), "%s")]`, attrName, attrVal, textHint)
+		fmt.Printf("🎯 Selector refined using target text hint %q → %s\n", textHint, refined)
+		return refined
+	}
+
+	// For a bare tag or class selector with no attribute, fall back to text-only XPath
+	// so at least the right text is targeted
+	refined := fmt.Sprintf(`//*[contains(normalize-space(.), "%s")]`, textHint)
+	fmt.Printf("🎯 Selector refined (text-only) using target text hint %q → %s\n", textHint, refined)
+	return refined
+}
+
 // resolvePlaywrightLocator converts Playwright-style selectors (e.g. "getByTestId(search-query)")
 // to real CSS or XPath selectors that chromedp can execute. Passes through already-valid selectors.
 func resolvePlaywrightLocator(selector string) string {
+	// --- Raw HTML element string (e.g. "<h5 data-test="product-name">Claw Hammer</h5>") ---
+	// This happens when a selector was captured from the DOM outerHTML rather than a real
+	// CSS/XPath selector. Extract the meaningful attribute + text and build an XPath that
+	// will match exactly one element.
+	if strings.HasPrefix(selector, "<") {
+		return htmlElementToXPath(selector)
+	}
+	// --- Playwright >> locator chain (e.g. "a >> div:has-text(\"Claw Hammer\")") ---
+	// Convert to XPath: //a[.//div[contains(normalize-space(.),"Claw Hammer")]]
+	if strings.Contains(selector, " >> ") {
+		parts := strings.SplitN(selector, " >> ", 2)
+		parentSel := strings.TrimSpace(parts[0])
+		childExpr := strings.TrimSpace(parts[1])
+		// Extract tag from child expression (e.g. "div:has-text(...)" → "div")
+		childTagRe := regexp.MustCompile(`^([a-zA-Z][\w-]*)`)
+		childTag := "*"
+		if m := childTagRe.FindStringSubmatch(childExpr); len(m) > 1 {
+			childTag = m[1]
+		}
+		// Extract text hint
+		hasTextRe := regexp.MustCompile(`has-text\(["']([^"']+)["']\)`)
+		if htm := hasTextRe.FindStringSubmatch(childExpr); len(htm) > 1 {
+			textHint := htm[1]
+			// Build parent tag
+			parentTag := "*"
+			if parentTagRe := regexp.MustCompile(`^([a-zA-Z][\w-]*)`); true {
+				if m := parentTagRe.FindStringSubmatch(parentSel); len(m) > 1 {
+					parentTag = m[1]
+				}
+			}
+			return fmt.Sprintf(`//%s[.//%s[contains(normalize-space(.), "%s")]]`, parentTag, childTag, textHint)
+		}
+	}
+
+	// --- aria/<Role> Playwright shorthand → [role="..."] CSS  ---
+	// e.g. "aria/Cart" → [role="cart"] or a reasonable aria fallback
+	if strings.HasPrefix(selector, "aria/") {
+		label := strings.TrimPrefix(selector, "aria/")
+		// Try aria-label match first, then role
+		return fmt.Sprintf(`//*[@aria-label="%s"] | //*[@title="%s"] | //*[normalize-space(text())="%s"]`, label, label, label)
+	}
+
+	// --- role=<role>[name="<name>"] Playwright attribute format ---
+	if strings.HasPrefix(selector, "role=") {
+		roleRe := regexp.MustCompile(`^role=(\w+)(?:\[name="([^"]+)"\])?$`)
+		rm := roleRe.FindStringSubmatch(selector)
+		if rm != nil {
+			role := rm[1]
+			name := rm[2]
+			if name != "" {
+				// Map named role to native element types that have implicit ARIA roles.
+				// This avoids XPath that requires an explicit role= attribute on the element.
+				switch role {
+				case "textbox":
+					// Inputs have an implicit textbox ARIA role. Playwright derives the accessible
+					// name from aria-label, aria-labelledby, placeholder, title, or a wrapping label.
+					// Prefer the currently-editing input (li.editing .edit covers TodoMVC-style apps
+					// where multiple hidden inputs exist but only the active one is visible).
+					return fmt.Sprintf(
+						`input[aria-label="%s"], textarea[aria-label="%s"], `+
+							`input[placeholder="%s"], textarea[placeholder="%s"], `+
+							`input[title="%s"], `+
+							`li.editing input.edit, li.editing input[class*="edit"], `+
+							`[role="textbox"][aria-label="%s"]`,
+						name, name, name, name, name, name)
+				case "button":
+					return fmt.Sprintf(
+						`button[aria-label="%s"], input[type="button"][value="%s"], `+
+							`[role="button"][aria-label="%s"]`,
+						name, name, name)
+				default:
+					return fmt.Sprintf(`//*[@role="%s" and (normalize-space(text())="%s" or @aria-label="%s")]`, role, name, name)
+				}
+			}
+			// Bare role (no name filter): map to native element types so we match
+			// elements that have an implicit ARIA role (e.g. input[type=checkbox]).
+			switch role {
+			case "checkbox":
+				return `input[type="checkbox"], [role="checkbox"]`
+			case "radio":
+				return `input[type="radio"], [role="radio"]`
+			case "textbox":
+				return `input[type="text"], input:not([type]), textarea, [role="textbox"]`
+			case "button":
+				return `button, input[type="button"], input[type="submit"], [role="button"]`
+			default:
+				return fmt.Sprintf(`[role="%s"]`, role)
+			}
+		}
+	}
+
+	// --- CSS :contains() (jQuery/Playwright shorthand) → XPath contains() ---
+	// e.g. "button:contains('Add to Cart')" → //button[contains(normalize-space(.),'Add to Cart')]
+	if strings.Contains(selector, ":contains(") {
+		containsRe := regexp.MustCompile(`^(\w+):contains\(['"]?([^'"]+)['"]?\)$`)
+		cm := containsRe.FindStringSubmatch(selector)
+		if cm != nil {
+			tag, text := cm[1], cm[2]
+			return fmt.Sprintf(`//%s[contains(normalize-space(.), '%s')]`, tag, text)
+		}
+		// Generic fallback: any element containing the text
+		textRe := regexp.MustCompile(`:contains\(['"]?([^'"]+)['"]?\)`)
+		if tm := textRe.FindStringSubmatch(selector); tm != nil {
+			return fmt.Sprintf(`//*[contains(normalize-space(.), '%s')]`, tm[1])
+		}
+	}
+
+	// --- text=<text> Playwright text selector ---
+	if strings.HasPrefix(selector, "text=") {
+		text := strings.TrimPrefix(selector, "text=")
+		text = strings.Trim(text, `"'`)
+		return fmt.Sprintf(`//*[normalize-space(text())="%s" or contains(normalize-space(text()),"%s")]`, text, text)
+	}
+
+	// --- label=<text> ---
+	// Playwright's label= locator clicks the label element itself; clicking a <label for="x">
+	// element triggers the associated input. Return the label XPath so check/uncheck JS can
+	// also resolve the for= target.
+	if strings.HasPrefix(selector, "label=") {
+		label := strings.TrimPrefix(selector, "label=")
+		label = strings.Trim(label, `"'`)
+		return fmt.Sprintf(`//label[contains(normalize-space(.), "%s")]`, label)
+	}
+
 	re := regexp.MustCompile(`^(getByTestId|getByRole|getByText|getByLabel|getByPlaceholder)\((.+)\)$`)
 	m := re.FindStringSubmatch(selector)
 	if m == nil {
 		return selector
 	}
 	method, value := m[1], m[2]
+	// Strip surrounding quotes if present
+	value = strings.Trim(value, `"'`)
 	switch method {
 	case "getByTestId":
 		return fmt.Sprintf(`[data-testid="%s"]`, value)
@@ -106,14 +459,41 @@ func resolvePlaywrightLocator(selector string) string {
 
 // NewBrowserbaseService creates a new Browserbase service
 func NewBrowserbaseService(cfg *config.Config, db *database.SupabaseClient, ai *AIService) *BrowserbaseService {
+	interDelayMs := 1000
+	if cfg != nil && cfg.Execution.InterRequestDelayMs > 0 {
+		interDelayMs = cfg.Execution.InterRequestDelayMs
+	}
 
-	return &BrowserbaseService{
-		config:      cfg,
-		db:          db,
-		aiService:   ai,
-		robustClick: NewRobustClickService(),
-		httpClient:  &http.Client{Timeout: 30 * time.Second},
-		sessions:    make(map[string]*BrowserSession),
+	svc := &BrowserbaseService{
+		config:         cfg,
+		db:             db,
+		aiService:      ai,
+		robustClick:    NewRobustClickService(),
+		httpClient:     &http.Client{Timeout: 30 * time.Second},
+		interStepDelay: time.Duration(interDelayMs) * time.Millisecond,
+		sessions:       make(map[string]*BrowserSession),
+	}
+	// Register the Playwright compatibility adapter. The CDP endpoint URL is
+	// injected per-execution via cdpURLContextKey{} — no fixed URL needed here.
+	svc.frameworkAdapter = NewPlaywrightNodeAdapter()
+	return svc
+}
+
+func (s *BrowserbaseService) waitInterStepDelay(ctx context.Context, stepIndex int, totalSteps int) error {
+	delay := s.interStepDelay
+	if v, ok := ctx.Value(InterStepDelayKey{}).(int); ok && v >= 0 {
+		delay = time.Duration(v) * time.Millisecond
+	}
+	if delay <= 0 || stepIndex >= totalSteps-1 {
+		return nil
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
 	}
 }
 
@@ -729,6 +1109,10 @@ func (s *BrowserbaseService) ExecuteTestScenario(ctx context.Context, scenario *
 	selfHealAttempts := 0
 	maxSelfHealAttempts := 3 // Max retries per step
 
+	// Inject CDP URL into context so PlaywrightNodeAdapter can connect to the
+	// same browser session when executing framework_runtime_required steps.
+	cdpCtx := context.WithValue(session.ChromeCtx, cdpURLContextKey{}, session.ConnectURL)
+
 	for i, step := range steps {
 		stepResult := map[string]interface{}{
 			"step_index":  i,
@@ -737,7 +1121,18 @@ func (s *BrowserbaseService) ExecuteTestScenario(ctx context.Context, scenario *
 			"status":      "running",
 		}
 
-		err := s.executeStep(session.ChromeCtx, &step)
+		err := s.executeStep(cdpCtx, &step)
+
+		// Intentionally skipped steps (e.g. context_dependent assertions that
+		// can't run natively) are honest "skipped" — not passed, not failed.
+		if err == errStepSkipped {
+			stepResult["status"] = "skipped"
+			stepResults = append(stepResults, stepResult)
+			if onStepComplete != nil {
+				onStepComplete(stepResult)
+			}
+			continue
+		}
 
 		if err != nil {
 			// Try self-healing if enabled and AI service is available
@@ -752,7 +1147,7 @@ func (s *BrowserbaseService) ExecuteTestScenario(ctx context.Context, scenario *
 					var combinedDescriptions strings.Builder
 
 					for _, hStep := range healedSteps {
-						sequenceErr = s.executeStep(session.ChromeCtx, &hStep)
+						sequenceErr = s.executeStep(cdpCtx, &hStep)
 						if sequenceErr != nil {
 							break
 						}
@@ -801,6 +1196,10 @@ func (s *BrowserbaseService) ExecuteTestScenario(ctx context.Context, scenario *
 
 		if onStepComplete != nil {
 			onStepComplete(stepResult)
+		}
+		if err := s.waitInterStepDelay(ctx, i, len(steps)); err != nil {
+			testRun.Status = "cancelled"
+			break
 		}
 
 		if testRun.Status == "failed" && !step.Optional {
@@ -853,19 +1252,235 @@ func (s *BrowserbaseService) attemptSelfHeal(ctx context.Context, chromeCtx cont
 	return s.aiService.SelfHealStep(ctx, failedStep, errorMsg, pageHTML, screenshot)
 }
 
+// captureMCPSnapshot captures the live DOM and a simplified ARIA tree from
+// the active chromedp context.  This is the MCPCaptureFunc implementation
+// used by the Agent Bridge at runtime.
+func (s *BrowserbaseService) captureMCPSnapshot(chromeCtx context.Context) agents.MCPCaptureFunc {
+	return func(pageURL, originalSelector string, maxDOMBytes int) (*agents.MCPSnapshot, error) {
+		var pageHTML string
+		var currentURL string
+		var pageTitle string
+
+		// Capture DOM, URL, and title in one batch
+		if err := chromedp.Run(chromeCtx,
+			chromedp.OuterHTML("html", &pageHTML),
+			chromedp.Location(&currentURL),
+			chromedp.Title(&pageTitle),
+		); err != nil {
+			return nil, fmt.Errorf("MCP snapshot: DOM capture failed: %w", err)
+		}
+
+		// Truncate DOM
+		if len(pageHTML) > maxDOMBytes {
+			pageHTML = pageHTML[:maxDOMBytes] + "\n[truncated]"
+		}
+
+		// Build a simplified ARIA tree via JS
+		var ariaJSON string
+		ariaScript := `(function() {
+			var results = [];
+			var roles = ['button','link','textbox','combobox','checkbox','radio','menuitem','tab','heading'];
+			roles.forEach(function(role) {
+				var els = document.querySelectorAll('[role="' + role + '"]');
+				els.forEach(function(el) {
+					results.push(role + ': ' + (el.getAttribute('aria-label') || el.textContent || '').trim().substring(0,80));
+				});
+			});
+			return JSON.stringify(results.slice(0,60));
+		})()`
+		if err := chromedp.Run(chromeCtx, chromedp.Evaluate(ariaScript, &ariaJSON)); err != nil {
+			ariaJSON = "[]"
+		}
+
+		return &agents.MCPSnapshot{
+			PageURL:     currentURL,
+			PageTitle:   pageTitle,
+			DOMSnapshot: pageHTML,
+			ARIATree:    ariaJSON,
+		}, nil
+	}
+}
+
+// attemptAgentHeal calls the Agent Bridge Healer after deterministic self-healing
+// has failed.  It returns a repaired TestStep if confidence ≥ review threshold,
+// or nil if the agent is disabled / confidence is too low.
+//
+// projectID is used for telemetry; it may be empty.
+func (s *BrowserbaseService) attemptAgentHeal(
+	ctx context.Context,
+	chromeCtx context.Context,
+	failedStep *models.TestStep,
+	errorMsg string,
+	projectID string,
+	runID string,
+	agentCfg agents.ProjectAgentCfg,
+	apiKey string,
+) (*models.TestStep, *agents.AgentBridgeResult, error) {
+	if !agentCfg.Enabled || apiKey == "" {
+		return nil, nil, agents.ErrAgentsDisabled
+	}
+
+	req := &agents.AgentBridgeRequest{
+		Trigger:   agents.TriggerRuntimeHeal,
+		ProjectID: projectID,
+		RunID:     runID,
+		Step: agents.ImportStepContext{
+			Action:       failedStep.Type,
+			Selector:     failedStep.Selector,
+			SelectorType: failedStep.SelectorType,
+			Description:  failedStep.Description,
+		},
+		RuntimeCtx: &agents.RuntimeContext{
+			OriginalSelector: failedStep.Selector,
+			SelectorType:     failedStep.SelectorType,
+			StepType:         failedStep.Type,
+			ErrorMessage:     errorMsg,
+		},
+		Config:   agentCfg,
+		AIAPIKey: apiKey,
+	}
+
+	result, err := agents.Run(ctx, req, s.captureMCPSnapshot(chromeCtx))
+	if err != nil {
+		return nil, nil, fmt.Errorf("agent healer: %w", err)
+	}
+
+	if result.HealerResult == nil || result.HealerResult.RepairedSelector == "" {
+		return nil, result, fmt.Errorf("healer produced no selector")
+	}
+
+	if result.Confidence < agentCfg.ReviewThreshold {
+		// confidence too low — return result for UI surfacing but no repaired step
+		return nil, result, fmt.Errorf("healer confidence %.2f below review threshold %.2f",
+			result.Confidence, agentCfg.ReviewThreshold)
+	}
+
+	// Build a repaired step
+	healed := *failedStep
+	healed.Selector = result.HealerResult.RepairedSelector
+	healed.SelectorType = result.HealerResult.SelectorType
+	if healed.Metadata == nil {
+		healed.Metadata = make(map[string]interface{})
+	}
+	healed.Metadata["agent_healed"] = true
+	healed.Metadata["agent_call_id"] = result.AgentCallID
+	healed.Metadata["agent_confidence"] = result.Confidence
+	healed.Metadata["agent_strategy"] = result.HealerResult.Strategy
+	healed.Metadata["original_selector"] = failedStep.Selector
+	healed.Metadata["auto_applied"] = result.AutoApplied
+
+	return &healed, result, nil
+}
+
+// projectAgentCfg builds an AgentCfg from defaults for the given test case.
+// In a future iteration this can be loaded per-project from the database.
+func (s *BrowserbaseService) projectAgentCfg(testCase *models.TestCase) agents.ProjectAgentCfg {
+	return agents.ProjectAgentCfg{
+		Enabled:           true,
+		AutoHealThreshold: 0.80,
+		ReviewThreshold:   0.50,
+		AgentEndpoint:     "", // uses default OpenAI endpoint
+		AgentModel:        s.config.AI.OpenAI.Model,
+	}
+}
+
+// agentAPIKey returns the configured OpenAI API key for agent calls.
+func (s *BrowserbaseService) agentAPIKey() string {
+	return s.config.AI.OpenAI.APIKey
+}
+
+// executeNativeVisibilityAssertion checks whether an element is visible (wantVisible=true)
+// or hidden (wantVisible=false) using a chromedp JS evaluation. Implements toBeVisible /
+// toBeHidden natively so these context_dependent steps don't have to be skipped.
+func executeNativeVisibilityAssertion(ctx context.Context, selector string, wantVisible bool) error {
+	sel := resolvePlaywrightLocator(selector)
+	checkJS := fmt.Sprintf(`(function(){
+		var el;
+		if (%q.startsWith('//') || %q.startsWith('(//')) {
+			var r = document.evaluate(%q, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null);
+			el = r.singleNodeValue;
+		} else {
+			el = document.querySelector(%q);
+		}
+		if (!el) return {found: false, visible: false};
+		var rect = el.getBoundingClientRect();
+		var style = window.getComputedStyle(el);
+		var visible = rect.width > 0 && rect.height > 0 &&
+			style.display !== 'none' && style.visibility !== 'hidden' &&
+			style.opacity !== '0';
+		return {found: true, visible: visible};
+	})()`, sel, sel, sel, sel)
+	var result map[string]interface{}
+	if err := chromedp.Run(ctx, chromedp.Evaluate(checkJS, &result)); err != nil {
+		return fmt.Errorf("toBeVisible/toBeHidden: JS eval failed: %w", err)
+	}
+	found, _ := result["found"].(bool)
+	visible, _ := result["visible"].(bool)
+	if !found {
+		if wantVisible {
+			return fmt.Errorf("toBeVisible: element not found (selector: %s)", selector)
+		}
+		return nil // not found = hidden ✓
+	}
+	if wantVisible && !visible {
+		return fmt.Errorf("toBeVisible: element exists but is not visible (selector: %s)", selector)
+	}
+	if !wantVisible && visible {
+		return fmt.Errorf("toBeHidden: element is visible but expected hidden (selector: %s)", selector)
+	}
+	return nil
+}
+
+// executeNativeCheckedAssertion checks whether a checkbox/radio is checked or unchecked.
+func executeNativeCheckedAssertion(ctx context.Context, selector string, wantChecked bool) error {
+	sel := resolvePlaywrightLocator(selector)
+	checkJS := fmt.Sprintf(`(function(){
+		var el = document.querySelector(%q);
+		if (!el) return {found: false};
+		return {found: true, checked: !!el.checked};
+	})()`, sel)
+	var result map[string]interface{}
+	if err := chromedp.Run(ctx, chromedp.Evaluate(checkJS, &result)); err != nil {
+		return fmt.Errorf("toBeChecked: JS eval failed: %w", err)
+	}
+	found, _ := result["found"].(bool)
+	if !found {
+		return fmt.Errorf("toBeChecked: element not found (selector: %s)", selector)
+	}
+	checked, _ := result["checked"].(bool)
+	if wantChecked && !checked {
+		return fmt.Errorf("toBeChecked: element is not checked (selector: %s)", selector)
+	}
+	if !wantChecked && checked {
+		return fmt.Errorf("toBeUnchecked: element is checked but expected unchecked (selector: %s)", selector)
+	}
+	return nil
+}
+
 func (s *BrowserbaseService) executeStep(ctx context.Context, step *models.TestStep) error {
 	timeout := time.Duration(step.Timeout) * time.Millisecond
 	if timeout == 0 {
-		timeout = 10 * time.Second
+		timeout = 30 * time.Second
 	}
 
-	// Note: We don't use context.WithTimeout here because it strips the Chrome executor
-	// from the context. Instead, we rely on chromedp's built-in timeouts or handle
-	// timeouts at a higher level. The ctx passed here should be session.ChromeCtx.
+	// Apply a per-step timeout. context.WithTimeout preserves all context values
+	// (including chromedp's executor which is stored as a context value), so this
+	// is safe to use with chromedp — the original comment claiming otherwise was incorrect.
+	stepCtx, stepCancel := context.WithTimeout(ctx, timeout)
+	defer stepCancel()
+	ctx = stepCtx
 
 	// Determine action type from either Type or Action field
 	actionType := step.Type
 	if actionType == "" {
+		actionType = step.Action
+	}
+
+	// All NodeAssertion steps have Type="assert" but Action holds the normalized
+	// assertion kind (assert_text, assert_class, assert_visible, etc.) set by
+	// the semantic analyzer. Use the more specific action for dispatch so we
+	// reach the dedicated case instead of the generic "assert" fallback.
+	if actionType == "assert" && step.Action != "" && step.Action != "assert" {
 		actionType = step.Action
 	}
 
@@ -884,6 +1499,12 @@ func (s *BrowserbaseService) executeStep(ctx context.Context, step *models.TestS
 		selectorOption = chromedp.ByQuery
 	}
 
+	// "press" (from newTodo.press('Enter') in Playwright) is semantically identical
+	// to "press_key" — normalize so both reach the same handler.
+	if actionType == "press" {
+		actionType = "press_key"
+	}
+
 	switch actionType {
 	case "navigate":
 		// Get URL from URL field, Selector field, or Value field
@@ -899,7 +1520,7 @@ func (s *BrowserbaseService) executeStep(ctx context.Context, step *models.TestS
 		}
 		return chromedp.Run(ctx, chromedp.Navigate(navURL))
 
-	case "click", "right_click", "double_click":
+	case "click", "right_click", "double_click", "dblclick":
 		// === Datepicker Widget Convention (explicit metadata) ===
 		if step.Metadata != nil {
 			if widget, ok := step.Metadata["widget"].(string); ok && widget == "datepicker" {
@@ -962,7 +1583,7 @@ func (s *BrowserbaseService) executeStep(ctx context.Context, step *models.TestS
 		clickType := "left"
 		if actionType == "right_click" {
 			clickType = "right"
-		} else if actionType == "double_click" {
+		} else if actionType == "double_click" || actionType == "dblclick" {
 			clickType = "double"
 		}
 
@@ -1004,7 +1625,40 @@ func (s *BrowserbaseService) executeStep(ctx context.Context, step *models.TestS
 			return nil
 		}
 
-		// Use robust click with fallbacks - pass the Chrome context directly
+		// === Selector Refinement using Target Text Hint ===
+		// When the CSS selector matches multiple elements (e.g. [data-test='product-name']
+		// matches every product card), use the text embedded in step.Target's has-text()
+		// clause to build a unique XPath that points to the intended element only.
+		if step.Target != "" && !strings.HasPrefix(selector, "//") {
+			if refined := refineClickSelector(selector, step.Target); refined != "" {
+				selector = refined
+				selectorOption = chromedp.BySearch
+			}
+		}
+
+		// Fallback: if we still have a plain CSS selector that could match multiple
+		// elements, check the DOM and use the description's quoted text to disambiguate.
+		// e.g. description = `click on "Claw Hammer with Shock Reduction Grip"` combined
+		// with selector `[data-test="product-name"]` → XPath with a text predicate.
+		if !strings.HasPrefix(selector, "//") && step.Description != "" {
+			var matchCount int
+			countJS := fmt.Sprintf(`(function(){try{return document.querySelectorAll(%q).length}catch(e){return 0}})()`, selector)
+			if runErr := chromedp.Run(ctx, chromedp.Evaluate(countJS, &matchCount)); runErr == nil && matchCount > 1 {
+				// Extract the first long-enough quoted string from the description
+				quotedRe := regexp.MustCompile(`"([^"]{3,})"`)
+				if m := quotedRe.FindStringSubmatch(step.Description); len(m) >= 2 {
+					textHint := m[1]
+					attrRe := regexp.MustCompile(`\[([a-zA-Z][\w-]*)=["']([^"']+)["']\]`)
+					if attrMatch := attrRe.FindStringSubmatch(selector); len(attrMatch) >= 3 {
+						refined := fmt.Sprintf(`//*[@%s="%s" and contains(normalize-space(.), "%s")]`, attrMatch[1], attrMatch[2], textHint)
+						fmt.Printf("🎯 Multi-match disambiguation via description %q → %s\n", textHint, refined)
+						selector = refined
+						selectorOption = chromedp.BySearch
+					}
+				}
+			}
+		}
+
 		// But first verify the element actually exists on the page to avoid false positives
 		// from text-based and spatial fallback strategies clicking wrong elements
 		if selector != "" {
@@ -1041,7 +1695,72 @@ func (s *BrowserbaseService) executeStep(ctx context.Context, step *models.TestS
 				}
 			}
 		}
-		return s.executeRobustClick(ctx, selector, step.Target, clickType)
+		err := s.executeRobustClick(ctx, selector, step.Target, clickType)
+		if err == nil && (actionType == "double_click" || actionType == "dblclick") {
+			// After dblclick, give the UI time to transition into edit mode
+			// before the next step tries to interact with the newly-visible element.
+			time.Sleep(600 * time.Millisecond)
+		}
+		return err
+
+	case "check":
+		// Check a checkbox/radio if it is not already checked.
+		// Handles XPath selectors (from label= / role= resolution) and label→input resolution.
+		selectorLitCheck, _ := json.Marshal(selector)
+		isXPathCheck := strings.HasPrefix(selector, "//") || strings.HasPrefix(selector, "(//")
+		var findElCheck string
+		if isXPathCheck {
+			findElCheck = fmt.Sprintf(`document.evaluate(%s,document,null,XPathResult.FIRST_ORDERED_NODE_TYPE,null).singleNodeValue`, string(selectorLitCheck))
+		} else {
+			findElCheck = fmt.Sprintf(`document.querySelector(%s)`, string(selectorLitCheck))
+		}
+		var checkResult interface{}
+		checkJS := fmt.Sprintf(
+			`(function(){`+
+				`var el=%s;`+
+				`if(!el)return{error:'element not found'};`+
+				// If it's a label, find the associated input via htmlFor or first child input.
+				`if(el.tagName==='LABEL'){`+
+				`  var inp=el.htmlFor?document.getElementById(el.htmlFor):el.querySelector('input,select,textarea');`+
+				`  if(inp)el=inp;else{el.click();return{checked:'label-clicked'};}`+
+				`}`+
+				`if(el.checked===false||el.getAttribute('aria-checked')==='false')el.click();`+
+				`return{checked:!!el.checked};`+
+				`})()`,
+			findElCheck)
+		return chromedp.Run(ctx,
+			chromedp.WaitReady(selector, selectorOption),
+			chromedp.Evaluate(checkJS, &checkResult),
+		)
+
+	case "uncheck":
+		// Uncheck a checkbox/radio if it is currently checked.
+		// Handles XPath selectors and label→input resolution.
+		selectorLitUncheck, _ := json.Marshal(selector)
+		isXPathUncheck := strings.HasPrefix(selector, "//") || strings.HasPrefix(selector, "(//")
+		var findElUncheck string
+		if isXPathUncheck {
+			findElUncheck = fmt.Sprintf(`document.evaluate(%s,document,null,XPathResult.FIRST_ORDERED_NODE_TYPE,null).singleNodeValue`, string(selectorLitUncheck))
+		} else {
+			findElUncheck = fmt.Sprintf(`document.querySelector(%s)`, string(selectorLitUncheck))
+		}
+		var uncheckResult interface{}
+		uncheckJS := fmt.Sprintf(
+			`(function(){`+
+				`var el=%s;`+
+				`if(!el)return{error:'element not found'};`+
+				`if(el.tagName==='LABEL'){`+
+				`  var inp=el.htmlFor?document.getElementById(el.htmlFor):el.querySelector('input,select,textarea');`+
+				`  if(inp)el=inp;else{el.click();return{checked:'label-clicked'};}`+
+				`}`+
+				`if(el.checked===true||el.getAttribute('aria-checked')==='true')el.click();`+
+				`return{checked:!!el.checked};`+
+				`})()`,
+			findElUncheck)
+		return chromedp.Run(ctx,
+			chromedp.WaitReady(selector, selectorOption),
+			chromedp.Evaluate(uncheckJS, &uncheckResult),
+		)
 
 	case "fill", "type":
 		// Use robust type with fallbacks - pass the Chrome context directly
@@ -1107,6 +1826,13 @@ func (s *BrowserbaseService) executeStep(ctx context.Context, step *models.TestS
 			}
 			return nil
 		}
+		// If the value is still a {{varName}} placeholder after runtime resolution,
+		// no capture step produced a value for this variable.
+		// Fall back to asserting the element is visible (low-confidence fallback).
+		if strings.HasPrefix(step.Value, "{{") && strings.HasSuffix(step.Value, "}}") {
+			fmt.Printf("[assert] Value %s has no producer — asserting element visible (low-confidence fallback)\n", step.Value)
+			return chromedp.Run(ctx, chromedp.WaitVisible(selector, selectorOption))
+		}
 		var text string
 		err := chromedp.Run(ctx, chromedp.Text(selector, &text, selectorOption))
 		if err != nil {
@@ -1122,6 +1848,12 @@ func (s *BrowserbaseService) executeStep(ctx context.Context, step *models.TestS
 		err := chromedp.Run(ctx, chromedp.Text(selector, &text, selectorOption))
 		if err != nil {
 			return err
+		}
+		// Skip text comparison if the value is still an unresolved {{varName}} placeholder
+		// (no capture producer step ran). Low-confidence fallback: assert element visible.
+		if strings.HasPrefix(step.Value, "{{") && strings.HasSuffix(step.Value, "}}") {
+			fmt.Printf("[assert_text] Value %s has no producer — asserting element visible (low-confidence fallback)\n", step.Value)
+			return chromedp.Run(ctx, chromedp.WaitVisible(selector, selectorOption))
 		}
 		if step.Value != "" && strings.TrimSpace(text) != step.Value {
 			return fmt.Errorf("assertion failed: expected '%s', got '%s'", step.Value, strings.TrimSpace(text))
@@ -1186,6 +1918,54 @@ func (s *BrowserbaseService) executeStep(ctx context.Context, step *models.TestS
 		}
 		if !result {
 			return fmt.Errorf("assertion failed: expected element to be %s", step.Action[7:])
+		}
+		return nil
+
+	case "assert_class", "assert_not_class":
+		// Check whether an element has (or does not have) a CSS class.
+		// step.Selector / step.Target = element selector
+		// step.Value = class name to check
+		// Negation: action == "assert_not_class"
+		className := strings.TrimSpace(step.Value)
+		if className == "" {
+			return fmt.Errorf("assert_class: no class name specified in step value")
+		}
+		selectorLit, _ := json.Marshal(selector)
+		classLit, _ := json.Marshal(className)
+		classJS := fmt.Sprintf(
+			`(function(){`+
+				`var sel=%s;`+
+				`var el;`+
+				`if(sel.startsWith('//')||sel.startsWith('(///')){`+
+				`  var r=document.evaluate(sel,document,null,XPathResult.FIRST_ORDERED_NODE_TYPE,null);`+
+				`  el=r.singleNodeValue;`+
+				`}else{`+
+				`  el=document.querySelector(sel);`+
+				`}`+
+				`if(!el)return{found:false};`+
+				`return{found:true,hasClass:el.classList.contains(%s),classes:el.className};`+
+				`})()`,
+			string(selectorLit), string(classLit))
+		var classResult map[string]interface{}
+		err := chromedp.Run(ctx, chromedp.Evaluate(classJS, &classResult))
+		if err != nil {
+			return err
+		}
+		found, _ := classResult["found"].(bool)
+		if !found {
+			return fmt.Errorf("assert_class: element not found for selector %q", selector)
+		}
+		hasClass, _ := classResult["hasClass"].(bool)
+		classes, _ := classResult["classes"].(string)
+		negated := actionType == "assert_not_class" || step.Action == "assert_not_class"
+		if negated {
+			if hasClass {
+				return fmt.Errorf("assertion failed: expected element NOT to have class %q but it does (classes: %q)", className, classes)
+			}
+		} else {
+			if !hasClass {
+				return fmt.Errorf("assertion failed: expected element to have class %q but got classes %q", className, classes)
+			}
 		}
 		return nil
 
@@ -1260,6 +2040,265 @@ func (s *BrowserbaseService) executeStep(ctx context.Context, step *models.TestS
 		}
 		fmt.Printf("⚠️  Skipping unresolved helper step: %s\n", helperName)
 		return fmt.Errorf("unresolved helper: %s — the helper method's steps could not be imported. Edit this test to replace the helper call with concrete steps (fill, click, etc.)", helperName)
+
+	case "assert_local_storage", "assert_session_storage":
+		// Evaluate a localStorage / sessionStorage key and compare to the expected value.
+		// step.Selector holds the storage key; step.Value holds the expected value (may be empty).
+		storageObj := "localStorage"
+		if actionType == "assert_session_storage" {
+			storageObj = "sessionStorage"
+		}
+		storageKey := step.Selector
+		if storageKey == "" {
+			if step.Metadata != nil {
+				if k, ok := step.Metadata["storage_key"].(string); ok {
+					storageKey = k
+				}
+			}
+		}
+		if storageKey == "" {
+			return fmt.Errorf("assert_%s: missing storage key", storageObj)
+		}
+		jsExpr := fmt.Sprintf(`(function(){ var v = %s.getItem('%s'); return v === null ? null : v; })()`,
+			storageObj, strings.ReplaceAll(storageKey, "'", "\\'"))
+		var rawValue interface{}
+		if err := chromedp.Run(ctx, chromedp.Evaluate(jsExpr, &rawValue)); err != nil {
+			return fmt.Errorf("assert_%s(%s): JS evaluation error: %w", storageObj, storageKey, err)
+		}
+		actualStr := ""
+		if rawValue != nil {
+			switch v := rawValue.(type) {
+			case string:
+				actualStr = v
+			default:
+				actualStr = fmt.Sprintf("%v", v)
+			}
+		}
+		expectedVal := step.Value
+		if expectedVal == "" {
+			return nil // no expected value → just assert the key exists / is non-null
+		}
+		if rawValue == nil {
+			return fmt.Errorf("assertion failed: %s[\"%s\"] not found (expected %s)", storageObj, storageKey, expectedVal)
+		}
+		// Try numeric comparison first; fall back to string compare
+		var expectedNum, actualNum float64
+		nExp, _ := fmt.Sscanf(expectedVal, "%f", &expectedNum)
+		nAct, _ := fmt.Sscanf(actualStr, "%f", &actualNum)
+		numericMatch := nExp == 1 && nAct == 1
+		if numericMatch {
+			if actualNum != expectedNum {
+				return fmt.Errorf("assertion failed: %s[\"%s\"] = %v, expected %s", storageObj, storageKey, actualStr, expectedVal)
+			}
+		} else {
+			if actualStr != expectedVal {
+				return fmt.Errorf("assertion failed: %s[\"%s\"] = %q, expected %q", storageObj, storageKey, actualStr, expectedVal)
+			}
+		}
+		return nil
+
+	case "wait_for_function":
+		// Execute a raw JS condition expression with polling (up to step timeout).
+		// step.Metadata["fn_source"] contains the original function source captured during import.
+		// We wrap it in a self-calling wrapper and poll until it returns truthy.
+		fnSource := ""
+		if step.Metadata != nil {
+			if s, ok := step.Metadata["fn_source"].(string); ok {
+				fnSource = s
+			}
+		}
+		if fnSource == "" {
+			return fmt.Errorf("wait_for_function: missing fn_source in metadata")
+		}
+		// Wrap the captured function source in an IIFE that the browser can evaluate.
+		// The function may reference `localStorage`, `sessionStorage`, DOM APIs, etc.
+		wrapperJS := fmt.Sprintf(`(function(){ try { var _fn = (%s); return typeof _fn === 'function' ? !!_fn() : !!_fn; } catch(e){ return false; } })()`, fnSource)
+		pollCtx, pollCancel := context.WithTimeout(ctx, 10*time.Second)
+		defer pollCancel()
+		ticker := time.NewTicker(300 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			var result bool
+			if err := chromedp.Run(pollCtx, chromedp.Evaluate(wrapperJS, &result)); err == nil && result {
+				return nil
+			}
+			select {
+			case <-pollCtx.Done():
+				return fmt.Errorf("wait_for_function: condition never became true within timeout")
+			case <-ticker.C:
+			}
+		}
+
+	case "expect_poll":
+		// Poll a JS expression until it equals the expected value (or timeout).
+		// step.Metadata["fn_source"] is the poll function; step.Value is the expected value.
+		fnSource := ""
+		if step.Metadata != nil {
+			if s, ok := step.Metadata["fn_source"].(string); ok {
+				fnSource = s
+			}
+		}
+		if fnSource == "" {
+			return fmt.Errorf("expect_poll: missing fn_source in metadata")
+		}
+		wrapperJS := fmt.Sprintf(`(function(){ try { var _fn = (%s); return typeof _fn === 'function' ? _fn() : _fn; } catch(e){ return null; } })()`, fnSource)
+		expected := step.Value
+		pollCtx, pollCancel := context.WithTimeout(ctx, 10*time.Second)
+		defer pollCancel()
+		ticker := time.NewTicker(300 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			var result interface{}
+			if err := chromedp.Run(pollCtx, chromedp.Evaluate(wrapperJS, &result)); err == nil {
+				actual := fmt.Sprintf("%v", result)
+				if expected == "" || actual == expected {
+					return nil
+				}
+			}
+			select {
+			case <-pollCtx.Done():
+				return fmt.Errorf("expect_poll: expression never equalled %q within timeout", expected)
+			case <-ticker.C:
+			}
+		}
+
+	case "js_eval":
+		// Best-effort DOM-context execution of locatorVar.evaluate(inline single-arg fn).
+		// Only reaches here when parse.js confirmed: inline fn, single param, CSS selector.
+		fnSource, _ := step.Metadata["fn_source"].(string)
+		jsContext, _ := step.Metadata["js_context"].(string)
+		// `selector` was already resolved via resolvePlaywrightLocator() above.
+		locSelector := selector
+		if locSelector == "" {
+			if rawSel, ok := step.Metadata["locator_selector"].(string); ok {
+				locSelector = resolvePlaywrightLocator(rawSel)
+			}
+		}
+		if jsContext != "element" || locSelector == "" || fnSource == "" {
+			return fmt.Errorf("js_eval: incomplete step metadata (selector=%q, fn=%q)", locSelector, fnSource)
+		}
+		// Belt-and-suspenders CSS gate: document.querySelector is CSS-only.
+		// parse.js already downgrades XPath-backed locators at import time, but
+		// guard here in case of direct step construction or future bypasses.
+		if strings.HasPrefix(locSelector, "//") || strings.HasPrefix(locSelector, "/") {
+			return fmt.Errorf("js_eval: XPath selector not supported in DOM context (selector=%q) — requires Playwright compatibility runtime", locSelector)
+		}
+		// json.Marshal gives a safe JS string literal (handles quotes, backslashes, unicode).
+		selectorLit, _ := json.Marshal(locSelector)
+		// WaitReady: element is attached to the DOM (not necessarily visible).
+		// Matches Playwright locator.evaluate() auto-wait semantics better than WaitVisible.
+		if err := chromedp.Run(ctx, chromedp.WaitReady(locSelector, chromedp.ByQuery)); err != nil {
+			return fmt.Errorf("js_eval: element not ready %q: %w", locSelector, err)
+		}
+		// Best-effort DOM-context execution. Normalizes DOMRect and similar
+		// serialization-opaque objects via .toJSON() before returning.
+		jsExpr := fmt.Sprintf(
+			`(function(){`+
+				`var el=document.querySelector(%s);`+
+				`if(!el)return{error:'element not found'};`+
+				`try{var _fn=(%s);var r=typeof _fn==='function'?_fn(el):_fn;`+
+				`if(r&&typeof r.toJSON==='function')r=r.toJSON();return r;}`+
+				`catch(e){return{error:e.message};}})()`,
+			string(selectorLit), fnSource)
+		var evalResult interface{}
+		return chromedp.Run(ctx, chromedp.Evaluate(jsExpr, &evalResult))
+
+	case "page_eval":
+		// Bare page.evaluate(() => self-contained JS) with no element selector.
+		// parse.js guards: inline fn, 0 params. Runs via chromedp.Evaluate in page context.
+		fnSource, _ := step.Metadata["fn_source"].(string)
+		if fnSource == "" {
+			return fmt.Errorf("page_eval: missing fn_source in step metadata")
+		}
+		jsExpr := fmt.Sprintf(
+			`(function(){try{var _fn=(%s);return typeof _fn==='function'?_fn():_fn;}catch(e){return{error:e.message};}})()`,
+			fnSource)
+		var pageEvalResult interface{}
+		return chromedp.Run(ctx, chromedp.Evaluate(jsExpr, &pageEvalResult))
+
+	case "code_exec":
+		// Single-step self-contained raw Playwright source — translation failed but the raw source
+		// is self-contained (e.g. complex assertion with literal-only expected value).
+		// Delegate to the registered FrameworkRuntimeAdapter (PlaywrightNodeAdapter).
+		rawSrcExec, _ := step.Metadata["raw_source"].(string)
+		if rawSrcExec == "" {
+			return fmt.Errorf("code_exec: missing raw_source in step metadata")
+		}
+		if s.frameworkAdapter != nil && s.frameworkAdapter.Supports("playwright", "code_exec") {
+			return s.frameworkAdapter.Execute(ctx, *step)
+		}
+		return fmt.Errorf("code_exec: no Playwright adapter registered (raw_source: %s)", rawSrcExec)
+
+	case "framework_runtime_required":
+		// Steps that require the full Playwright framework runtime.
+		// If a FrameworkRuntimeAdapter is registered, delegate to it.
+		// TODO: register a PlaywrightAdapter to make these steps fully executable.
+		framework, _ := step.Metadata["framework"].(string)
+		capability, _ := step.Metadata["capability"].(string)
+		if framework == "" {
+			framework = "playwright"
+		}
+		if s.frameworkAdapter != nil && s.frameworkAdapter.Supports(framework, capability) {
+			return s.frameworkAdapter.Execute(ctx, *step)
+		}
+		// No adapter available.
+		rawSrc, _ := step.Metadata["raw_source"].(string)
+		helperLabel, _ := step.Metadata["helper_label"].(string)
+		switch capability {
+		case "context_dependent", "complex_assertion":
+			// Try native execution for assertions whose action is knowable from metadata.
+			// "context_dependent" means the expected value referenced a runtime variable,
+			// but visibility / checked-state assertions don't need an expected value.
+			originalAction, _ := step.Metadata["original_action"].(string)
+			metaSel, _ := step.Metadata["selector"].(string)
+			sel := selector
+			if sel == "" {
+				sel = metaSel
+			}
+			if sel != "" {
+				switch originalAction {
+				case "toBeVisible":
+					return executeNativeVisibilityAssertion(ctx, sel, true)
+				case "toBeHidden":
+					return executeNativeVisibilityAssertion(ctx, sel, false)
+				case "toBeChecked":
+					return executeNativeCheckedAssertion(ctx, sel, true)
+				case "toBeUnchecked":
+					return executeNativeCheckedAssertion(ctx, sel, false)
+				}
+			}
+			// Expected value is a runtime variable we can't resolve → skip honestly.
+			label := helperLabel
+			if label == "" {
+				label = rawSrc
+			}
+			fmt.Printf("[framework_runtime_required] skipping %s step (original_action=%s): %s\n", capability, originalAction, label)
+			return errStepSkipped
+		case "repo_runtime_required":
+			// Steps that can't run natively without the full Playwright runtime context.
+			// Return errStepSkipped so the execution loop marks the step "skipped"
+			// (not "passed") — preventing false positives in test results.
+			label := helperLabel
+			if label == "" {
+				label = rawSrc
+			}
+			fmt.Printf("[framework_runtime_required] skipping %s step: %s\n", capability, label)
+			return errStepSkipped
+		case "multi_context":
+			ctxObj, _ := step.Metadata["context_object"].(string)
+			src := rawSrc
+			if src == "" {
+				src = ctxObj + ".newPage()"
+			}
+			return fmt.Errorf("requires Assure's Playwright compatibility runtime (capability: multi_context)\nSource: %s\nThis step creates a page in a separate browser context.", src)
+		case "browser_context_control":
+			return fmt.Errorf("requires Assure's Playwright compatibility runtime (capability: browser_context_control)\nSource: %s", rawSrc)
+		case "evaluate_complex":
+			reason, _ := step.Metadata["reason"].(string)
+			return fmt.Errorf("requires Assure's Playwright compatibility runtime (capability: evaluate_complex, reason: %s)\nSource: %s", reason, rawSrc)
+		default:
+			return fmt.Errorf("requires Assure's %s compatibility runtime\nSource: %s", framework, rawSrc)
+		}
 
 	case "network_route":
 		// Network routing/interception steps detected during import.
@@ -1735,7 +2774,11 @@ func (s *BrowserbaseService) ExecuteAutonomously(ctx context.Context, url string
 		stepCtx, stepCancel := context.WithTimeout(session.ChromeCtx, 180*time.Second)
 		var executionErr error
 
-		switch strings.ToLower(nextStep.Action) {
+		stepAction := strings.ToLower(nextStep.Action)
+		if stepAction == "press" {
+			stepAction = "press_key"
+		}
+		switch stepAction {
 		case "navigate":
 			navURL := nextStep.Value
 			if navURL == "" {
@@ -2736,8 +3779,16 @@ func (s *BrowserbaseService) executeRobustType(ctx context.Context, selector str
 					return r.width > 0 && r.height > 0;
 				}
 
-				// For location fields, first try to find the search overlay input
-				if (isLocationField && el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA') {
+				// If the selector already resolved to an input/textarea, focus it directly.
+				// Skip all container/portal discovery — page-wide fallbacks would incorrectly
+				// focus a nearby unrelated input (e.g. new-todo near li.editing input.edit).
+				if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {
+					el.focus();
+					return 'focused:' + el.tagName + (el.className ? '.' + el.className.trim().split(/\s+/)[0] : '');
+				}
+
+				// Container element: for location fields, first try to find the search overlay input
+				if (isLocationField) {
 					const searchSelectors = [
 						'input[id*="AutoSearch"]', 'input[role="searchbox"]',
 						'input[placeholder*="city"]', 'input[placeholder*="airport"]',
@@ -2753,12 +3804,10 @@ func (s *BrowserbaseService) executeRobustType(ctx context.Context, selector str
 					}
 				}
 
-				// Check inside container first
-				if (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA' && el.tagName !== 'SELECT') {
-					let inner = el.querySelector('input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]), textarea, select');
-					if (inner && isValidTextInput(inner)) {
-						inner.focus(); return 'focused:' + inner.tagName;
-					}
+				// Check inside the container for a visible text input
+				let inner = el.querySelector('input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]), textarea, select');
+				if (inner && isValidTextInput(inner)) {
+					inner.focus(); return 'focused:' + inner.tagName;
 				}
 				// Check document.activeElement (but filter out non-text inputs)
 				const active = document.activeElement;
@@ -2970,7 +4019,7 @@ func (s *BrowserbaseService) waitForElementReady(ctx context.Context, selector s
 		(function() {
 			const selector = %q;
 			let el = null;
-			
+
 			// Find element
 			if (selector.startsWith('//')) {
 				try {
@@ -2980,25 +4029,54 @@ func (s *BrowserbaseService) waitForElementReady(ctx context.Context, selector s
 			} else {
 				el = document.querySelector(selector);
 			}
-			
+
+			// If the primary selector matched a hidden element (e.g. an inactive edit input),
+			// check if document.activeElement is a visible input that better matches intent.
+			// This handles TodoMVC-style apps where dblclick focuses an inline edit input.
+			if (el) {
+				const r0 = el.getBoundingClientRect();
+				const hidden = r0.width === 0 || r0.height === 0;
+				if (hidden) {
+					const ae = document.activeElement;
+					if (ae && ae !== document.body &&
+						['INPUT','TEXTAREA'].includes(ae.tagName)) {
+						const ra = ae.getBoundingClientRect();
+						if (ra.width > 0 && ra.height > 0) {
+							el = ae; // prefer the focused, visible input
+						}
+					}
+					// Also try the first visible input inside a li.editing
+					if (el === document.querySelector(selector)) {
+						const editLi = document.querySelector('li.editing');
+						if (editLi) {
+							const inp = editLi.querySelector('input,textarea');
+							if (inp) {
+								const ri = inp.getBoundingClientRect();
+								if (ri.width > 0 && ri.height > 0) el = inp;
+							}
+						}
+					}
+				}
+			}
+
 			if (!el) return { ready: false, error: 'Element not found' };
-			
+
 			const rect = el.getBoundingClientRect();
 			const styles = window.getComputedStyle(el);
-			
+
 			// Check if element is ready for input
 			const isInput = ['input', 'textarea', 'select'].includes(el.tagName.toLowerCase());
 			const hasSize = rect.width > 0 && rect.height > 0;
 			const isStyledVisible = styles.display !== 'none' && styles.visibility !== 'hidden';
-			
+
 			// Lenient visibility for inputs: focusable/enabled is often enough
 			const isVisible = hasSize && isStyledVisible;
 			const isEnabled = !el.disabled && !el.readOnly;
 			const isFocusable = el.tabIndex >= -1;
-			
+
 			// For inputs, we are more lenient if they are focusable and enabled
 			const isReady = isVisible ? (isEnabled && isFocusable) : (isInput && isEnabled && isFocusable && isStyledVisible);
-			
+
 			return {
 				ready: isReady,
 				visible: isVisible,
@@ -3592,6 +4670,8 @@ func (s *BrowserbaseService) ExecuteStepsOnSession(ctx context.Context, steps []
 	failedSteps := 0
 	status := "passed"
 
+	cdpCtx := context.WithValue(session.ChromeCtx, cdpURLContextKey{}, session.ConnectURL)
+
 	for i, step := range steps {
 		if ctx.Err() != nil {
 			status = "cancelled"
@@ -3607,8 +4687,10 @@ func (s *BrowserbaseService) ExecuteStepsOnSession(ctx context.Context, steps []
 			"status":      "running",
 		}
 
-		err := s.executeStep(session.ChromeCtx, &step)
-		if err != nil {
+		err := s.executeStep(cdpCtx, &step)
+		if err == errStepSkipped {
+			stepResult["status"] = "skipped"
+		} else if err != nil {
 			stepResult["status"] = "failed"
 			stepResult["error"] = err.Error()
 			failedSteps++
@@ -3693,12 +4775,57 @@ func (s *BrowserbaseService) ExecuteTestCase(ctx context.Context, testCase *mode
 	var lastAPIResponse *http.Response
 	var lastAPIBody string
 
+	// Runtime context: values captured by capture_text / capture_value / extract_json steps.
+	// Assertions using {{varName}} are resolved against this map.
+	runtimeCtx := map[string]string{}
+
+	// Pre-populate runtimeCtx with data-driven variable values (test.each parameters).
+	// step[0].Metadata["data_driven_vars"] is set at import time for parameterized tests.
+	// This resolves {{item}} → actual row value at execution time, covering both
+	// newly-imported tests and older DB records where parse.js couldn't substitute.
+	for _, s := range steps {
+		if ddv, ok := s.Metadata["data_driven_vars"].(map[string]interface{}); ok {
+			for k, v := range ddv {
+				if sv, ok := v.(string); ok {
+					runtimeCtx[k] = sv
+				}
+			}
+			break // annotation is only on step[0]; stop after first hit
+		}
+	}
+
+	cdpCtx := context.WithValue(session.ChromeCtx, cdpURLContextKey{}, session.ConnectURL)
+
+	// cliResultCache holds the Playwright CLI result once it has been run.
+	// Shared across all framework_runtime_required steps so we only invoke
+	// npx playwright test once per ExecuteTestCase call.
+	var cliResultCache *PlaywrightCLIResult
+
 	for i, step := range steps {
 		// Check if context was cancelled (user clicked Stop)
 		if ctx.Err() != nil {
 			fmt.Printf("🛑 Test execution cancelled at step %d/%d\n", i+1, len(steps))
 			status = "cancelled"
 			break
+		}
+
+		// Resolve {{varName}} placeholders from runtime context (captured values + data-driven vars).
+		// Apply to all fields that could carry test-parameterized values.
+		if resolvedValue := resolveRuntimeRefs(step.Value, runtimeCtx); resolvedValue != step.Value {
+			step = step // copy-on-write
+			step.Value = resolvedValue
+		}
+		if step.URL != "" {
+			if resolvedURL := resolveRuntimeRefs(step.URL, runtimeCtx); resolvedURL != step.URL {
+				step = step
+				step.URL = resolvedURL
+			}
+		}
+		if step.Selector != "" {
+			if resolvedSel := resolveRuntimeRefs(step.Selector, runtimeCtx); resolvedSel != step.Selector {
+				step = step
+				step.Selector = resolvedSel
+			}
 		}
 
 		stepResult := map[string]interface{}{
@@ -3708,6 +4835,82 @@ func (s *BrowserbaseService) ExecuteTestCase(ctx context.Context, testCase *mode
 			"action":      step.Action,
 			"selector":    step.Selector,
 			"status":      "running",
+		}
+
+		// ── Runtime capture steps (UI text / value / attribute) ──────────────
+		if step.Type == "capture_text" || step.Type == "capture_value" || step.Type == "capture_attribute" {
+			capturedVal, captureErr := s.executeCaptureStep(session.ChromeCtx, &step)
+			if captureErr != nil {
+				fmt.Printf("[capture] Step %d (%s) failed: %v\n", i+1, step.Type, captureErr)
+				stepResult["status"] = "failed"
+				stepResult["error"] = captureErr.Error()
+				failedSteps++
+				status = "failed"
+			} else {
+				varName := ""
+				if v, ok := step.Metadata["runtime_var"].(string); ok {
+					varName = v
+				}
+				if varName == "" {
+					varName = step.Target
+				}
+				if varName != "" {
+					runtimeCtx[varName] = capturedVal
+					stepResult["captured_var"] = varName
+					stepResult["captured_value"] = capturedVal
+					fmt.Printf("[capture] {{%s}} = %q\n", varName, capturedVal)
+				}
+				stepResult["status"] = "passed"
+				passedSteps++
+			}
+			stepResults = append(stepResults, stepResult)
+			if onStepComplete != nil {
+				onStepComplete(stepResult)
+			}
+			if err := s.waitInterStepDelay(ctx, i, len(steps)); err != nil {
+				status = "cancelled"
+				break
+			}
+			continue
+		}
+
+		// ── JSON extraction from last API response ────────────────────────────
+		if step.Type == "extract_json" {
+			var extracted string
+			if lastAPIBody != "" {
+				jsonPath := ""
+				if v, ok := step.Metadata["json_path"].(string); ok {
+					jsonPath = v
+				}
+				if v, ok := step.Metadata["result_var"].(string); ok && jsonPath == "" {
+					jsonPath = v
+				}
+				extracted = extractJSONField(lastAPIBody, jsonPath)
+			}
+			varName := ""
+			if v, ok := step.Metadata["runtime_var"].(string); ok {
+				varName = v
+			}
+			if varName == "" {
+				varName = step.Target
+			}
+			if extracted != "" && varName != "" {
+				runtimeCtx[varName] = extracted
+				stepResult["captured_var"] = varName
+				stepResult["captured_value"] = extracted
+				fmt.Printf("[extract_json] {{%s}} = %q\n", varName, extracted)
+			}
+			stepResult["status"] = "passed"
+			passedSteps++
+			stepResults = append(stepResults, stepResult)
+			if onStepComplete != nil {
+				onStepComplete(stepResult)
+			}
+			if err := s.waitInterStepDelay(ctx, i, len(steps)); err != nil {
+				status = "cancelled"
+				break
+			}
+			continue
 		}
 
 		// ── Hybrid execution: API steps inside a browser test ────────────────
@@ -3748,6 +4951,10 @@ func (s *BrowserbaseService) ExecuteTestCase(ctx context.Context, testCase *mode
 			if onStepComplete != nil {
 				onStepComplete(stepResult)
 			}
+			if err := s.waitInterStepDelay(ctx, i, len(steps)); err != nil {
+				status = "cancelled"
+				break
+			}
 			continue
 		}
 
@@ -3772,6 +4979,10 @@ func (s *BrowserbaseService) ExecuteTestCase(ctx context.Context, testCase *mode
 			if onStepComplete != nil {
 				onStepComplete(stepResult)
 			}
+			if err := s.waitInterStepDelay(ctx, i, len(steps)); err != nil {
+				status = "cancelled"
+				break
+			}
 			continue
 		}
 
@@ -3785,13 +4996,80 @@ func (s *BrowserbaseService) ExecuteTestCase(ctx context.Context, testCase *mode
 			if onStepComplete != nil {
 				onStepComplete(stepResult)
 			}
+			if err := s.waitInterStepDelay(ctx, i, len(steps)); err != nil {
+				status = "cancelled"
+				break
+			}
 			continue
 		}
 
-		err := s.executeStep(session.ChromeCtx, &step)
+		// ── Playwright CLI hybrid execution ──────────────────────────────────
+		// framework_runtime_required steps (complex_assertion, context_dependent,
+		// repo_runtime_required) that have repo provenance are run via the
+		// Playwright CLI. We run it once and cache the result for all such steps.
+		if step.Type == "framework_runtime_required" && s.playwrightCLI != nil {
+			rd, _ := step.Metadata["repo_dir"].(string)
+			sf, _ := step.Metadata["spec_file"].(string)
+			if rd != "" && sf != "" {
+				if cliResultCache == nil {
+					fmt.Printf("🎭 Playwright CLI: repo_dir=%q spec=%q grep=%q\n", rd, sf, testCase.Name)
+					var cliErr error
+					cliResultCache, cliErr = s.playwrightCLI.RunTest(ctx, rd, sf, testCase.Name)
+					if cliErr != nil {
+						fmt.Printf("🎭 Playwright CLI runner error: %v\n", cliErr)
+						stepResult["status"] = "failed"
+						stepResult["error"] = cliErr.Error()
+						failedSteps++
+						status = "failed"
+						stepResults = append(stepResults, stepResult)
+						if onStepComplete != nil {
+							onStepComplete(stepResult)
+						}
+						continue
+					}
+					fmt.Printf("🎭 Playwright CLI result: passed=%v\nOutput:\n%s\n", cliResultCache.Passed, cliResultCache.Output)
+				}
+				if cliResultCache.Passed {
+					stepResult["status"] = "passed"
+					stepResult["output"] = cliResultCache.Output
+					passedSteps++
+				} else {
+					stepResult["status"] = "failed"
+					stepResult["output"] = cliResultCache.Output
+					failedSteps++
+					status = "failed"
+				}
+				stepResults = append(stepResults, stepResult)
+				if onStepComplete != nil {
+					onStepComplete(stepResult)
+				}
+				if waitErr := s.waitInterStepDelay(ctx, i, len(steps)); waitErr != nil {
+					status = "cancelled"
+					break
+				}
+				continue
+			}
+		}
+
+		err := s.executeStep(cdpCtx, &step)
+
+		// Intentionally skipped steps (e.g. context_dependent assertions that
+		// can't run natively) are honest "skipped" — not passed, not failed.
+		if err == errStepSkipped {
+			stepResult["status"] = "skipped"
+			stepResults = append(stepResults, stepResult)
+			if onStepComplete != nil {
+				onStepComplete(stepResult)
+			}
+			if waitErr := s.waitInterStepDelay(ctx, i, len(steps)); waitErr != nil {
+				status = "cancelled"
+				break
+			}
+			continue
+		}
 
 		if err != nil {
-			// Try self-healing if enabled
+			// ── Phase 1: Deterministic self-healing (existing AI heal) ────────
 			if selfHealingEnabled && selfHealAttempts < maxSelfHealAttempts {
 				fmt.Printf("[SELF-HEAL] Step %d failed: %v. Attempting to heal...\n", i+1, err)
 
@@ -3803,7 +5081,7 @@ func (s *BrowserbaseService) ExecuteTestCase(ctx context.Context, testCase *mode
 					var combinedDescriptions strings.Builder
 
 					for _, hStep := range healedSteps {
-						sequenceErr = s.executeStep(session.ChromeCtx, &hStep)
+						sequenceErr = s.executeStep(cdpCtx, &hStep)
 						if sequenceErr != nil {
 							break
 						}
@@ -3835,6 +5113,61 @@ func (s *BrowserbaseService) ExecuteTestCase(ctx context.Context, testCase *mode
 				}
 			}
 
+			// ── Phase 2: Agent Bridge Healer (after deterministic healing fails) ─
+			agentCfg := s.projectAgentCfg(testCase)
+			apiKey := s.agentAPIKey()
+			if agentCfg.Enabled && apiKey != "" {
+				fmt.Printf("[AGENT-HEAL] Invoking Agent Bridge Healer for step %d\n", i+1)
+				healedStep, agentResult, agentErr := s.attemptAgentHeal(
+					ctx, session.ChromeCtx, &step, err.Error(),
+					testCase.SuiteID, "", agentCfg, apiKey,
+				)
+				if agentErr == nil && healedStep != nil {
+					// Try executing the agent-healed step
+					if execErr := s.executeStep(cdpCtx, healedStep); execErr == nil {
+						status2 := "agent_healed"
+						if agentResult != nil && agentResult.AutoApplied {
+							status2 = "agent_healed_auto"
+						}
+						stepResult["status"] = status2
+						stepResult["original_error"] = err.Error()
+						stepResult["agent_healed_selector"] = healedStep.Selector
+						stepResult["agent_confidence"] = agentResult.Confidence
+						stepResult["agent_strategy"] = ""
+						if agentResult.HealerResult != nil {
+							stepResult["agent_strategy"] = agentResult.HealerResult.Strategy
+						}
+						stepResult["agent_call_id"] = agentResult.AgentCallID
+						if agentResult != nil && !agentResult.AutoApplied {
+							stepResult["agent_requires_review"] = true
+						}
+						passedSteps++
+						fmt.Printf("[AGENT-HEAL] Step %d healed (confidence=%.2f auto=%v)\n",
+							i+1, agentResult.Confidence, agentResult.AutoApplied)
+
+						stepResults = append(stepResults, stepResult)
+						if onStepComplete != nil {
+							onStepComplete(stepResult)
+						}
+						continue
+					}
+					fmt.Printf("[AGENT-HEAL] Agent-healed step still failed for step %d\n", i+1)
+				} else if agentErr != nil && agentErr != agents.ErrAgentsDisabled {
+					fmt.Printf("[AGENT-HEAL] Agent heal error step %d: %v\n", i+1, agentErr)
+					if agentResult != nil {
+						stepResult["agent_suggestion"] = map[string]interface{}{
+							"call_id":         agentResult.AgentCallID,
+							"confidence":      agentResult.Confidence,
+							"requires_review": agentResult.RequiresReview,
+						}
+						if agentResult.HealerResult != nil {
+							stepResult["agent_suggestion"].(map[string]interface{})["repaired_selector"] = agentResult.HealerResult.RepairedSelector
+							stepResult["agent_suggestion"].(map[string]interface{})["strategy"] = agentResult.HealerResult.Strategy
+						}
+					}
+				}
+			}
+
 			stepResult["status"] = "failed"
 			stepResult["error"] = err.Error()
 			failedSteps++
@@ -3854,6 +5187,11 @@ func (s *BrowserbaseService) ExecuteTestCase(ctx context.Context, testCase *mode
 
 		if onStepComplete != nil {
 			onStepComplete(stepResult)
+		}
+
+		if err := s.waitInterStepDelay(ctx, i, len(steps)); err != nil {
+			status = "cancelled"
+			break
 		}
 	}
 

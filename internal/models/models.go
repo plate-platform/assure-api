@@ -4,32 +4,52 @@ import "time"
 
 // TestProject represents a test automation project
 type TestProject struct {
-	ID          string     `json:"id,omitempty"`
-	Name        string     `json:"name"`
-	Description string     `json:"description,omitempty"`
-	BaseURL     string     `json:"base_url"`
-	Framework   string     `json:"framework,omitempty"` // playwright, cypress, selenium
-	Language    string     `json:"language,omitempty"`  // typescript, javascript, python
-	Status      string     `json:"status,omitempty"`    // active, archived
-	CreatedAt   *time.Time `json:"created_at,omitempty"`
-	UpdatedAt   *time.Time `json:"updated_at,omitempty"`
-	SuiteCount  int        `json:"suite_count"`
-	PassedRuns  int        `json:"passed_runs"`
-	FailedRuns  int        `json:"failed_runs"`
+	ID            string     `json:"id,omitempty"`
+	Name          string     `json:"name"`
+	Description   string     `json:"description,omitempty"`
+	BaseURL       string     `json:"base_url"`
+	Framework     string     `json:"framework,omitempty"`     // playwright, cypress, selenium
+	Language      string     `json:"language,omitempty"`      // typescript, javascript, python
+	Status        string     `json:"status,omitempty"`        // active, archived
+	RepositoryURL string     `json:"repository_url,omitempty"` // original GitHub repo URL
+	CreatedAt     *time.Time `json:"created_at,omitempty"`
+	UpdatedAt     *time.Time `json:"updated_at,omitempty"`
+	SuiteCount    int        `json:"suite_count"`
+	PassedRuns    int        `json:"passed_runs"`
+	FailedRuns    int        `json:"failed_runs"`
+}
+
+// Workspace tracks a persisted clone of a GitHub repo for a test project.
+// WorkDir is resolved at runtime from config.Server.WorkspaceRoot; it is not
+// stored in the database because it is environment-specific.
+type Workspace struct {
+	ID           string     `json:"id,omitempty"`
+	ProjectID    string     `json:"project_id"`
+	RepoURL      string     `json:"repo_url"`
+	Branch       string     `json:"branch,omitempty"`
+	CommitSHA    string     `json:"commit_sha,omitempty"`
+	WorkDir      string     `json:"work_dir,omitempty"` // runtime-only, not persisted
+	Status       string     `json:"status"`             // ready | stale | error
+	LastSyncedAt *time.Time `json:"last_synced_at,omitempty"`
+	LastOpenedAt *time.Time `json:"last_opened_at,omitempty"`
+	DirtyState   bool       `json:"dirty_state"`
+	CreatedAt    *time.Time `json:"created_at,omitempty"`
+	UpdatedAt    *time.Time `json:"updated_at,omitempty"`
 }
 
 // TestSuite represents a collection of test cases within a project
 type TestSuite struct {
-	ID          string       `json:"id,omitempty"`
-	ProjectID   string       `json:"project_id"`
-	Name        string       `json:"name"`
-	Description string       `json:"description,omitempty"`
-	Status      string       `json:"status,omitempty"` // draft, active, archived
-	CreatedAt   *time.Time   `json:"created_at,omitempty"`
-	UpdatedAt   *time.Time   `json:"updated_at,omitempty"`
-	Project     *TestProject `json:"project,omitempty"`
-	TestCases   []TestCase   `json:"test_cases,omitempty"`
-	TestCount   int          `json:"test_count"`
+	ID           string       `json:"id,omitempty"`
+	ProjectID    string       `json:"project_id"`
+	Name         string       `json:"name"`
+	Description  string       `json:"description,omitempty"`
+	Status       string       `json:"status,omitempty"`        // draft, active, archived
+	ImportStatus string       `json:"import_status,omitempty"` // complete, partial, needs_review (computed)
+	CreatedAt    *time.Time   `json:"created_at,omitempty"`
+	UpdatedAt    *time.Time   `json:"updated_at,omitempty"`
+	Project      *TestProject `json:"project,omitempty"`
+	TestCases    []TestCase   `json:"test_cases,omitempty"`
+	TestCount    int          `json:"test_count"`
 }
 
 // TestCase represents an individual test case within a suite
@@ -384,15 +404,17 @@ type FrameworkConstruct struct {
 type ReplayabilityDetail struct {
 	TestName  string `json:"test_name"`
 	SuiteName string `json:"suite_name"`
-	Status    string `json:"status"` // replayable, needs_config, partial
-	Reason    string `json:"reason,omitempty"`
+	// Status is one of: replayable, skipped_advanced, needs_config, unsupported
+	Status string `json:"status"`
+	Reason string `json:"reason,omitempty"`
 }
 
 // ReplayabilityStatus is a high-level summary of how many tests can run as-is.
 type ReplayabilityStatus struct {
 	FullyReplayable int                   `json:"fully_replayable"`
+	SkippedAdvanced int                   `json:"skipped_advanced"` // replayable but some advanced checks are skipped
 	NeedsConfig     int                   `json:"needs_config"`
-	PartialImport   int                   `json:"partial_import"`
+	Unsupported     int                   `json:"unsupported"` // formerly partial_import
 	Total           int                   `json:"total"`
 	Details         []ReplayabilityDetail `json:"details,omitempty"`
 }
@@ -405,10 +427,12 @@ type ReplayabilitySuiteRef struct {
 
 // ReplayabilityTestRef carries minimal test info for replayability analysis.
 type ReplayabilityTestRef struct {
-	Name          string
-	StepCount     int
-	UsedVars      []string
-	HasUnresolved bool
+	Name            string
+	StepCount       int
+	UsedVars        []string
+	HasUnresolved   bool
+	HasNetworkSteps bool // has network_route steps (skipped at runtime but test still runs)
+	Classification  string
 }
 
 // AuthGuidance provides context-aware instructions for configuring a secret.
@@ -450,4 +474,44 @@ type UnresolvedExpr struct {
 	SourceFile   string `json:"source_file,omitempty"`   // File where the expression was found
 	Severity     string `json:"severity,omitempty"`      // blocking, execution-risk, assertion-risk, low-impact
 	SuggestedFix string `json:"suggested_fix,omitempty"` // Auto-fix suggestion
+}
+
+// ─── Agent Bridge Models ───────────────────────────────────────
+
+// AgentSuggestionStatus is the lifecycle state of an agent suggestion.
+type AgentSuggestionStatus string
+
+const (
+	AgentSuggestionPending     AgentSuggestionStatus = "pending"
+	AgentSuggestionAccepted    AgentSuggestionStatus = "accepted"
+	AgentSuggestionRejected    AgentSuggestionStatus = "rejected"
+	AgentSuggestionAutoApplied AgentSuggestionStatus = "auto_applied"
+)
+
+// AgentSuggestion is the persistent record for every agent output.
+// Stored in the agent_suggestions table.
+type AgentSuggestion struct {
+	ID         string                 `json:"id,omitempty"`
+	ProjectID  string                 `json:"project_id"`
+	TestCaseID string                 `json:"test_case_id,omitempty"`
+	RunID      string                 `json:"run_id,omitempty"`
+	StepIndex  int                    `json:"step_index"`
+	Trigger    string                 `json:"trigger"`
+	AgentType  string                 `json:"agent_type"`
+	Confidence float64                `json:"confidence"`
+	Status     AgentSuggestionStatus  `json:"status"`
+	Payload    map[string]interface{} `json:"payload"` // full AgentBridgeResult as JSONB
+	AcceptedBy string                 `json:"accepted_by,omitempty"`
+	CreatedAt  *time.Time             `json:"created_at,omitempty"`
+	ResolvedAt *time.Time             `json:"resolved_at,omitempty"`
+}
+
+// ProjectAgentConfig holds per-project Playwright agent settings.
+// Stored as JSONB in the projects table under the agent_config column.
+type ProjectAgentConfig struct {
+	Enabled           bool    `json:"playwright_agents_enabled"`
+	AutoHealThreshold float64 `json:"auto_heal_threshold"`
+	ReviewThreshold   float64 `json:"review_threshold"`
+	AgentEndpoint     string  `json:"agent_endpoint,omitempty"`
+	AgentModel        string  `json:"agent_model,omitempty"`
 }

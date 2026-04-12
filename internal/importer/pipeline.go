@@ -1,6 +1,7 @@
 package importer
 
 import (
+	"context"
 	"fmt"
 	"time"
 )
@@ -26,11 +27,22 @@ import (
 //   - Versioned pipeline output for audit and reproducibility
 
 // RunImportPipeline runs the complete import pipeline on a cloned repository.
-func RunImportPipeline(config *ImportConfig) (*ImportResult, error) {
+func RunImportPipeline(ctx context.Context, config *ImportConfig) (*ImportResult, error) {
 	pipelineStart := time.Now()
 	var allWarnings []string
 	var allErrors []string
 	var stages []PipelineStageResult
+
+	checkCancelled := func() error {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("import cancelled: %w", err)
+		}
+		return nil
+	}
+
+	if err := checkCancelled(); err != nil {
+		return nil, err
+	}
 
 	// ── Stage 1: Repo Scanner ──────────────────────────────────
 	t1 := startStage("Stage 1: Scanning repository")
@@ -53,6 +65,10 @@ func RunImportPipeline(config *ImportConfig) (*ImportResult, error) {
 		index.BaseURL = config.BaseURLOverride
 	}
 
+	if err := checkCancelled(); err != nil {
+		return nil, err
+	}
+
 	// ── Stage 2: Dependency Resolver ───────────────────────────
 	t2 := startStage("Stage 2: Resolving dependencies")
 	graph, depWarnings := ResolveDependencies(index, config.RepoDir)
@@ -73,8 +89,17 @@ func RunImportPipeline(config *ImportConfig) (*ImportResult, error) {
 		stages = append(stages, t3.failed(fmt.Errorf("no files could be parsed")))
 		return nil, fmt.Errorf("no files could be parsed (AST and regex both failed)")
 	}
+	if err := checkCancelled(); err != nil {
+		return nil, err
+	}
 	stages = append(stages, t3.success(map[string]int{"files_parsed": len(cache.Files)}))
 	fmt.Printf("[pipeline]   → %d files parsed\n", len(cache.Files))
+
+	// ── Stage 3b: Standalone Helper Map ───────────────────────
+	t3b := startStage("Stage 3b: Building cross-file helper map")
+	standaloneHelpers := BuildStandaloneHelperMap(index, graph)
+	stages = append(stages, t3b.success(map[string]int{"functions": len(standaloneHelpers.Functions)}))
+	fmt.Printf("[pipeline]   → %d standalone helpers extracted from imported files\n", len(standaloneHelpers.Functions))
 
 	// ── Stage 4: Semantic Analyser ─────────────────────────────
 	t4 := startStage("Stage 4: Analysing semantics")
@@ -84,6 +109,9 @@ func RunImportPipeline(config *ImportConfig) (*ImportResult, error) {
 	if len(model.Suites) == 0 {
 		stages = append(stages, t4.failed(fmt.Errorf("no test suites found")))
 		return nil, fmt.Errorf("no test suites found after semantic analysis")
+	}
+	if err := checkCancelled(); err != nil {
+		return nil, err
 	}
 	stages = append(stages, t4.success(map[string]int{
 		"suites":           len(model.Suites),
@@ -106,12 +134,18 @@ func RunImportPipeline(config *ImportConfig) (*ImportResult, error) {
 		"fixture_mappings": len(fixtureMap.FixtureToClass),
 		"class_methods":    len(fixtureMap.ClassMethods),
 	}))
+	if err := checkCancelled(); err != nil {
+		return nil, err
+	}
 
 	// ── Stage 4c: Helper Resolver ──────────────────────────────
 	t4c := startStage("Stage 4c: Resolving helper methods")
-	model, helperWarnings := ResolveHelpers(model, fixtureMap)
+	model, helperWarnings := ResolveHelpers(model, fixtureMap, standaloneHelpers)
 	allWarnings = append(allWarnings, helperWarnings...)
 	stages = append(stages, t4c.success(map[string]int{"warnings": len(helperWarnings)}))
+	if err := checkCancelled(); err != nil {
+		return nil, err
+	}
 
 	// ── Stage 4d: AI Helper Expansion (graceful degradation) ───
 	t4d := startStage("Stage 4d: AI helper expansion")
@@ -122,10 +156,23 @@ func RunImportPipeline(config *ImportConfig) (*ImportResult, error) {
 	} else {
 		stages = append(stages, t4d.success(nil))
 	}
+	if err := checkCancelled(); err != nil {
+		return nil, err
+	}
+
+	// ── Stage 4e: Agent Bridge (graceful degradation) ──────────
+	t4e := startStage("Stage 4e: Agent Bridge suggestion pass")
+	agentSuggestions, agentWarnings := RunAgentBridgePass(ctx, model, index, config)
+	allWarnings = append(allWarnings, agentWarnings...)
+	stages = append(stages, t4e.success(map[string]int{"suggestions": len(agentSuggestions)}))
+	fmt.Printf("[pipeline]   → %d agent suggestions generated\n", len(agentSuggestions))
+	if err := checkCancelled(); err != nil {
+		return nil, err
+	}
 
 	// ── Stage 5: Workflow Builder ──────────────────────────────
 	t5 := startStage("Stage 5: Building workflows")
-	workflows, wfWarnings := BuildWorkflows(model, index)
+	workflows, wfWarnings := BuildWorkflows(model, index, cache, config.RepoDir)
 	allWarnings = append(allWarnings, wfWarnings...)
 
 	totalTests := 0
@@ -140,6 +187,9 @@ func RunImportPipeline(config *ImportConfig) (*ImportResult, error) {
 
 	if index.BaseURL == "" {
 		index.BaseURL = InferBaseURL(workflows)
+	}
+	if err := checkCancelled(); err != nil {
+		return nil, err
 	}
 
 	// ── Stage 6: Data & Variable Classifier ────────────────────
@@ -174,6 +224,9 @@ func RunImportPipeline(config *ImportConfig) (*ImportResult, error) {
 		fmt.Printf("[pipeline]   → auth detected: login=%v, token=%v, storageState=%v\n",
 			authResult.HasLoginFlow, authResult.HasTokenAuth, authResult.HasStorageState)
 	}
+	if err := checkCancelled(); err != nil {
+		return nil, err
+	}
 
 	// ── Stage 7: Execution Model Generator ─────────────────────
 	t7 := startStage("Stage 7: Generating execution model")
@@ -206,6 +259,7 @@ func RunImportPipeline(config *ImportConfig) (*ImportResult, error) {
 		RepoURL:       config.RepoURL,
 	}
 	result.AuthFlows = authResult
+	result.AgentSuggestions = agentSuggestions
 
 	fmt.Printf("[pipeline] Import complete: %d suites, %d tests, %d steps, %d warnings (v%s, %dms)\n",
 		result.Stats.Suites, result.Stats.TestCases, result.Stats.Steps, len(result.Warnings),

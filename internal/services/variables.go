@@ -514,29 +514,38 @@ func ClassifyImportVariables(input *ClassifyImportVariablesInput) *models.Classi
 }
 
 // isCommonAssertionPattern filters out unresolved expressions that are actually
-// well-known Playwright patterns (response.status(), response.ok(), etc.)
+// well-known Playwright patterns (locator chains, response accessors, etc.)
+// and should never be shown to the user as actionable "unresolved expressions".
 func isCommonAssertionPattern(expr string) bool {
-	commonPatterns := []string{
-		"resp.status(...)", "resp.ok(...)", "resp.json(...)",
-		"response.status(...)", "response.ok(...)", "response.json(...)",
-		"health.status(...)", "auth.status(...)",
-		"page.getByText(...)", "page.locator(...)", "page.getByTestId(...)",
-		"page.getByRole(...)", "page.getByLabel(...)", "page.getByPlaceholder(...)",
-	}
 	lower := strings.ToLower(expr)
-	for _, p := range commonPatterns {
-		if lower == strings.ToLower(p) {
-			return true
-		}
-	}
-	// Also filter resp_var.method(...) patterns
-	if strings.Contains(lower, ".status(...)") || strings.Contains(lower, ".ok(...)") ||
-		strings.Contains(lower, ".json(...)") || strings.Contains(lower, ".text(...)") {
-		return true
-	}
+
+	// page.* — any Playwright page method call
 	if strings.HasPrefix(lower, "page.") {
 		return true
 	}
+
+	// Playwright locator/query methods used on any variable (e.g. firstTodo.getByRole(...),
+	// todoItem.locator(...), secondTodo.nth(...)).  These appear when a locator stored in a
+	// variable is chained further — they are framework constructs, not missing config.
+	playwrightMethods := []string{
+		".getbyrole(...)", ".getbytext(...)", ".getbytestid(...)",
+		".getbylabel(...)", ".getbyplaceholder(...)", ".getbyalttext(...)",
+		".getbytitle(...)", ".locator(...)", ".nth(...)", ".first(...)",
+		".last(...)", ".filter(...)", ".and(...)", ".or(...)",
+	}
+	for _, m := range playwrightMethods {
+		if strings.Contains(lower, m) {
+			return true
+		}
+	}
+
+	// Response accessor patterns on any variable name
+	if strings.Contains(lower, ".status(...)") || strings.Contains(lower, ".ok(...)") ||
+		strings.Contains(lower, ".json(...)") || strings.Contains(lower, ".text(...)") ||
+		strings.Contains(lower, ".body(...)") || strings.Contains(lower, ".headers(...)") {
+		return true
+	}
+
 	return false
 }
 
@@ -819,17 +828,25 @@ func AnalyzeReplayability(
 
 			switch {
 			case test.StepCount == 0:
-				detail.Status = "partial"
-				detail.Reason = "No steps imported"
-				status.PartialImport++
+				detail.Status = "unsupported"
+				detail.Reason = "No steps could be imported"
+				status.Unsupported++
+			case test.Classification == "network_routing":
+				detail.Status = "unsupported"
+				detail.Reason = "Test relies on network interception (route/mock) which cannot be replayed in a browser session"
+				status.Unsupported++
 			case needsSecret:
 				detail.Status = "needs_config"
 				detail.Reason = "Requires authentication secrets"
 				status.NeedsConfig++
 			case test.HasUnresolved:
 				detail.Status = "needs_config"
-				detail.Reason = "Contains unresolved expressions"
+				detail.Reason = "Contains unresolved helper calls or missing fixtures"
 				status.NeedsConfig++
+			case test.HasNetworkSteps:
+				detail.Status = "skipped_advanced"
+				detail.Reason = "Network interception steps are skipped; all browser interactions run normally"
+				status.SkippedAdvanced++
 			default:
 				detail.Status = "replayable"
 				status.FullyReplayable++

@@ -107,6 +107,13 @@ func aiExpandStepList(steps []SemanticStep, testContext string, sourceIndex map[
 			continue
 		}
 
+		// unresolved_locator steps are locator variable references, not helper method calls.
+		// Skip AI expansion for them — they need a concrete selector fix, not AI inference.
+		if isLocatorRef, _ := step.Metadata["is_locator_ref"].(bool); isLocatorRef {
+			result = append(result, step)
+			continue
+		}
+
 		// Parse helper call: "objectName.methodName"
 		parts := strings.SplitN(step.Action, ".", 2)
 		if len(parts) != 2 {

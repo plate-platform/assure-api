@@ -43,12 +43,18 @@ func NewManager(cfg *config.Config) *Manager {
 		m.Recorder = NewRecorderService(m.Browserbase, m.AI, m.DB)
 	}
 
-	// Initialize API Runner service (no dependencies needed - uses plain HTTP)
-	m.APIRunner = NewAPIRunnerService()
+	// Initialize API runner service with configurable inter-step delay.
+	m.APIRunner = NewAPIRunnerService(cfg.Execution.InterRequestDelayMs)
 
 	// Wire API runner into Browserbase for hybrid test execution (API + UI steps).
 	if m.Browserbase != nil {
 		m.Browserbase.apiRunner = m.APIRunner
+	}
+
+	// Wire up Playwright CLI runner so tests with framework-runtime steps
+	// (complex assertions, helper calls) delegate to npx playwright test.
+	if m.Browserbase != nil {
+		m.Browserbase.SetPlaywrightCLIRunner(NewPlaywrightCLIRunner())
 	}
 
 	// Initialize Exporter service

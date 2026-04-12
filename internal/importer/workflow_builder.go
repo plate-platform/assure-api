@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/plate-platform/assure-api/internal/models"
+	"github.com/plate-platform/assure-api/internal/parser"
 )
 
 // ─── Stage 5: Workflow Builder ─────────────────────────────────
@@ -20,17 +21,23 @@ import (
 
 // BuildWorkflows converts the semantic model into concrete workflows
 // with fully resolved TestSteps ready for execution.
-func BuildWorkflows(model *SemanticModel, index *FileIndex) ([]Workflow, []string) {
+// repoDir is the absolute path to the Playwright project root — stored in
+// repo_runtime_required step metadata so the CLI runner knows where to run.
+func BuildWorkflows(model *SemanticModel, index *FileIndex, cache *ASTCache, repoDir string) ([]Workflow, []string) {
 	var warnings []string
 	var workflows []Workflow
 
 	baseURL := index.BaseURL
 
 	for _, suite := range model.Suites {
+		suiteURL := suite.BaseURL
+		if suiteURL == "" {
+			suiteURL = baseURL // fall back to the project-level base URL
+		}
 		wf := Workflow{
 			SuiteName:  suite.Name,
 			SourceFile: suite.SourceFile,
-			BaseURL:    suite.BaseURL,
+			BaseURL:    suiteURL,
 		}
 
 		for _, test := range suite.Tests {
@@ -38,6 +45,8 @@ func BuildWorkflows(model *SemanticModel, index *FileIndex) ([]Workflow, []strin
 				Name:       test.Name,
 				SourceFile: test.SourceFile,
 				SourceLine: test.SourceLine,
+				DataDriven: test.DataDriven,
+				RepoDir:    repoDir,
 			}
 
 			// Merge: globalBeforeEach → suiteBeforeEach → test steps → suiteAfterEach → globalAfterEach
@@ -48,14 +57,28 @@ func BuildWorkflows(model *SemanticModel, index *FileIndex) ([]Workflow, []strin
 			allSteps = append(allSteps, suite.AfterEach...)
 			allSteps = append(allSteps, model.GlobalAfterEach...)
 
-			// Collect unresolved helpers and compute confidence
+			// Collect unresolved helpers and base confidence
 			tw.UnresolvedHelpers = CollectUnresolvedHelpers(allSteps)
-			tw.Confidence = ComputeConfidence(allSteps)
+			baseConfidence := ComputeConfidence(allSteps)
 
 			// Collect all unresolved dependencies
 			for _, uh := range tw.UnresolvedHelpers {
+				depKind := "helper"
+				switch uh.Reason {
+				case "fixture_not_found":
+					depKind = "fixture"
+				case "no_steps":
+					lowerMethod := strings.ToLower(uh.MethodName)
+					if strings.Contains(lowerMethod, "retry") || strings.Contains(lowerMethod, "wrapper") || strings.Contains(lowerMethod, "assert") {
+						depKind = "wrapper_pattern"
+					}
+				}
+				lowerName := strings.ToLower(uh.ObjectName + "." + uh.MethodName)
+				if strings.Contains(lowerName, "auth") || strings.Contains(lowerName, "login") || strings.Contains(lowerName, "setup") {
+					depKind = "auth_setup"
+				}
 				tw.UnresolvedDeps = append(tw.UnresolvedDeps, UnresolvedDependency{
-					Kind:       "helper",
+					Kind:       depKind,
 					Name:       uh.ObjectName + "." + uh.MethodName + "()",
 					SourceFile: test.SourceFile,
 					Reason:     uh.Reason,
@@ -74,12 +97,26 @@ func BuildWorkflows(model *SemanticModel, index *FileIndex) ([]Workflow, []strin
 				// with a clear message instead of crashing.
 				if sem.NodeType == NodeHelperCall {
 					desc := sem.Description
-					if desc == "" {
+					isLocatorRef := false
+					if sem.Metadata != nil {
+						if v, ok := sem.Metadata["is_locator_ref"].(bool); ok {
+							isLocatorRef = v
+						}
+					}
+					stepType := "unresolved_helper"
+					importNote := "Helper method could not be resolved. The underlying page-object steps were not found during import."
+					if isLocatorRef {
+						stepType = "unresolved_locator"
+						importNote = "Locator variable reference could not be fully resolved. The locator may be defined via a class getter, constructor assignment, or a complex expression that the importer cannot statically trace."
+						if desc == "" {
+							desc = fmt.Sprintf("Unresolved locator: %s", sem.Action)
+						}
+					} else if desc == "" {
 						desc = fmt.Sprintf("Unresolved helper: %s()", sem.Action)
 					}
 					step := models.TestStep{
 						StepNumber:  i + 1,
-						Type:        "unresolved_helper",
+						Type:        stepType,
 						Action:      sem.Action,
 						Description: desc,
 						Target:      sem.Target,
@@ -88,7 +125,7 @@ func BuildWorkflows(model *SemanticModel, index *FileIndex) ([]Workflow, []strin
 						Metadata: map[string]interface{}{
 							"unresolved":  true,
 							"helper_call": sem.Action,
-							"import_note": "Helper method could not be resolved. The underlying page-object steps were not found during import.",
+							"import_note": importNote,
 						},
 					}
 					tw.Steps = append(tw.Steps, step)
@@ -120,13 +157,99 @@ func BuildWorkflows(model *SemanticModel, index *FileIndex) ([]Workflow, []strin
 					step.Metadata["ai_confidence"] = sem.AIConfidence
 				}
 
+				// Annotate repo_runtime_required steps with the provenance needed
+				// by PlaywrightCLIRunner: repo root + relative spec file path.
+				// At execution time, ExecuteTestCase reads these to run npx playwright test.
+				if sem.NodeType == NodeFrameworkRuntime {
+					if repoDir != "" {
+						step.Metadata["repo_dir"] = repoDir
+					}
+					// spec_file: relative path within repo, derived from provenance source file.
+					specFile := sem.Provenance.SourceFile
+					if specFile == "" {
+						specFile = test.SourceFile
+					}
+					step.Metadata["spec_file"] = specFile
+				}
+
 				// Rewrite testIdAttribute if custom
 				if index.TestIdAttribute != "" && index.TestIdAttribute != "data-testid" {
 					step.Selector = strings.ReplaceAll(step.Selector, "data-testid", index.TestIdAttribute)
 				}
 
+				// Resolve POM-style selectors (selectorType=="pom") using cross-file ClassFields.
+				// e.g. homePage.addToCart → the actual CSS/role selector from HomePage class.
+				if step.SelectorType == "pom" && cache != nil && len(cache.ClassFields) > 0 {
+					if resolved := resolvePOMSelector(step.Selector, cache.ClassFields); resolved != "" && resolved != step.Selector {
+						if step.Metadata == nil {
+							step.Metadata = make(map[string]interface{})
+						}
+						step.Metadata["pom_original_selector"] = step.Selector
+						step.Selector = resolved
+						step.SelectorType = "css"
+						step.Target = resolved
+					}
+				}
+
 				tw.Steps = append(tw.Steps, step)
 			}
+
+			// For data-driven tests: substitute any remaining {{varName}} placeholders in
+			// step values/descriptions that parse.js couldn't resolve at import time
+			// (e.g. when ctx.constants injection didn't propagate for a specific AST shape).
+			// Also store the injected values in step[0].Metadata["data_driven_vars"] so
+			// the runtime executor can pre-populate runtimeCtx and resolve them at execution.
+			if test.DataDriven != nil && len(test.DataDriven.Injected) > 0 {
+				for i := range tw.Steps {
+					for varName, varVal := range test.DataDriven.Injected {
+						placeholder := "{{" + varName + "}}"
+						if strings.Contains(tw.Steps[i].Value, placeholder) {
+							tw.Steps[i].Value = strings.ReplaceAll(tw.Steps[i].Value, placeholder, varVal)
+						}
+						if strings.Contains(tw.Steps[i].Description, placeholder) {
+							tw.Steps[i].Description = strings.ReplaceAll(tw.Steps[i].Description, placeholder, varVal)
+						}
+					}
+				}
+				// Annotate step[0] so the runtime can also resolve {{varName}} in any step
+				// that comes from an older import (DB already has {{item}} in Value).
+				if len(tw.Steps) > 0 {
+					if tw.Steps[0].Metadata == nil {
+						tw.Steps[0].Metadata = make(map[string]interface{})
+					}
+					ddv := make(map[string]interface{}, len(test.DataDriven.Injected))
+					for k, v := range test.DataDriven.Injected {
+						ddv[k] = v
+					}
+					tw.Steps[0].Metadata["data_driven_vars"] = ddv
+				}
+			}
+
+			// Validate runtime variable producer-consumer relationships.
+			// {{varName}} in assertion values must have a preceding capture/extract step.
+			tw.UnresolvedDeps = append(tw.UnresolvedDeps, validateRuntimeVarProducers(tw.Steps, test.SourceFile)...)
+
+			// Bridge: parser-level for...of warnings → per-test UnresolvedDeps.
+			// ctx.unresolvedExpressions in parse.js only reaches ClassifiedVariables (reporting);
+			// without this a test whose loop body was skipped could appear fully imported.
+			if astResult, ok := cache.Files[test.SourceFile]; ok {
+				for _, u := range astResult.UnresolvedExpressions {
+					if u.Context == "for-of-unresolved" {
+						tw.UnresolvedDeps = append(tw.UnresolvedDeps, UnresolvedDependency{
+							Kind:       "unresolved_loop_var",
+							Name:       u.Expression,
+							SourceFile: test.SourceFile,
+							Reason:     u.Reason,
+						})
+					}
+				}
+			}
+
+			// Safety net: neuter any fill/type step whose value is still an unresolved
+			// {{placeholder}} (e.g. from regex-fallback import or stale DB row).
+			var extraDeps []UnresolvedDependency
+			tw.Steps, extraDeps = neutralizeUnresolvedLoopSteps(tw.Steps, test)
+			tw.UnresolvedDeps = append(tw.UnresolvedDeps, extraDeps...)
 
 			// Auto-tag and classify
 			tw.Tags = autoTag(test.Name, suite.Name)
@@ -138,6 +261,23 @@ func BuildWorkflows(model *SemanticModel, index *FileIndex) ([]Workflow, []strin
 
 			// Extract structured route details from network routing steps
 			tw.RouteDetails = extractRouteDetails(tw.Steps, test.SourceFile)
+
+			// Capture unresolved env/config references from concrete steps.
+			tw.UnresolvedDeps = append(tw.UnresolvedDeps, detectStepVariableDeps(tw.Steps, test.SourceFile)...)
+
+			if len(tw.UnsupportedPatterns) > 0 {
+				for _, pat := range tw.UnsupportedPatterns {
+					tw.UnresolvedDeps = append(tw.UnresolvedDeps, UnresolvedDependency{
+						Kind:       "unsupported_pattern",
+						Name:       pat,
+						SourceFile: test.SourceFile,
+						Reason:     "wrapper/assertion pattern could not be fully expanded",
+					})
+				}
+			}
+
+			// Replayability-focused confidence adjustment.
+			tw.Confidence = adjustConfidenceForReplayability(baseConfidence, tw)
 
 			// Compute import state and handle empty tests
 			tw.ImportState = computeWorkflowImportState(tw)
@@ -224,13 +364,28 @@ func semanticToTestStep(sem SemanticStep, stepNum int, baseURL string, defaultHe
 			}
 		}
 	case NodeDataExtraction:
-		// Data extraction steps (response.json(), response.text(), etc.)
+		// Data extraction / runtime capture steps.
 		if step.Metadata == nil {
 			step.Metadata = make(map[string]interface{})
 		}
 		step.Metadata["extraction_type"] = sem.Action
 		if sem.ResultVar != "" {
 			step.Metadata["result_var"] = sem.ResultVar
+			// Also carry in Target so the executor can look up varName easily.
+			if step.Target == "" {
+				step.Target = sem.ResultVar
+			}
+		}
+		// Propagate capture-specific metadata from AST.
+		if sem.Metadata != nil {
+			for _, key := range []string{
+				"runtime_var", "capture_source", "capture_method",
+				"has_producer", "attribute_name", "json_path", "response_var",
+			} {
+				if v, ok := sem.Metadata[key]; ok {
+					step.Metadata[key] = v
+				}
+			}
 		}
 	case NodeNetworkRoute:
 		// Network routing / interception steps — carry forward rich metadata from AST
@@ -262,6 +417,16 @@ func semanticToTestStep(sem SemanticStep, stepNum int, baseURL string, defaultHe
 		case "context_dispose":
 			step.Metadata["execution_order"] = "teardown"
 		}
+	case NodeFrameworkRuntime:
+		// Framework runtime steps (multi_context, repo_runtime_required, etc.) — carry all
+		// metadata set by makePreservedHelperStep / the AST parser so the executor can
+		// dispatch on capability and find raw_source / helper_label / repo_dir.
+		if step.Metadata == nil {
+			step.Metadata = make(map[string]interface{})
+		}
+		for k, v := range sem.Metadata {
+			step.Metadata[k] = v
+		}
 	}
 
 	return step
@@ -276,6 +441,18 @@ func semanticTypeToStepType(nodeType SemanticNodeType, action string) string {
 	case NodeAssertion:
 		return "assert"
 	case NodeDataExtraction:
+		// Runtime capture steps keep their specific type so the executor can
+		// dispatch to the right captur/extract handler.
+		switch action {
+		case "textContent", "innerText":
+			return "capture_text"
+		case "inputValue":
+			return "capture_value"
+		case "getAttribute":
+			return "capture_attribute"
+		case "extract_json":
+			return "extract_json"
+		}
 		return "extract"
 	case NodeWait:
 		return "wait"
@@ -285,7 +462,13 @@ func semanticTypeToStepType(nodeType SemanticNodeType, action string) string {
 		return "helper_call"
 	case NodeNetworkRoute:
 		return "network_route"
+	case NodeFrameworkRuntime:
+		return "framework_runtime_required"
 	case NodeUIAction:
+		// Normalise press → press_key so the stored type matches the executor's handler.
+		if action == "press" {
+			return "press_key"
+		}
 		if action != "" {
 			return action
 		}
@@ -307,6 +490,8 @@ func classifyExecutionPhase(nodeType SemanticNodeType) string {
 		return "verification"
 	case NodeNetworkRoute:
 		return "network_setup"
+	case NodeFrameworkRuntime:
+		return "framework_runtime"
 	default:
 		return "browser"
 	}
@@ -404,14 +589,37 @@ func detectWorkflowPriority(name string, tags []string) string {
 // computeWorkflowImportState determines the replayability state of a test.
 func computeWorkflowImportState(tw TestWorkflow) ImportState {
 	usefulSteps := 0
+	hasConfigOrAuthGap := false
+	hasRuntimeVarNoProducer := false
+	hasRepoRuntime := false
 	for _, s := range tw.Steps {
-		if s.Type != "unresolved_helper" {
-			usefulSteps++
+		if s.Type == "unresolved_helper" {
+			continue // truly unresolvable — doesn't count as useful
+		}
+		usefulSteps++
+		if s.Type == "framework_runtime_required" {
+			if cap, _ := s.Metadata["capability"].(string); cap == "repo_runtime_required" {
+				hasRepoRuntime = true
+			}
+		}
+	}
+	for _, dep := range tw.UnresolvedDeps {
+		if dep.Kind == "env_var" || dep.Kind == "auth_setup" {
+			hasConfigOrAuthGap = true
+		}
+		if dep.Kind == "runtime_var" || dep.Kind == "unresolved_loop_var" {
+			hasRuntimeVarNoProducer = true
 		}
 	}
 
 	if usefulSteps == 0 {
 		return StateSourceLinkedOnly
+	}
+	if hasConfigOrAuthGap {
+		return StateNeedsConfig
+	}
+	if hasRuntimeVarNoProducer {
+		return StatePartialImport
 	}
 	if len(tw.UnsupportedPatterns) > 0 {
 		return StatePartialImport
@@ -419,10 +627,205 @@ func computeWorkflowImportState(tw TestWorkflow) ImportState {
 	if len(tw.UnresolvedHelpers) > 0 {
 		return StatePartialImport
 	}
+	// Tests with repo_runtime_required steps can run — just not natively.
+	// Return StateRepoRuntime rather than partial so they don't appear broken.
+	if hasRepoRuntime {
+		return StateRepoRuntime
+	}
 	if tw.Confidence >= 80 || tw.Confidence == 0 {
 		return StateFullyImported
 	}
 	return StatePartialImport
+}
+
+// validateRuntimeVarProducers scans assertion step values for {{varName}} placeholders
+// and checks that each has a producer step (capture_text, capture_value, capture_attribute,
+// extract_json) earlier in the steps list. Missing producers are returned as UnresolvedDependency
+// entries so the test can be flagged as partial rather than fully runnable.
+func validateRuntimeVarProducers(steps []models.TestStep, sourceFile string) []UnresolvedDependency {
+	availableVars := map[string]bool{}
+	seen := map[string]bool{}
+	var deps []UnresolvedDependency
+	rtVarRe := regexp.MustCompile(`\{\{([A-Za-z_][A-Za-z0-9_]*)\}\}`)
+
+	for _, step := range steps {
+		// Register any runtime variable produced by this step.
+		if rv, ok := step.Metadata["runtime_var"].(string); ok && rv != "" {
+			availableVars[rv] = true
+		}
+		if rv, ok := step.Metadata["result_var"].(string); ok && rv != "" {
+			availableVars[rv] = true
+		}
+		// Also treat the step Target as a produced var for capture steps.
+		if isCaptureStep(step.Type) && step.Target != "" {
+			availableVars[step.Target] = true
+		}
+
+		// Check assertion values for unresolved {{varName}} references.
+		if step.Value == "" {
+			continue
+		}
+		for _, m := range rtVarRe.FindAllStringSubmatch(step.Value, -1) {
+			varName := m[1]
+			key := "runtime_var:" + varName
+			if seen[key] || availableVars[varName] {
+				continue
+			}
+			seen[key] = true
+			deps = append(deps, UnresolvedDependency{
+				Kind:       "runtime_var",
+				Name:       varName,
+				SourceFile: sourceFile,
+				Reason:     "assertion references {{" + varName + "}} but no capture/extract producer step was found",
+			})
+		}
+	}
+	return deps
+}
+
+// neutralizeUnresolvedLoopSteps finds fill/type steps whose Value contains a
+// {{varName}} placeholder with no runtime producer and no DataDriven.Injected entry.
+// Narrows to value-bearing text-input actions only — the step types that would
+// literally type the placeholder string into the page.
+// Matching steps are changed to "unresolved_helper" so the executor skips them.
+func neutralizeUnresolvedLoopSteps(steps []models.TestStep, test SemanticTest) ([]models.TestStep, []UnresolvedDependency) {
+	rtVarRe := regexp.MustCompile(`\{\{([A-Za-z_][A-Za-z0-9_]*)\}\}`)
+
+	available := map[string]bool{}
+	for _, s := range steps {
+		if rv, ok := s.Metadata["runtime_var"].(string); ok && rv != "" {
+			available[rv] = true
+		}
+		if rv, ok := s.Metadata["result_var"].(string); ok && rv != "" {
+			available[rv] = true
+		}
+	}
+	injectedVars := map[string]bool{}
+	if test.DataDriven != nil {
+		for k := range test.DataDriven.Injected {
+			injectedVars[k] = true
+		}
+	}
+
+	textInputTypes := map[string]bool{"fill": true, "type": true}
+
+	var deps []UnresolvedDependency
+	for i, step := range steps {
+		if !textInputTypes[step.Type] || step.Value == "" {
+			continue
+		}
+		for _, m := range rtVarRe.FindAllStringSubmatch(step.Value, -1) {
+			varName := m[1]
+			if available[varName] || injectedVars[varName] {
+				continue
+			}
+			steps[i].Type = "unresolved_helper"
+			steps[i].Description = fmt.Sprintf(
+				"Skipped: loop variable {{%s}} has no resolved data source (re-import after fixing test-data export)", varName)
+			deps = append(deps, UnresolvedDependency{
+				Kind:       "unresolved_loop_var",
+				Name:       varName,
+				SourceFile: test.SourceFile,
+				Reason:     fmt.Sprintf("step value contains {{%s}} but no data source exists", varName),
+			})
+			break
+		}
+	}
+	return steps, deps
+}
+
+// isCaptureStep returns true for step types that produce a runtime variable.
+func isCaptureStep(stepType string) bool {
+	switch stepType {
+	case "capture_text", "capture_value", "capture_attribute", "extract_json":
+		return true
+	}
+	return false
+}
+
+// detectStepVariableDeps flags env/template references that still require
+// configuration before replay can succeed.
+func detectStepVariableDeps(steps []models.TestStep, sourceFile string) []UnresolvedDependency {
+	seen := map[string]bool{}
+	var deps []UnresolvedDependency
+	tplRe := regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
+	envRe := regexp.MustCompile(`process\.env\.([A-Za-z_][A-Za-z0-9_]*)`)
+
+	for _, step := range steps {
+		text := strings.Join([]string{step.URL, step.Value, step.Target, step.Description}, " ")
+		for _, m := range tplRe.FindAllStringSubmatch(text, -1) {
+			name := m[1]
+			key := "env:" + name
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			deps = append(deps, UnresolvedDependency{
+				Kind:       "env_var",
+				Name:       name,
+				SourceFile: sourceFile,
+				Reason:     "template variable requires runtime value",
+			})
+		}
+		for _, m := range envRe.FindAllStringSubmatch(text, -1) {
+			name := m[1]
+			key := "env:" + name
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			deps = append(deps, UnresolvedDependency{
+				Kind:       "env_var",
+				Name:       name,
+				SourceFile: sourceFile,
+				Reason:     "process.env reference requires configuration",
+			})
+		}
+	}
+
+	return deps
+}
+
+// adjustConfidenceForReplayability lowers confidence when import artifacts
+// suggest a test cannot be replayed as-is.
+func adjustConfidenceForReplayability(base int, tw TestWorkflow) int {
+	score := base
+
+	if len(tw.Steps) == 0 {
+		score -= 60
+	}
+
+	for _, dep := range tw.UnresolvedDeps {
+		switch dep.Kind {
+		case "fixture":
+			score -= 20
+		case "helper":
+			score -= 12
+		case "wrapper_pattern", "unsupported_pattern":
+			score -= 10
+		case "env_var":
+			score -= 8
+		case "auth_setup":
+			score -= 15
+		case "runtime_var":
+			// Missing producer for a runtime variable — assertion can't be fully verified.
+			score -= 10
+		default:
+			score -= 5
+		}
+	}
+
+	if len(tw.UnsupportedPatterns) > 0 {
+		score -= 8
+	}
+
+	if score < 0 {
+		score = 0
+	}
+	if score > 100 {
+		score = 100
+	}
+	return score
 }
 
 // classifyEmptyReason determines why a test ended up with no useful steps.
@@ -454,7 +857,6 @@ var networkRouteActions = map[string]string{
 	"remove_route_handler": "page.unroute()",
 	"wait_for_response":    "page.waitForResponse()",
 	"wait_for_request":     "page.waitForRequest()",
-	"new_context":          "browser.newContext()",
 	"context_dispose":      "context.dispose()",
 	"route_fulfill":        "route.fulfill()",
 	"route_abort":          "route.abort()",
@@ -463,24 +865,41 @@ var networkRouteActions = map[string]string{
 	"request_fetch":        "page.request.fetch()",
 }
 
+// frameworkRuntimeActions are step actions that require the full framework runtime adapter.
+// Kept separate from networkRouteActions to avoid conflating network interception
+// with multi-context / evaluate patterns.
+var frameworkRuntimeActions = map[string]string{
+	"new_page_in_context":   "context.newPage() [multi-context]",
+	"new_browser_context":   "browser.newContext() [browser context control]",
+	"evaluate_complex":      "locator.evaluate() [complex fn or XPath selector]",
+	"repo_runtime_required": "helper() [runs via Playwright CLI repo runtime]",
+}
+
 // classifyTestNature determines the classification and unsupported patterns of a test.
 func classifyTestNature(steps []models.TestStep, semanticSteps []SemanticStep) (TestClassification, []string) {
 	hasUI := false
 	hasAPI := false
 	hasNetwork := false
+	hasFrameworkRuntime := false
 	var unsupported []string
 	seen := make(map[string]bool)
 
 	for _, s := range steps {
 		switch s.Type {
-		case "navigate", "click", "fill", "check", "hover", "selectOption",
-			"dblclick", "press", "type", "focus", "clear", "screenshot":
+		case "navigate", "click", "fill", "check", "uncheck", "hover", "selectOption",
+			"dblclick", "press", "type", "focus", "clear", "screenshot", "js_eval", "page_eval":
 			hasUI = true
 		case "api":
 			hasAPI = true
 		case "network_route":
 			hasNetwork = true
 			if label, ok := networkRouteActions[s.Action]; ok && !seen[label] {
+				unsupported = append(unsupported, label)
+				seen[label] = true
+			}
+		case "framework_runtime_required":
+			hasFrameworkRuntime = true
+			if label, ok := frameworkRuntimeActions[s.Action]; ok && !seen[label] {
 				unsupported = append(unsupported, label)
 				seen[label] = true
 			}
@@ -496,6 +915,13 @@ func classifyTestNature(steps []models.TestStep, semanticSteps []SemanticStep) (
 				seen[label] = true
 			}
 		}
+		if sem.NodeType == NodeFrameworkRuntime {
+			hasFrameworkRuntime = true
+			if label, ok := frameworkRuntimeActions[sem.Action]; ok && !seen[label] {
+				unsupported = append(unsupported, label)
+				seen[label] = true
+			}
+		}
 	}
 
 	if hasNetwork {
@@ -503,6 +929,9 @@ func classifyTestNature(steps []models.TestStep, semanticSteps []SemanticStep) (
 			return ClassificationNetworkRouting, unsupported
 		}
 		return ClassificationFrameworkBehavior, unsupported
+	}
+	if hasFrameworkRuntime {
+		return ClassificationCompatibilityRuntime, unsupported
 	}
 	if hasAPI && !hasUI {
 		return ClassificationAPITest, nil
@@ -566,4 +995,32 @@ func extractRouteDetails(steps []models.TestStep, sourceFile string) []RouteDeta
 		details = append(details, rd)
 	}
 	return details
+}
+
+// resolvePOMSelector takes a POM-style selector string (e.g. "homePage.addToCart"
+// or "homePage.productId(productId)") and looks it up in the cross-file classFields
+// map. Returns the resolved CSS/role selector, or "" if not found.
+func resolvePOMSelector(selector string, classFields map[string]map[string]parser.ASTClassField) string {
+	// Strip a trailing factory call suffix: homePage.productId(productId) → homePage.productId
+	clean := selector
+	if idx := strings.Index(clean, "("); idx != -1 {
+		clean = clean[:idx]
+	}
+
+	parts := strings.SplitN(clean, ".", 2)
+	if len(parts) != 2 {
+		return ""
+	}
+	// parts[0] = instance variable name (e.g. "homePage"), parts[1] = field name (e.g. "addToCart")
+	fieldName := parts[1]
+
+	// Try to match any class whose fields include fieldName.
+	// We don't know which class "homePage" corresponds to at this stage
+	// so we search all classes for the field name.
+	for _, fields := range classFields {
+		if f, ok := fields[fieldName]; ok && f.Selector != "" {
+			return f.Selector
+		}
+	}
+	return ""
 }

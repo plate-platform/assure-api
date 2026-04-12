@@ -31,7 +31,10 @@ type ASTParseResult struct {
 	DynamicPatterns       []ASTDynamicPattern  `json:"dynamicPatterns"`
 	UnresolvedExpressions []ASTUnresolved      `json:"unresolvedExpressions"`
 	APICalls              []ASTStep            `json:"apiCalls"`
-	Error                 string               `json:"error,omitempty"`
+	// RuntimeVars maps variable names to their capture metadata (source, method, producer info).
+	// Populated for variables captured via textContent(), inputValue(), getAttribute(), response.json(), etc.
+	RuntimeVars map[string]map[string]interface{} `json:"runtimeVars,omitempty"`
+	Error       string                            `json:"error,omitempty"`
 }
 
 type ASTImport struct {
@@ -71,6 +74,14 @@ type ASTFixtureClassMap struct {
 type ASTClassDef struct {
 	Name    string           `json:"name"`
 	Methods []ASTClassMethod `json:"methods"`
+	// Fields maps field name → { selector, selectorType } for POM locator fields.
+	Fields map[string]ASTClassField `json:"fields,omitempty"`
+}
+
+// ASTClassField is a resolved POM locator (e.g. readonly addToCart = this.page.getByRole(...))
+type ASTClassField struct {
+	Selector     string `json:"selector"`
+	SelectorType string `json:"selectorType"`
 }
 
 // ASTClassMethod holds a single class method with its extracted Playwright steps.
@@ -82,9 +93,10 @@ type ASTClassMethod struct {
 }
 
 type ASTHelper struct {
-	Name   string   `json:"name"`
-	Params []string `json:"params"`
-	Async  bool     `json:"async"`
+	Name   string    `json:"name"`
+	Params []string  `json:"params"`
+	Async  bool      `json:"async"`
+	Steps  []ASTStep `json:"steps,omitempty"`
 }
 
 type ASTSuite struct {
@@ -94,9 +106,16 @@ type ASTSuite struct {
 	IsDefault bool      `json:"isDefault"`
 }
 
+type ASTTestEach struct {
+	RowCount int            `json:"rowCount"`
+	FirstRow interface{}    `json:"firstRow"`
+	Injected map[string]string `json:"injected"`
+}
+
 type ASTTest struct {
-	Name  string    `json:"name"`
-	Steps []ASTStep `json:"steps"`
+	Name     string       `json:"name"`
+	Steps    []ASTStep    `json:"steps"`
+	TestEach *ASTTestEach `json:"testEach,omitempty"`
 }
 
 type ASTStep struct {
@@ -136,6 +155,7 @@ type ASTDynamicPattern struct {
 type ASTUnresolved struct {
 	Expression string `json:"expression"`
 	Context    string `json:"context"`
+	Reason     string `json:"reason,omitempty"`
 }
 
 // --------------------------------------------------------------------------

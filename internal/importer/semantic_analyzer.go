@@ -125,6 +125,15 @@ func analysePlaywrightSuite(astSuite parser.ASTSuite, ast *parser.ASTParseResult
 			Name:       astTest.Name,
 			SourceFile: relPath,
 		}
+		// Carry test.each metadata so the workflow builder and UI can annotate
+		// the imported scenario with "first dataset row only" context.
+		if astTest.TestEach != nil {
+			test.DataDriven = &SemanticTestDataDriven{
+				RowCount: astTest.TestEach.RowCount,
+				FirstRow: astTest.TestEach.FirstRow,
+				Injected: astTest.TestEach.Injected,
+			}
+		}
 		for _, step := range astTest.Steps {
 			sem := classifyStep(step, relPath, "spec")
 			test.Steps = append(test.Steps, sem)
@@ -180,8 +189,37 @@ func classifyStep(s parser.ASTStep, sourceFile string, context string) SemanticS
 		sem.NodeType = NodeScreenshot
 	case "helper_call":
 		sem.NodeType = NodeHelperCall
+	case "unresolved_locator":
+		// A locator variable (e.g. `const activeLink = page.getByRole(...)`) was used with
+		// an unrecognized method. Treat similarly to a helper_call so it surfaces as an
+		// unresolved step, but mark it distinctly so the UI shows the right message.
+		sem.NodeType = NodeHelperCall
+		if sem.Metadata == nil {
+			sem.Metadata = map[string]interface{}{}
+		}
+		sem.Metadata["is_locator_ref"] = true
 	case "network_route":
 		sem.NodeType = NodeNetworkRoute
+	case "js_eval":
+		// Best-effort DOM-context execution: locatorVar.evaluate(inline single-arg fn, CSS selector).
+		// Only reaches here when parse.js confirmed inline fn + single param + CSS selector.
+		sem.NodeType = NodeUIAction
+	case "page_eval":
+		// Bare page.evaluate(() => self-contained JS) — no element selector needed.
+		// parse.js guards: inline fn, 0 params. Runs via chromedp.Evaluate in page context.
+		sem.NodeType = NodeUIAction
+	case "code_exec":
+		// Single-step self-contained raw Playwright source — translation failed but raw_source
+		// can run directly via PlaywrightNodeAdapter (e.g. complex_assertion with literal-only expected).
+		sem.NodeType = NodeUIAction
+	case "framework_runtime_required":
+		// Recognized patterns that need the full Playwright framework runtime:
+		// context.newPage() (multi_context), browser.newContext() (browser_context_control),
+		// complex locator.evaluate() (evaluate_complex). Not executable via chromedp directly.
+		sem.NodeType = NodeFrameworkRuntime
+	// Runtime capture: UI text/value/attribute capture and API JSON extraction
+	case "capture_text", "capture_value", "capture_attribute", "extract_json":
+		sem.NodeType = NodeDataExtraction
 	default:
 		// UI actions: click, fill, check, hover, selectOption, press, dblclick, etc.
 		sem.NodeType = NodeUIAction
@@ -317,13 +355,33 @@ func truncateStr(s string, max int) string {
 // well-known Playwright assertion or locator patterns.
 func isCommonFalsePositive(expr string) bool {
 	lower := strings.ToLower(expr)
+
+	// API response methods — always runtime values, never statically resolvable.
 	if strings.Contains(lower, ".status(...)") || strings.Contains(lower, ".ok(...)") ||
 		strings.Contains(lower, ".json(...)") || strings.Contains(lower, ".text(...)") {
 		return true
 	}
+
+	// Direct page.* calls are handled as concrete steps elsewhere.
 	if strings.HasPrefix(lower, "page.") {
 		return true
 	}
+
+	// UI capture methods: innerText / textContent / inputValue / getAttribute.
+	// The AST parser already emits a capture_text / capture_value / capture_attribute
+	// step for the variable assignment. When the same call appears as an assertion
+	// argument it is re-emitted as an unresolved expression — but it is not truly
+	// unresolved; the executor will use the captured runtime variable.
+	// This applies regardless of the object prefix (page., loginPage., navMenu., etc.).
+	uiCaptureSuffixes := []string{
+		".innertext(...)", ".textcontent(...)", ".inputvalue(...)", ".getattribute(...)",
+	}
+	for _, suffix := range uiCaptureSuffixes {
+		if strings.HasSuffix(lower, suffix) {
+			return true
+		}
+	}
+
 	falsePositives := []string{
 		"resp.status(...)", "resp.ok(...)", "resp.json(...)",
 		"response.status(...)", "response.ok(...)", "response.json(...)",

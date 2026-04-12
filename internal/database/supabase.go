@@ -2,10 +2,10 @@ package database
 
 import (
 	"bytes"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
-	"crypto/tls"
 	"net"
 	"net/http"
 	"strings"
@@ -378,15 +378,59 @@ func (c *SupabaseClient) ListTestSuites(projectID string) ([]models.TestSuite, e
 		return nil, fmt.Errorf("failed to decode test suites: %w", err)
 	}
 
-	// Populate test_count for each suite
+	// Populate test_count and import_status for each suite
 	for i, suite := range suites {
 		cases, err := c.ListTestCases(suite.ID)
 		if err == nil {
 			suites[i].TestCount = len(cases)
+			suites[i].ImportStatus = computeSuiteImportStatus(cases)
 		}
 	}
 
 	return suites, nil
+}
+
+// computeSuiteImportStatus derives a suite-level import health badge from
+// the step types stored on every test case.
+//
+//	complete     — no unresolved_helper steps in any test
+//	partial      — at least one test has some (but not all) unresolved helpers
+//	needs_review — all tests are empty or every test has unresolved helpers
+func computeSuiteImportStatus(cases []models.TestCase) string {
+	if len(cases) == 0 {
+		return ""
+	}
+	complete := 0
+	partial := 0
+	needs := 0
+	for _, tc := range cases {
+		if len(tc.Steps) == 0 {
+			needs++
+			continue
+		}
+		unresolved := 0
+		for _, s := range tc.Steps {
+			if s.Type == "unresolved_helper" {
+				unresolved++
+			}
+		}
+		switch {
+		case unresolved == 0:
+			complete++
+		case unresolved == len(tc.Steps):
+			needs++
+		default:
+			partial++
+		}
+	}
+	switch {
+	case complete == len(cases):
+		return "complete"
+	case needs == len(cases):
+		return "needs_review"
+	default:
+		return "partial"
+	}
 }
 
 func (c *SupabaseClient) GetTestSuite(id string) (*models.TestSuite, error) {
@@ -1511,4 +1555,163 @@ func (c *SupabaseClient) DeleteOrphanTestRuns() (int64, error) {
 	}
 
 	return deletedCount, nil
+}
+
+// ─── Agent Suggestion DB Methods ───────────────────────────────
+
+// CreateAgentSuggestion persists an agent suggestion to the agent_suggestions table.
+func (c *SupabaseClient) CreateAgentSuggestion(s *models.AgentSuggestion) error {
+	payload := map[string]interface{}{
+		"project_id": s.ProjectID,
+		"step_index": s.StepIndex,
+		"trigger":    s.Trigger,
+		"agent_type": s.AgentType,
+		"confidence": s.Confidence,
+		"status":     string(s.Status),
+		"payload":    s.Payload,
+	}
+	if s.TestCaseID != "" {
+		payload["test_case_id"] = s.TestCaseID
+	}
+	if s.RunID != "" {
+		payload["run_id"] = s.RunID
+	}
+
+	resp, err := c.makeRequest("POST", "agent_suggestions", payload)
+	if err != nil {
+		return fmt.Errorf("CreateAgentSuggestion: %w", err)
+	}
+	defer resp.Body.Close()
+
+	var created []models.AgentSuggestion
+	if err := json.NewDecoder(resp.Body).Decode(&created); err == nil && len(created) > 0 {
+		s.ID = created[0].ID
+	}
+	return nil
+}
+
+// ListAgentSuggestions returns pending suggestions for a project.
+func (c *SupabaseClient) ListAgentSuggestions(projectID string) ([]models.AgentSuggestion, error) {
+	endpoint := fmt.Sprintf("agent_suggestions?project_id=eq.%s&status=eq.pending&order=created_at.desc", projectID)
+	resp, err := c.makeRequest("GET", endpoint, nil)
+	if err != nil {
+		return nil, fmt.Errorf("ListAgentSuggestions: %w", err)
+	}
+	defer resp.Body.Close()
+
+	var suggestions []models.AgentSuggestion
+	if err := json.NewDecoder(resp.Body).Decode(&suggestions); err != nil {
+		return nil, fmt.Errorf("ListAgentSuggestions decode: %w", err)
+	}
+	return suggestions, nil
+}
+
+// ResolveAgentSuggestion updates the status of a suggestion (accepted/rejected).
+// === Workspace ===
+
+func (c *SupabaseClient) UpsertWorkspace(w *models.Workspace) error {
+	now := time.Now().UTC()
+	payload := map[string]interface{}{
+		"project_id":    w.ProjectID,
+		"repo_url":      w.RepoURL,
+		"branch":        w.Branch,
+		"commit_sha":    w.CommitSHA,
+		"status":        w.Status,
+		"dirty_state":   w.DirtyState,
+		"last_synced_at": now,
+		"updated_at":    now,
+	}
+	if w.ID != "" {
+		payload["id"] = w.ID
+	}
+
+	resp, err := c.makeUpsertRequest("workspaces", payload)
+	if err != nil {
+		return fmt.Errorf("UpsertWorkspace: %w", err)
+	}
+	defer resp.Body.Close()
+
+	var created []models.Workspace
+	if err := json.NewDecoder(resp.Body).Decode(&created); err == nil && len(created) > 0 {
+		w.ID = created[0].ID
+	}
+	return nil
+}
+
+func (c *SupabaseClient) GetWorkspaceByProjectID(projectID string) (*models.Workspace, error) {
+	endpoint := fmt.Sprintf("workspaces?project_id=eq.%s&limit=1", projectID)
+	resp, err := c.makeRequest("GET", endpoint, nil)
+	if err != nil {
+		return nil, fmt.Errorf("GetWorkspaceByProjectID: %w", err)
+	}
+	defer resp.Body.Close()
+
+	// Non-2xx (e.g. 404 when the workspaces table doesn't exist yet) — treat as no workspace.
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, nil
+	}
+
+	var results []models.Workspace
+	if err := json.NewDecoder(resp.Body).Decode(&results); err != nil {
+		return nil, fmt.Errorf("GetWorkspaceByProjectID decode: %w", err)
+	}
+	if len(results) == 0 {
+		return nil, nil
+	}
+	return &results[0], nil
+}
+
+func (c *SupabaseClient) DeleteWorkspaceByProjectID(projectID string) error {
+	endpoint := fmt.Sprintf("workspaces?project_id=eq.%s", projectID)
+	resp, err := c.makeDeleteRequest(endpoint)
+	if err != nil {
+		return fmt.Errorf("DeleteWorkspaceByProjectID: %w", err)
+	}
+	resp.Body.Close()
+	return nil
+}
+
+func (c *SupabaseClient) MarkWorkspaceStale(projectID string) error {
+	endpoint := fmt.Sprintf("workspaces?project_id=eq.%s", projectID)
+	resp, err := c.makeRequest("PATCH", endpoint, map[string]interface{}{
+		"status":     "stale",
+		"updated_at": time.Now().UTC(),
+	})
+	if err != nil {
+		return fmt.Errorf("MarkWorkspaceStale: %w", err)
+	}
+	resp.Body.Close()
+	return nil
+}
+
+func (c *SupabaseClient) SetWorkspaceDirty(projectID string, dirty bool) error {
+	endpoint := fmt.Sprintf("workspaces?project_id=eq.%s", projectID)
+	resp, err := c.makeRequest("PATCH", endpoint, map[string]interface{}{
+		"dirty_state": dirty,
+		"updated_at":  time.Now().UTC(),
+	})
+	if err != nil {
+		return fmt.Errorf("SetWorkspaceDirty: %w", err)
+	}
+	resp.Body.Close()
+	return nil
+}
+
+func (c *SupabaseClient) ResolveAgentSuggestion(id string, status models.AgentSuggestionStatus, acceptedBy string) error {
+	now := time.Now().UTC()
+	payload := map[string]interface{}{
+		"status":      string(status),
+		"resolved_at": now,
+	}
+	if acceptedBy != "" {
+		payload["accepted_by"] = acceptedBy
+	}
+
+	endpoint := fmt.Sprintf("agent_suggestions?id=eq.%s", id)
+	resp, err := c.makeRequest("PATCH", endpoint, payload)
+	if err != nil {
+		return fmt.Errorf("ResolveAgentSuggestion: %w", err)
+	}
+	resp.Body.Close()
+	return nil
 }

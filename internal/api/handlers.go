@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -357,14 +358,18 @@ func (s *Server) ExportTestSuite(ctx context.Context, input *ExportTestSuiteInpu
 type RunTestSuiteInput struct {
 	ID   string `path:"id" doc:"Test suite ID to run"`
 	Body struct {
-		Environment   string `json:"environment,omitempty" doc:"Target environment for test execution"`
-		EnvironmentID string `json:"environment_id,omitempty" doc:"Variable environment ID for variable resolution"`
-		BrowserType   string `json:"browser_type,omitempty" doc:"Browser type: 'local' for Chromium, 'cloud' for Browserbase"`
+		Environment      string `json:"environment,omitempty" doc:"Target environment for test execution"`
+		EnvironmentID    string `json:"environment_id,omitempty" doc:"Variable environment ID for variable resolution"`
+		BrowserType      string `json:"browser_type,omitempty" doc:"Browser type: 'local' for Chromium, 'cloud' for Browserbase"`
+		InterStepDelayMs *int   `json:"inter_step_delay_ms,omitempty" doc:"Delay in milliseconds between test steps; overrides server default"`
 	}
 }
 
 type RunTestSuiteOutput struct {
-	Body models.TestRun
+	Body struct {
+		TestRunID string `json:"test_run_id,omitempty"`
+		Status    string `json:"status"`
+	}
 }
 
 func (s *Server) RunTestSuite(ctx context.Context, input *RunTestSuiteInput) (*RunTestSuiteOutput, error) {
@@ -408,82 +413,172 @@ func (s *Server) RunTestSuite(ctx context.Context, input *RunTestSuiteInput) (*R
 		env = "test"
 	}
 
-	// Create a test run record
+	startTime := time.Now()
 	testRun := &models.TestRun{
-		SuiteID:     input.ID,
-		Status:      "running",
-		Environment: env,
-		TotalTests:  len(testCases),
-		PassedTests: 0,
-		FailedTests: 0,
+		SuiteID:       input.ID,
+		ProjectID:     suite.ProjectID,
+		Status:        "running",
+		ExecutionMode: "manual",
+		Environment:   env,
+		TotalTests:    len(testCases),
+		PassedTests:   0,
+		FailedTests:   0,
+		StartedAt:     &startTime,
+		CreatedAt:     &startTime,
 	}
 
 	if err := s.services.DB.CreateTestRun(testRun); err != nil {
 		return nil, fmt.Errorf("failed to create test run: %w", err)
 	}
+	testRunID := testRun.ID
+	fmt.Printf("✓ Created suite test run: %s\n", testRunID)
 
-	// If browserbase is configured, execute the tests
-	if s.services.Browserbase != nil {
-		// Fetch variables for this project + environment for runtime resolution
-		envID := input.Body.EnvironmentID
-		varsMap, _ := s.services.DB.GetVariablesMap(suite.ProjectID, envID)
+	// Build a cancellable context rooted at context.Background() so that
+	// returning the HTTP response does not cancel the ongoing execution.
+	runBase := context.Background()
+	if input.Body.InterStepDelayMs != nil {
+		runBase = context.WithValue(runBase, services.InterStepDelayKey{}, *input.Body.InterStepDelayMs)
+	}
+	runCtx, runCancel := context.WithCancel(runBase)
+	s.runMu.Lock()
+	s.runningTests[testRunID] = runCancel
+	s.runMu.Unlock()
 
-		// Execute each test case
-		passed := 0
-		failed := 0
-		browserType := input.Body.BrowserType
+	// Per-step SSE publisher (strips screenshot to keep payload small)
+	allSteps := []map[string]interface{}{}
+	onStepComplete := func(stepResult map[string]interface{}) {
+		// Strip screenshot before saving to DB
+		dbStep := make(map[string]interface{}, len(stepResult))
+		for k, v := range stepResult {
+			if k != "screenshot" {
+				dbStep[k] = v
+			}
+		}
+		allSteps = append(allSteps, dbStep)
 
-		for _, tc := range testCases {
-			var result *services.TestCaseResult
-			var err error
-
-			// Resolve template variables (${VAR}) in test steps before execution
-			if len(varsMap) > 0 {
-				for si := range tc.Steps {
-					tc.Steps[si], _ = services.ResolveStepVariables(&tc.Steps[si], varsMap)
+		// Count overall passed/failed across all test cases so far
+		pcnt, fcnt := 0, 0
+		for _, st := range allSteps {
+			if stStatus, ok := st["status"].(string); ok {
+				switch stStatus {
+				case "passed", "healed":
+					pcnt++
+				case "failed":
+					fcnt++
 				}
 			}
-
-			if services.IsAPITestCase(&tc) {
-				// API test: run via HTTP client, no browser needed
-				fmt.Printf("Running API test case: %s\n", tc.Name)
-				result, err = s.services.APIRunner.ExecuteTestCase(ctx, &tc, nil)
-			} else {
-				// UI test: run via browser
-				result, err = s.services.Browserbase.ExecuteTestCase(ctx, &tc, browserType, nil)
-			}
-
-			if err != nil {
-				fmt.Printf("Test case %s failed: %v\n", tc.ID, err)
-				failed++
-			} else if result != nil && result.Status == "passed" {
-				passed++
-			} else {
-				failed++
-			}
 		}
 
+		s.sseHub.Publish(SSEEvent{
+			Type:  "step_complete",
+			RunID: testRunID,
+			Data: map[string]interface{}{
+				"step":         stepResult,
+				"total_steps":  len(allSteps),
+				"passed_steps": pcnt,
+				"failed_steps": fcnt,
+				"status":       "running",
+			},
+		})
+	}
+
+	go func() {
+		defer func() {
+			runCancel()
+			s.runMu.Lock()
+			delete(s.runningTests, testRunID)
+			s.runMu.Unlock()
+		}()
+
+		passed := 0
+		failed := 0
+		status := "passed"
+		browserType := input.Body.BrowserType
+
+		if s.services.Browserbase != nil {
+			// Fetch variables for this project + environment for runtime resolution
+			envID := input.Body.EnvironmentID
+			varsMap, _ := s.services.DB.GetVariablesMap(suite.ProjectID, envID)
+
+			for _, tc := range testCases {
+				if runCtx.Err() != nil {
+					status = "cancelled"
+					break
+				}
+
+				// Resolve template variables before execution
+				if len(varsMap) > 0 {
+					for si := range tc.Steps {
+						tc.Steps[si], _ = services.ResolveStepVariables(&tc.Steps[si], varsMap)
+					}
+				}
+
+				var result *services.TestCaseResult
+				var execErr error
+				if services.IsAPITestCase(&tc) {
+					fmt.Printf("Running API test case in suite: %s\n", tc.Name)
+					result, execErr = s.services.APIRunner.ExecuteTestCase(runCtx, &tc, onStepComplete)
+				} else {
+					result, execErr = s.services.Browserbase.ExecuteTestCase(runCtx, &tc, browserType, onStepComplete)
+				}
+
+				if execErr != nil {
+					fmt.Printf("Suite test case %s failed: %v\n", tc.ID, execErr)
+					failed++
+					status = "failed"
+				} else if result != nil && result.Status == "passed" {
+					passed++
+				} else {
+					failed++
+					status = "failed"
+				}
+			}
+		} else {
+			// Mock execution
+			passed = len(testCases)
+		}
+
+		if runCtx.Err() != nil {
+			status = "cancelled"
+		}
+
+		completedTime := time.Now()
+		testRun.Status = status
 		testRun.PassedTests = passed
 		testRun.FailedTests = failed
-		if failed == 0 {
-			testRun.Status = "passed"
-		} else {
-			testRun.Status = "failed"
+		testRun.CompletedAt = &completedTime
+		testRun.Results = map[string]interface{}{
+			"steps":        allSteps,
+			"total_steps":  len(allSteps),
+			"passed_steps": passed,
+			"failed_steps": failed,
 		}
-	} else {
-		// Mock execution - just mark as passed for now
-		testRun.PassedTests = len(testCases)
-		testRun.FailedTests = 0
-		testRun.Status = "passed"
-	}
+		if err := s.services.DB.UpdateTestRun(testRunID, testRun); err != nil {
+			fmt.Printf("Failed to update suite test run final status: %v\n", err)
+		}
 
-	// Update the test run with results
-	if err := s.services.DB.UpdateTestRun(testRun.ID, testRun); err != nil {
-		fmt.Printf("Failed to update test run: %v\n", err)
-	}
+		terminalEvt := "run_complete"
+		if status == "failed" {
+			terminalEvt = "run_failed"
+		} else if status == "cancelled" {
+			terminalEvt = "run_cancelled"
+		}
+		s.sseHub.Publish(SSEEvent{
+			Type:  terminalEvt,
+			RunID: testRunID,
+			Data: map[string]interface{}{
+				"status":       status,
+				"passed_steps": passed,
+				"failed_steps": failed,
+			},
+		})
+		fmt.Printf("RunTestSuite completed: status=%s, passed=%d, failed=%d\n", status, passed, failed)
+	}()
 
-	fmt.Printf("RunTestSuite completed: passed=%d, failed=%d\n", testRun.PassedTests, testRun.FailedTests)
-	return &RunTestSuiteOutput{Body: *testRun}, nil
+	output := &RunTestSuiteOutput{}
+	output.Body.TestRunID = testRunID
+	output.Body.Status = "running"
+	return output, nil
 }
 
 // === Test Case Handlers ===
@@ -670,14 +765,16 @@ func (s *Server) DeleteTestCase(ctx context.Context, input *DeleteTestCaseInput)
 type ExecuteTestCaseInput struct {
 	ID   string `path:"id" doc:"Test case ID to execute"`
 	Body struct {
-		Environment string `json:"environment,omitempty" doc:"Target environment for test execution"`
-		BrowserType string `json:"browser_type,omitempty" doc:"Browser type: 'local' for Chromium, 'cloud' for Browserbase"`
+		Environment      string `json:"environment,omitempty" doc:"Target environment for test execution"`
+		BrowserType      string `json:"browser_type,omitempty" doc:"Browser type: 'local' for Chromium, 'cloud' for Browserbase"`
+		InterStepDelayMs *int   `json:"inter_step_delay_ms,omitempty" doc:"Delay in milliseconds between test steps; overrides server default"`
 	}
 }
 
 type ExecuteTestCaseOutput struct {
 	Body struct {
 		Status         string `json:"status"`
+		TestRunID      string `json:"test_run_id,omitempty"`
 		TotalSteps     int    `json:"total_steps"`
 		PassedSteps    int    `json:"passed_steps"`
 		FailedSteps    int    `json:"failed_steps"`
@@ -742,12 +839,17 @@ func (s *Server) ExecuteTestCase(ctx context.Context, input *ExecuteTestCaseInpu
 	testRunID := testRun.ID
 	fmt.Printf("✓ Created test run: %s\n", testRunID)
 
-	totalSteps := len(testCase.Steps)
-	passedSteps := 0
-	failedSteps := 0
-	status := "passed"
-	var durationMs int64 = 0
-	var sessionID, streamURL string
+	// Create a cancellable context so StopTestRun can interrupt this execution.
+	// Use context.Background() so returning the HTTP response early does not
+	// cancel the ongoing test execution goroutine.
+	runBase := context.Background()
+	if input.Body.InterStepDelayMs != nil {
+		runBase = context.WithValue(runBase, services.InterStepDelayKey{}, *input.Body.InterStepDelayMs)
+	}
+	runCtx, runCancel := context.WithCancel(runBase)
+	s.runMu.Lock()
+	s.runningTests[testRunID] = runCancel
+	s.runMu.Unlock()
 
 	// Callback to update test run with each step
 	onStepComplete := func(stepResult map[string]interface{}) {
@@ -755,9 +857,20 @@ func (s *Server) ExecuteTestCase(ctx context.Context, input *ExecuteTestCaseInpu
 			testRun.Results = make(map[string]interface{})
 		}
 
+		// Build a DB-safe copy of the step without the screenshot field.
+		// Screenshots can be 200KB-5MB encoded as base64; accumulating them in
+		// testRun.Results causes the JSON payload to grow with every step and
+		// eventually triggers a Supabase statement timeout (Postgres error 57014).
+		dbStep := make(map[string]interface{}, len(stepResult))
+		for k, v := range stepResult {
+			if k != "screenshot" {
+				dbStep[k] = v
+			}
+		}
+
 		// Get existing steps or initialize
 		steps, _ := testRun.Results["steps"].([]map[string]interface{})
-		steps = append(steps, stepResult)
+		steps = append(steps, dbStep)
 		testRun.Results["steps"] = steps
 		testRun.Results["total_steps"] = len(steps)
 
@@ -765,6 +878,30 @@ func (s *Server) ExecuteTestCase(ctx context.Context, input *ExecuteTestCaseInpu
 		if updateErr := s.services.DB.UpdateTestRun(testRunID, testRun); updateErr != nil {
 			fmt.Printf("Failed to update test run with step: %v\n", updateErr)
 		}
+
+		// Publish SSE event so the frontend receives real-time step updates.
+		pcnt, fcnt := 0, 0
+		for _, st := range steps {
+			if stStatus, ok := st["status"].(string); ok {
+				switch stStatus {
+				case "passed", "healed":
+					pcnt++
+				case "failed":
+					fcnt++
+				}
+			}
+		}
+		s.sseHub.Publish(SSEEvent{
+			Type:  "step_complete",
+			RunID: testRunID,
+			Data: map[string]interface{}{
+				"step":         stepResult,
+				"total_steps":  len(steps),
+				"passed_steps": pcnt,
+				"failed_steps": fcnt,
+				"status":       "running",
+			},
+		})
 	}
 
 	// Resolve template variables (${VAR}) in test steps before execution
@@ -807,9 +944,14 @@ func (s *Server) ExecuteTestCase(ctx context.Context, input *ExecuteTestCaseInpu
 			testRun.CompletedAt = &now
 			_ = s.services.DB.UpdateTestRun(testRunID, testRun)
 
+			runCancel()
+			s.runMu.Lock()
+			delete(s.runningTests, testRunID)
+			s.runMu.Unlock()
+
 			output := &ExecuteTestCaseOutput{}
 			output.Body.Status = "blocked"
-			output.Body.TotalSteps = totalSteps
+			output.Body.TotalSteps = len(testCase.Steps)
 			output.Body.TestCaseID = testCase.ID
 			output.Body.TestCaseName = testCase.Name
 			output.Body.Validation = &validation
@@ -817,74 +959,104 @@ func (s *Server) ExecuteTestCase(ctx context.Context, input *ExecuteTestCaseInpu
 		}
 	}
 
-	// Route API test cases to the headless API runner — no browser needed
-	if services.IsAPITestCase(testCase) || testCase.TestType == "api" {
-		fmt.Printf("API test case detected — running headlessly: %s\n", testCase.Name)
-		apiResult, apiErr := s.services.APIRunner.ExecuteTestCase(ctx, testCase, onStepComplete)
-		if apiErr != nil {
-			fmt.Printf("API test case execution failed: %v\n", apiErr)
-			failedSteps = totalSteps
-			status = "failed"
-		} else if apiResult != nil {
-			passedSteps = apiResult.PassedSteps
-			failedSteps = apiResult.FailedSteps
-			durationMs = apiResult.DurationMs
-			status = apiResult.Status
+	// Kick off the test in a background goroutine so the HTTP response returns
+	// immediately, allowing the frontend to subscribe to SSE before the first step.
+	go func() {
+		defer func() {
+			runCancel()
+			s.runMu.Lock()
+			delete(s.runningTests, testRunID)
+			s.runMu.Unlock()
+		}()
+
+		totalSteps := len(testCase.Steps)
+		passedSteps := 0
+		failedSteps := 0
+		status := "passed"
+		var durationMs int64 = 0
+		var sessionID, streamURL string
+
+		// Route API test cases to the headless API runner — no browser needed
+		if services.IsAPITestCase(testCase) || testCase.TestType == "api" {
+			fmt.Printf("API test case detected — running headlessly: %s\n", testCase.Name)
+			apiResult, apiErr := s.services.APIRunner.ExecuteTestCase(runCtx, testCase, onStepComplete)
+			if apiErr != nil {
+				fmt.Printf("API test case execution failed: %v\n", apiErr)
+				failedSteps = totalSteps
+				status = "failed"
+			} else if apiResult != nil {
+				passedSteps = apiResult.PassedSteps
+				failedSteps = apiResult.FailedSteps
+				durationMs = apiResult.DurationMs
+				status = apiResult.Status
+			}
+		} else if s.services.Browserbase != nil {
+			// UI test: run via browser
+			browserType := input.Body.BrowserType
+			result, err := s.services.Browserbase.ExecuteTestCase(runCtx, testCase, browserType, onStepComplete)
+			if err != nil {
+				fmt.Printf("Test case execution failed: %v\n", err)
+				failedSteps = totalSteps
+				status = "failed"
+			} else if result != nil {
+				passedSteps = result.PassedSteps
+				failedSteps = result.FailedSteps
+				durationMs = result.DurationMs
+				status = result.Status
+				sessionID = result.SessionID
+				streamURL = result.StreamURL
+			}
+		} else {
+			// Mock execution - simulate passing all steps
+			passedSteps = totalSteps
+			failedSteps = 0
+			durationMs = int64(totalSteps * 100) // Simulate 100ms per step
+			status = "passed"
 		}
-	} else if s.services.Browserbase != nil {
-		// UI test: run via browser
-		browserType := input.Body.BrowserType
-		result, err := s.services.Browserbase.ExecuteTestCase(ctx, testCase, browserType, onStepComplete)
-		if err != nil {
-			fmt.Printf("Test case execution failed: %v\n", err)
-			failedSteps = totalSteps
-			status = "failed"
-		} else if result != nil {
-			passedSteps = result.PassedSteps
-			failedSteps = result.FailedSteps
-			durationMs = result.DurationMs
-			status = result.Status
-			sessionID = result.SessionID
-			streamURL = result.StreamURL
+
+		// Update final test run status
+		completedTime := time.Now()
+		testRun.Status = status
+		testRun.CompletedAt = &completedTime
+		testRun.DurationMs = int(durationMs)
+		testRun.SessionID = sessionID
+		testRun.SessionReplay = streamURL
+		if err := s.services.DB.UpdateTestRun(testRunID, testRun); err != nil {
+			fmt.Printf("Failed to update final test run status: %v\n", err)
 		}
-	} else {
-		// Mock execution - simulate passing all steps
-		passedSteps = totalSteps
-		failedSteps = 0
-		durationMs = int64(totalSteps * 100) // Simulate 100ms per step
-		status = "passed"
-	}
 
-	// Update final test run status
-	completedTime := time.Now()
-	testRun.Status = status
-	testRun.CompletedAt = &completedTime
-	testRun.DurationMs = int(durationMs)
-	testRun.SessionID = sessionID
-	testRun.SessionReplay = streamURL
-	if err := s.services.DB.UpdateTestRun(testRunID, testRun); err != nil {
-		fmt.Printf("Failed to update final test run status: %v\n", err)
-	}
+		// Publish terminal SSE event so the frontend knows the run is done.
+		terminalEvt := "run_complete"
+		if status == "failed" {
+			terminalEvt = "run_failed"
+		} else if status == "cancelled" {
+			terminalEvt = "run_cancelled"
+		}
+		s.sseHub.Publish(SSEEvent{
+			Type:  terminalEvt,
+			RunID: testRunID,
+			Data: map[string]interface{}{
+				"status":       status,
+				"passed_steps": passedSteps,
+				"failed_steps": failedSteps,
+				"duration_ms":  durationMs,
+			},
+		})
 
-	// Update test case status
-	testCase.Status = status
-	if err := s.services.DB.UpdateTestCase(input.ID, testCase); err != nil {
-		fmt.Printf("Failed to update test case status: %v\n", err)
-	}
+		// Update test case status
+		testCase.Status = status
+		if err := s.services.DB.UpdateTestCase(input.ID, testCase); err != nil {
+			fmt.Printf("Failed to update test case status: %v\n", err)
+		}
+		fmt.Printf("ExecuteTestCase completed: status=%s, passed=%d, failed=%d\n", status, passedSteps, failedSteps)
+	}()
 
+	// Return immediately — the goroutine above handles execution and SSE publishing.
 	output := &ExecuteTestCaseOutput{}
-	output.Body.Status = status
-	output.Body.TotalSteps = totalSteps
-	output.Body.PassedSteps = passedSteps
-	output.Body.FailedSteps = failedSteps
-	output.Body.DurationMs = durationMs
+	output.Body.Status = "running"
+	output.Body.TestRunID = testRunID
 	output.Body.TestCaseID = testCase.ID
 	output.Body.TestCaseName = testCase.Name
-	output.Body.BrowserSession.ID = sessionID
-	output.Body.BrowserSession.StreamURL = streamURL
-	output.Body.BrowserSession.Status = status
-
-	fmt.Printf("ExecuteTestCase completed: status=%s, passed=%d, failed=%d\n", status, passedSteps, failedSteps)
 	return output, nil
 }
 
@@ -1384,43 +1556,50 @@ type ImportFromGitHubInput struct {
 
 type ImportFromGitHubOutput struct {
 	Body struct {
-		Project             models.TestProject              `json:"project"`
-		Suites              int                             `json:"suites"`
-		TestCases           int                             `json:"test_cases"`
-		Components          int                             `json:"components"`
-		APITests            int                             `json:"api_tests"`
-		Steps               int                             `json:"steps"`
-		Files               int                             `json:"files"`
-		Skipped             int                             `json:"skipped"`
-		Language            string                          `json:"language"`
-		ConfigFound         bool                            `json:"config_found"`
-		SuiteDetails        []ImportedSuiteInfo             `json:"suite_details"`
-		TagSummary          map[string]int                  `json:"tag_summary"`
-		DetectedVariables   []models.VariableDetection      `json:"detected_variables,omitempty"`
-		ClassifiedVariables *models.ClassifiedVariables     `json:"classified_variables,omitempty"`
-		DetectedTestData    *models.TestDataDetectionResult `json:"detected_test_data,omitempty"`
-		ExecutionPlan       *importer.ExecutionPlan         `json:"execution_plan,omitempty"`
-		DependencyEdges     map[string][]string             `json:"dependency_edges,omitempty"`
-		Replayability       *models.ReplayabilityStatus     `json:"replayability,omitempty"`
-		Validation          *importer.ImportValidation      `json:"validation,omitempty"`
-		Trace               *importer.PipelineTrace         `json:"trace,omitempty"`
-		ProjectConfidence   int                             `json:"project_confidence"`
-		ProjectState        importer.ImportState            `json:"project_state"`
-		PipelineVersion     string                          `json:"pipeline_version"`
-		AuthFlows           *importer.AuthFlowResult        `json:"auth_flows,omitempty"`
-		RunReadiness        *importer.RunReadiness          `json:"run_readiness,omitempty"`
-		Warnings            []string                        `json:"warnings,omitempty"`
-		Errors              []string                        `json:"errors,omitempty"`
+		Project              models.TestProject              `json:"project"`
+		Suites               int                             `json:"suites"`
+		TestCases            int                             `json:"test_cases"`
+		Components           int                             `json:"components"`
+		APITests             int                             `json:"api_tests"`
+		Steps                int                             `json:"steps"`
+		Files                int                             `json:"files"`
+		Skipped              int                             `json:"skipped"`
+		Language             string                          `json:"language"`
+		ConfigFound          bool                            `json:"config_found"`
+		SuiteDetails         []ImportedSuiteInfo             `json:"suite_details"`
+		TagSummary           map[string]int                  `json:"tag_summary"`
+		DetectedVariables    []models.VariableDetection      `json:"detected_variables,omitempty"`
+		ClassifiedVariables  *models.ClassifiedVariables     `json:"classified_variables,omitempty"`
+		DetectedTestData     *models.TestDataDetectionResult `json:"detected_test_data,omitempty"`
+		ExecutionPlan        *importer.ExecutionPlan         `json:"execution_plan,omitempty"`
+		DependencyEdges      map[string][]string             `json:"dependency_edges,omitempty"`
+		Replayability        *models.ReplayabilityStatus     `json:"replayability,omitempty"`
+		Validation           *importer.ImportValidation      `json:"validation,omitempty"`
+		Trace                *importer.PipelineTrace         `json:"trace,omitempty"`
+		ProjectConfidence    int                             `json:"project_confidence"`
+		ProjectState         importer.ImportState            `json:"project_state"`
+		PipelineVersion      string                          `json:"pipeline_version"`
+		AuthFlows            *importer.AuthFlowResult        `json:"auth_flows,omitempty"`
+		RunReadiness         *importer.RunReadiness          `json:"run_readiness,omitempty"`
+		OverallStatus        string                          `json:"overall_status,omitempty"`
+		DetectedBaseURL      string                          `json:"detected_base_url,omitempty"`
+		BaseURLAutoDetected  bool                            `json:"base_url_auto_detected,omitempty"`
+		PartialImportDetails *importer.PartialImportDetails  `json:"partial_import_details,omitempty"`
+		ReplayabilitySummary string                          `json:"replayability_summary,omitempty"`
+		TestsRequireReview   int                             `json:"tests_require_review,omitempty"`
+		Warnings             []string                        `json:"warnings,omitempty"`
+		Errors               []string                        `json:"errors,omitempty"`
 	}
 }
 
 // ImportedSuiteInfo carries per-suite detail for the import result.
 type ImportedSuiteInfo struct {
-	Name       string             `json:"name"`
-	SourceFile string             `json:"source_file"`
-	TestCount  int                `json:"test_count"`
-	StepCount  int                `json:"step_count"`
-	Tests      []ImportedTestInfo `json:"tests"`
+	Name        string               `json:"name"`
+	SourceFile  string               `json:"source_file"`
+	TestCount   int                  `json:"test_count"`
+	StepCount   int                  `json:"step_count"`
+	SuiteHealth importer.SuiteHealth `json:"suite_health,omitempty"`
+	Tests       []ImportedTestInfo   `json:"tests"`
 }
 
 // ImportedTestInfo carries per-test detail for the import result.
@@ -1447,6 +1626,12 @@ type ImportedTestInfo struct {
 func (s *Server) ImportFromGitHub(ctx context.Context, input *ImportFromGitHubInput) (*ImportFromGitHubOutput, error) {
 	fmt.Printf("ImportFromGitHub called: repo_url=%s\n", input.Body.RepoURL)
 
+	// Hard stop import requests after 5 minutes.
+	// The agent bridge pass makes parallel AI calls (up to 5 concurrent) so even
+	// large repos with many unresolved helpers complete well within this window.
+	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+
 	if s.services.DB == nil {
 		return nil, fmt.Errorf("database not configured")
 	}
@@ -1458,16 +1643,29 @@ func (s *Server) ImportFromGitHub(ctx context.Context, input *ImportFromGitHubIn
 	}
 	fmt.Printf("Parsed repo: owner=%s, repo=%s, cloneURL=%s\n", owner, repoName, cloneURL)
 
-	// 2. Clone the repository (shallow clone)
-	repoDir, err := github.CloneRepo(cloneURL)
+	// 2. Clone the repository (shallow clone) into a temp dir
+	repoDir, err := github.CloneRepo(reqCtx, cloneURL)
 	if err != nil {
+		if reqCtx.Err() == context.DeadlineExceeded {
+			return nil, fmt.Errorf("request timed out")
+		}
 		return nil, fmt.Errorf("failed to clone repository: %w", err)
 	}
-	defer os.RemoveAll(repoDir)
+	// Deferred cleanup: only fires if workspace persistence below did NOT move the dir.
+	workspacePersisted := false
+	defer func() {
+		if !workspacePersisted {
+			os.RemoveAll(repoDir)
+		}
+	}()
 	fmt.Printf("Cloned repo to: %s\n", repoDir)
 
+	// Capture git metadata from the shallow clone (best-effort; empty strings on failure)
+	cloneBranch := gitOutput(repoDir, "rev-parse", "--abbrev-ref", "HEAD")
+	cloneCommit := gitOutput(repoDir, "rev-parse", "HEAD")
+
 	// 3. Run the 8-stage import pipeline
-	pipelineResult, err := importer.RunImportPipeline(&importer.ImportConfig{
+	pipelineResult, err := importer.RunImportPipeline(reqCtx, &importer.ImportConfig{
 		RepoDir:         repoDir,
 		Owner:           owner,
 		RepoName:        repoName,
@@ -1478,6 +1676,9 @@ func (s *Server) ImportFromGitHub(ctx context.Context, input *ImportFromGitHubIn
 		AIModel:         s.config.AI.OpenAI.Model,
 	})
 	if err != nil {
+		if reqCtx.Err() == context.DeadlineExceeded || strings.Contains(strings.ToLower(err.Error()), "context deadline exceeded") {
+			return nil, fmt.Errorf("request timed out")
+		}
 		return nil, fmt.Errorf("import pipeline failed: %w", err)
 	}
 
@@ -1490,17 +1691,46 @@ func (s *Server) ImportFromGitHub(ctx context.Context, input *ImportFromGitHubIn
 
 	// 5. Create the project
 	project := &models.TestProject{
-		Name:        projectName,
-		Description: fmt.Sprintf("Imported from GitHub: %s/%s", owner, repoName),
-		BaseURL:     baseURL,
-		Framework:   pipelineResult.FileIndex.Framework,
-		Language:    pipelineResult.FileIndex.Language,
-		Status:      "active",
+		Name:          projectName,
+		Description:   fmt.Sprintf("Imported from GitHub: %s/%s", owner, repoName),
+		BaseURL:       baseURL,
+		Framework:     pipelineResult.FileIndex.Framework,
+		Language:      pipelineResult.FileIndex.Language,
+		Status:        "active",
+		RepositoryURL: input.Body.RepoURL,
 	}
 	if err := s.services.DB.CreateTestProject(project); err != nil {
 		return nil, fmt.Errorf("failed to create project: %w", err)
 	}
 	fmt.Printf("Created project: id=%s, name=%s\n", project.ID, project.Name)
+
+	// 5a. Persist the cloned repo as a permanent workspace for this project.
+	// Remove any previous workspace dir, then rename (fast, same-device) or copy.
+	workDir := filepath.Join(s.workspaceRoot, project.ID)
+	_ = os.RemoveAll(workDir)
+	if renErr := os.Rename(repoDir, workDir); renErr != nil {
+		// Rename failed (likely cross-device): fall back to a recursive copy.
+		if cpErr := copyDir(repoDir, workDir); cpErr != nil {
+			fmt.Printf("Warning: could not persist workspace for project %s: %v\n", project.ID, cpErr)
+		} else {
+			workspacePersisted = true
+			os.RemoveAll(repoDir) // remove original temp after successful copy
+		}
+	} else {
+		workspacePersisted = true
+	}
+	if workspacePersisted && s.services.DB != nil {
+		ws := &models.Workspace{
+			ProjectID: project.ID,
+			RepoURL:   input.Body.RepoURL,
+			Branch:    cloneBranch,
+			CommitSHA: cloneCommit,
+			Status:    "ready",
+		}
+		if wsErr := s.services.DB.UpsertWorkspace(ws); wsErr != nil {
+			fmt.Printf("Warning: failed to save workspace record for project %s: %v\n", project.ID, wsErr)
+		}
+	}
 
 	// 6. Persist suites and test cases from pipeline workflows
 	var dbErrors []string
@@ -1517,11 +1747,27 @@ func (s *Server) ImportFromGitHub(ctx context.Context, input *ImportFromGitHubIn
 		}
 
 		for _, tw := range wf.Tests {
+			// Rewrite repo_dir in framework_runtime_required step metadata from
+			// the temp clone path to the persistent workspace path, so that
+			// PlaywrightCLIRunner can find the repo at execution time.
+			steps := tw.Steps
+			if workspacePersisted {
+				for i, step := range steps {
+					if step.Type == "framework_runtime_required" {
+						if rd, ok := step.Metadata["repo_dir"].(string); ok && rd != "" && rd != workDir {
+							if steps[i].Metadata == nil {
+								steps[i].Metadata = make(map[string]interface{})
+							}
+							steps[i].Metadata["repo_dir"] = workDir
+						}
+					}
+				}
+			}
 			tc := &models.TestCase{
 				SuiteID:     suite.ID,
 				Name:        tw.Name,
 				Description: fmt.Sprintf("Imported from Playwright: %s", tw.Name),
-				Steps:       tw.Steps,
+				Steps:       steps,
 				Status:      "draft",
 				Priority:    tw.Priority,
 				Tags:        tw.Tags,
@@ -1578,10 +1824,21 @@ func (s *Server) ImportFromGitHub(ctx context.Context, input *ImportFromGitHubIn
 			for v := range usedVars {
 				usedVarList = append(usedVarList, v)
 			}
+			hasNetworkSteps := false
+			for _, step := range tw.Steps {
+				if step.Type == "network_route" {
+					hasNetworkSteps = true
+					break
+				}
+			}
 			suiteRef.Tests = append(suiteRef.Tests, models.ReplayabilityTestRef{
 				Name:      tw.Name,
 				StepCount: len(tw.Steps),
 				UsedVars:  usedVarList,
+				HasUnresolved: len(tw.UnresolvedDeps) > 0 || len(tw.UnresolvedHelpers) > 0 ||
+					tw.ImportState == importer.StatePartialImport || tw.ImportState == importer.StateSourceLinkedOnly || tw.ImportState == importer.StateNeedsConfig,
+				HasNetworkSteps: hasNetworkSteps,
+				Classification:  string(tw.Classification),
 			})
 		}
 		replaySuiteRefs = append(replaySuiteRefs, suiteRef)
@@ -1596,10 +1853,11 @@ func (s *Server) ImportFromGitHub(ctx context.Context, input *ImportFromGitHubIn
 	var suiteDetails []ImportedSuiteInfo
 	for _, sd := range pipelineResult.SuiteDetails {
 		info := ImportedSuiteInfo{
-			Name:       sd.Name,
-			SourceFile: sd.SourceFile,
-			TestCount:  sd.TestCount,
-			StepCount:  sd.StepCount,
+			Name:        sd.Name,
+			SourceFile:  sd.SourceFile,
+			TestCount:   sd.TestCount,
+			StepCount:   sd.StepCount,
+			SuiteHealth: sd.SuiteHealth,
 		}
 		for _, td := range sd.Tests {
 			info.Tests = append(info.Tests, ImportedTestInfo{
@@ -1653,6 +1911,14 @@ func (s *Server) ImportFromGitHub(ctx context.Context, input *ImportFromGitHubIn
 	result.Body.PipelineVersion = importer.PipelineVersion
 	result.Body.AuthFlows = pipelineResult.AuthFlows
 	result.Body.RunReadiness = pipelineResult.RunReadiness
+	result.Body.OverallStatus = pipelineResult.OverallStatus
+	result.Body.DetectedBaseURL = pipelineResult.DetectedBaseURL
+	result.Body.BaseURLAutoDetected = pipelineResult.BaseURLAutoDetected
+	result.Body.PartialImportDetails = pipelineResult.PartialDetails
+	if pipelineResult.RunReadiness != nil {
+		result.Body.ReplayabilitySummary = pipelineResult.RunReadiness.ReplayabilityLabel
+		result.Body.TestsRequireReview = pipelineResult.RunReadiness.TestsRequireReview
+	}
 	return result, nil
 }
 

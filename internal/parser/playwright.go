@@ -601,8 +601,8 @@ func buildParseContext(body string) parseContext {
 		}
 	}
 
-	// Extract helper function declarations: async function name(...) { ... }
-	helperRe := regexp.MustCompile(`(?:async\s+)?function\s+(\w+)\s*\([^)]*\)(?:\s*:\s*[^{]*)?\s*\{`)
+	// Extract helper function declarations: (export) (async) function name(...) { ... }
+	helperRe := regexp.MustCompile(`(?:export\s+)?(?:async\s+)?function\s+(\w+)\s*\([^)]*\)(?:\s*:\s*[^{]*)?\s*\{`)
 	for _, m := range helperRe.FindAllStringSubmatchIndex(body, -1) {
 		name := body[m[2]:m[3]]
 		braceIdx := strings.Index(body[m[0]:], "{")
@@ -2369,4 +2369,21 @@ func findMatchingBrace(s string, openPos int) int {
 		}
 	}
 	return -1
+}
+
+// ExtractHelperFunctions parses a file's content and returns a map of
+// top-level function name → concrete Playwright steps extracted from that
+// function's body. This is used by the import pipeline to resolve helper
+// calls (e.g. createDefaultTodos(page)) defined in imported helper files.
+// Only functions with at least one recognized Playwright step are included.
+func ExtractHelperFunctions(content string) map[string][]models.TestStep {
+	ctx := buildParseContext(content)
+	result := make(map[string][]models.TestStep)
+	for name, body := range ctx.helpers {
+		steps := parseStepsFromBodyWithFileCtx(body, &ctx)
+		if len(steps) > 0 {
+			result[name] = steps
+		}
+	}
+	return result
 }
