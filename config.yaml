@@ -12,7 +12,7 @@ auth:
   # audience: "t0RJ9rFMpcSIij8FXjz9GaRa4SujhBkzl7X5A5eY"
   # skip_verify: false  # Set to false for production, true only for testing
 
-  enabled: false
+  enabled: true
   provider: "authentik"
   jwks_url: "https://authentik.konsolit.org/application/o/plate-local/jwks/"
   issuer: "https://authentik.konsolit.org/application/o/plate-local/"
