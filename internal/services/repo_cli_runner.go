@@ -25,17 +25,58 @@ func NewRepoCLIRunner() *RepoCLIRunner { return &RepoCLIRunner{} }
 
 // RunHandle holds the state for a single in-flight test run.
 type RunHandle struct {
-	ID        string
-	ProjectID string     // set by the API handler after Start returns
-	Lines     chan string // stdout+stderr lines, ANSI-stripped
-	Done      chan struct{}
-	cancel    context.CancelFunc
-	Mu        sync.Mutex // exported so the API handler can read terminal state safely
-	Passed    bool
-	Cancelled bool
-	Error     string
-	BuildTool string
-	StartedAt time.Time
+	ID          string
+	ProjectID   string      // set by the API handler after Start returns
+	TargetClass string      // set by the API handler after Start returns
+	Lines       chan string // stdout+stderr lines, ANSI-stripped
+	Done        chan struct{}
+	cancel      context.CancelFunc
+	Mu          sync.Mutex // exported so the API handler can read terminal state safely
+	Passed      bool
+	Cancelled   bool
+	Error       string
+	BuildTool   string
+	StartedAt   time.Time
+	EndedAt     time.Time
+	ExitCode    int
+
+	// Tail retains the most recent output lines for polling clients that
+	// are not attached to the SSE stream. Populated alongside Lines.
+	TailMu sync.Mutex
+	Tail   []string
+}
+
+// MaxTailLines caps the per-run tail buffer.
+const MaxTailLines = 200
+
+// appendTail records a line in the ring buffer (drops the oldest when full).
+func (h *RunHandle) appendTail(line string) {
+	h.TailMu.Lock()
+	defer h.TailMu.Unlock()
+	if len(h.Tail) >= MaxTailLines {
+		h.Tail = append(h.Tail[1:], line)
+		return
+	}
+	h.Tail = append(h.Tail, line)
+}
+
+// SnapshotTail returns a copy of the current tail buffer.
+func (h *RunHandle) SnapshotTail() []string {
+	h.TailMu.Lock()
+	defer h.TailMu.Unlock()
+	out := make([]string, len(h.Tail))
+	copy(out, h.Tail)
+	return out
+}
+
+// IsRunning reports whether the process is still executing.
+func (h *RunHandle) IsRunning() bool {
+	select {
+	case <-h.Done:
+		return false
+	default:
+		return true
+	}
 }
 
 // Cancel marks the run as cancelled and kills the process group.
@@ -93,6 +134,9 @@ func (r *RepoCLIRunner) Start(workDir, buildTool string, args []string) *RunHand
 			scanner.Buffer(make([]byte, 256*1024), 256*1024) // 256 KB — Maven traces can be long
 			for scanner.Scan() {
 				line := stripANSI(scanner.Text())
+				// Tail first so pollers see output even if SSE isn't attached
+				// and the Lines channel eventually blocks.
+				handle.appendTail(line)
 				select {
 				case handle.Lines <- line:
 				case <-ctx.Done():
@@ -107,6 +151,10 @@ func (r *RepoCLIRunner) Start(workDir, buildTool string, args []string) *RunHand
 
 		handle.Mu.Lock()
 		defer handle.Mu.Unlock()
+		handle.EndedAt = time.Now()
+		if cmd.ProcessState != nil {
+			handle.ExitCode = cmd.ProcessState.ExitCode()
+		}
 		if handle.Cancelled {
 			return // already marked
 		}

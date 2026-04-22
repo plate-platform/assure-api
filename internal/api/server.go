@@ -436,6 +436,15 @@ func (s *Server) setupRoutes() {
 		Tags:        []string{"Workspace"},
 	}, s.CancelWorkspaceRun)
 
+	huma.Register(s.api, huma.Operation{
+		OperationID: "get-workspace-run",
+		Method:      "GET",
+		Path:        "/api/v1/projects/{projectId}/workspace/run-test/{runId}",
+		Summary:     "Get Workspace Test Run Status",
+		Description: "Poll the status of a workspace CLI test run. Returns status (running|passed|failed|cancelled), exit code, duration, and a tail of recent output lines.",
+		Tags:        []string{"Workspace"},
+	}, s.GetWorkspaceRun)
+
 	// === Test Suites ===
 	huma.Register(s.api, huma.Operation{
 		OperationID: "list-test-suites",

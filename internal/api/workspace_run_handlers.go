@@ -96,6 +96,7 @@ func (s *Server) StartWorkspaceRun(ctx context.Context, input *StartWorkspaceRun
 	runner := services.NewRepoCLIRunner()
 	handle := runner.Start(workDir, buildTool, args)
 	handle.ProjectID = input.ProjectID
+	handle.TargetClass = targetClass
 
 	s.runRegistry.add(handle)
 
@@ -131,6 +132,85 @@ func (s *Server) CancelWorkspaceRun(ctx context.Context, input *CancelWorkspaceR
 	handle.Cancel()
 	s.runRegistry.remove(input.RunID)
 	return &CancelWorkspaceRunOutput{}, nil
+}
+
+// ─── Get run status (poll) ────────────────────────────────────────────────────
+
+type GetWorkspaceRunInput struct {
+	ProjectID string `path:"projectId"`
+	RunID     string `path:"runId"`
+}
+
+type GetWorkspaceRunOutput struct {
+	Body struct {
+		RunID       string   `json:"run_id"`
+		Status      string   `json:"status"` // running | passed | failed | cancelled
+		BuildTool   string   `json:"build_tool"`
+		TargetClass string   `json:"target_class,omitempty"`
+		StartedAt   string   `json:"started_at"`
+		EndedAt     string   `json:"ended_at,omitempty"`
+		DurationMs  int64    `json:"duration_ms"`
+		ExitCode    *int     `json:"exit_code,omitempty"`
+		Error       string   `json:"error,omitempty"`
+		Tail        []string `json:"tail"`
+	}
+}
+
+func (s *Server) GetWorkspaceRun(ctx context.Context, input *GetWorkspaceRunInput) (*GetWorkspaceRunOutput, error) {
+	handle, ok := s.runRegistry.get(input.RunID)
+	if !ok || handle.ProjectID != input.ProjectID {
+		return nil, fmt.Errorf("run not found")
+	}
+
+	running := handle.IsRunning()
+
+	handle.Mu.Lock()
+	started := handle.StartedAt
+	ended := handle.EndedAt
+	passed := handle.Passed
+	cancelled := handle.Cancelled
+	errMsg := handle.Error
+	buildTool := handle.BuildTool
+	targetClass := handle.TargetClass
+	exitCode := handle.ExitCode
+	handle.Mu.Unlock()
+
+	var status string
+	switch {
+	case running:
+		status = "running"
+	case cancelled:
+		status = "cancelled"
+	case passed:
+		status = "passed"
+	default:
+		status = "failed"
+	}
+
+	var durationMs int64
+	if running || ended.IsZero() {
+		durationMs = time.Since(started).Milliseconds()
+	} else {
+		durationMs = ended.Sub(started).Milliseconds()
+	}
+
+	out := &GetWorkspaceRunOutput{}
+	out.Body.RunID = handle.ID
+	out.Body.Status = status
+	out.Body.BuildTool = buildTool
+	out.Body.TargetClass = targetClass
+	out.Body.StartedAt = started.UTC().Format(time.RFC3339Nano)
+	if !ended.IsZero() {
+		out.Body.EndedAt = ended.UTC().Format(time.RFC3339Nano)
+	}
+	out.Body.DurationMs = durationMs
+	if !running {
+		ec := exitCode
+		out.Body.ExitCode = &ec
+	}
+	out.Body.Error = errMsg
+	out.Body.Tail = handle.SnapshotTail()
+	return out, nil
 }
 
 // ─── SSE stream ───────────────────────────────────────────────────────────────
