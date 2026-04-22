@@ -83,6 +83,7 @@ type Server struct {
 	runMu         sync.Mutex                    // protects runningTests
 	sseHub        *SSEHub                       // SSE event hub for real-time updates
 	workspaceRoot string                        // base dir for persisted repo clones
+	runRegistry   *activeRunRegistry            // in-memory registry for workspace CLI runs
 }
 
 func NewServer(cfg *config.Config, serviceManager *services.Manager) *Server {
@@ -193,6 +194,7 @@ func NewServer(cfg *config.Config, serviceManager *services.Manager) *Server {
 		runningTests:  make(map[string]context.CancelFunc),
 		sseHub:        NewSSEHub(),
 		workspaceRoot: workspaceRoot,
+		runRegistry:   newActiveRunRegistry(),
 	}
 
 	server.setupRoutes()
@@ -289,6 +291,11 @@ func (s *Server) setupRoutes() {
 
 	// SSE endpoint for real-time test run updates (raw Gin, not Huma — requires streaming)
 	s.router.GET("/api/v1/test-runs/:id/events", s.handleSSE)
+
+	// SSE endpoint for workspace CLI test runs — registered here (same pattern as above)
+	// Auth is handled globally; ?token= query param is promoted to Authorization header
+	// by the auth middleware's query-param fallback (added to plate-auth).
+	s.router.GET("/api/v1/projects/:projectId/workspace/run-test/:runId/stream", s.StreamWorkspaceRun)
 
 	// Health check
 	huma.Register(s.api, huma.Operation{
@@ -410,6 +417,24 @@ func (s *Server) setupRoutes() {
 		Description: "Write (save) a file in the cloned repository workspace",
 		Tags:        []string{"Workspace"},
 	}, s.WriteWorkspaceFile)
+
+	huma.Register(s.api, huma.Operation{
+		OperationID: "start-workspace-run",
+		Method:      "POST",
+		Path:        "/api/v1/projects/{projectId}/workspace/run-test",
+		Summary:     "Start Workspace Test Run",
+		Description: "Execute tests in the cloned workspace via the project's build tool (mvn/gradle/pytest)",
+		Tags:        []string{"Workspace"},
+	}, s.StartWorkspaceRun)
+
+	huma.Register(s.api, huma.Operation{
+		OperationID: "cancel-workspace-run",
+		Method:      "DELETE",
+		Path:        "/api/v1/projects/{projectId}/workspace/run-test/{runId}",
+		Summary:     "Cancel Workspace Test Run",
+		Description: "Kill an in-progress workspace CLI test run",
+		Tags:        []string{"Workspace"},
+	}, s.CancelWorkspaceRun)
 
 	// === Test Suites ===
 	huma.Register(s.api, huma.Operation{

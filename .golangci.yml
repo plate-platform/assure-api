@@ -1,0 +1,41 @@
+linters:
+  enable:
+    - depguard
+
+linters-settings:
+  depguard:
+    rules:
+      # Phase 3 restructure rule: once importer/core/ exists, it must not
+      # import any framework adapter package. Add files/deny entries below
+      # after completing the Phase 3 directory restructure (Step 11).
+      core-no-adapters:
+        files:
+          - "**/importer/core/**/*.go"
+        deny:
+          - pkg: "github.com/plate-platform/assure-api/internal/importer/playwright"
+            desc: "core must not import playwright adapter — framework logic belongs in adapters"
+          - pkg: "github.com/plate-platform/assure-api/internal/importer/selenium"
+            desc: "core must not import selenium adapter — framework logic belongs in adapters"
+
+      # Adapters must not cross-import each other. Playwright code must not
+      # know about Selenium, and vice versa.
+      adapters-no-cross-import-playwright:
+        files:
+          - "**/importer/playwright/**/*.go"
+        deny:
+          - pkg: "github.com/plate-platform/assure-api/internal/importer/selenium"
+            desc: "playwright adapter must not import selenium adapter"
+
+      adapters-no-cross-import-selenium:
+        files:
+          - "**/importer/selenium/**/*.go"
+        deny:
+          - pkg: "github.com/plate-platform/assure-api/internal/importer/playwright"
+            desc: "selenium adapter must not import playwright adapter"
+
+issues:
+  exclude-rules:
+    # Allow test files to import across boundaries for integration tests.
+    - path: "_test.go"
+      linters:
+        - depguard

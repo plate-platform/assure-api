@@ -161,7 +161,7 @@ func TestBuildWorkflows_MergesHooks(t *testing.T) {
 	graph, _ := ResolveDependencies(index, dir)
 	cache, _ := ParseFiles(index, graph)
 	model, _ := AnalyzeSemantics(cache, index)
-	workflows, _ := BuildWorkflows(model, index, nil)
+	workflows, _ := BuildWorkflows(model, index, cache, dir, &PlaywrightAdapter{}, AdapterCapabilities{})
 
 	if len(workflows) == 0 {
 		t.Fatal("expected at least one workflow")
@@ -191,7 +191,7 @@ func TestBuildWorkflows_AutoTagsTests(t *testing.T) {
 	graph, _ := ResolveDependencies(index, dir)
 	cache, _ := ParseFiles(index, graph)
 	model, _ := AnalyzeSemantics(cache, index)
-	workflows, _ := BuildWorkflows(model, index, nil)
+	workflows, _ := BuildWorkflows(model, index, cache, dir, &PlaywrightAdapter{}, AdapterCapabilities{})
 
 	// The login spec should get an "auth" tag
 	for _, wf := range workflows {
@@ -220,7 +220,7 @@ func TestGenerateExecutionModel_SplitsCorrectly(t *testing.T) {
 	graph, _ := ResolveDependencies(index, dir)
 	cache, _ := ParseFiles(index, graph)
 	model, _ := AnalyzeSemantics(cache, index)
-	workflows, _ := BuildWorkflows(model, index, nil)
+	workflows, _ := BuildWorkflows(model, index, cache, dir, &PlaywrightAdapter{}, AdapterCapabilities{})
 	plan := GenerateExecutionModel(workflows)
 
 	total := len(plan.UITests) + len(plan.APITests) + len(plan.HybridTests)
@@ -252,9 +252,9 @@ func TestBuildResult_AggregatesStats(t *testing.T) {
 	graph, _ := ResolveDependencies(index, dir)
 	cache, _ := ParseFiles(index, graph)
 	model, _ := AnalyzeSemantics(cache, index)
-	workflows, _ := BuildWorkflows(model, index, nil)
+	workflows, _ := BuildWorkflows(model, index, cache, dir, &PlaywrightAdapter{}, AdapterCapabilities{})
 	plan := GenerateExecutionModel(workflows)
-	result := BuildResult(index, graph, workflows, nil, nil, plan, nil, nil)
+	result := BuildResult(index, graph, workflows, nil, nil, plan, nil, nil, (&PlaywrightAdapter{}).IsBrowserBuiltin)
 
 	if result.Stats.Suites == 0 {
 		t.Error("expected suites > 0")

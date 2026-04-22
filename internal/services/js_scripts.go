@@ -141,60 +141,41 @@ const JS_ROBUST_CLICK = `
          return { success: false, error: 'Element is not visible (zero size)' };
     }
 
-    // 6. Dispatch Events (Bubbling)
-    let button = 0; // Left
-    let buttons = 1; // Left
-    let eventTypeClick = 'click';
-    
-    if (clickType === 'right') {
-        button = 2;
-        buttons = 2;
-        eventTypeClick = 'contextmenu';
-    }
-
-    const eventOptions = {
-        view: window,
-        bubbles: true,
-        cancelable: true,
-        clientX: x,
-        clientY: y,
-        screenX: window.screenX + x,
-        screenY: window.screenY + y,
-        button: button,
-        buttons: buttons
-    };
-
-    // For double-click: use elementFromPoint so events fire on the precise child element
-    // (e.g. <label> inside a <li>) rather than the matched container. This is critical
-    // for event-delegated handlers (jQuery, React) that check event.target.
-    const dispatchTarget = (clickType === 'double' || clickType === 'triple')
-        ? (document.elementFromPoint(x, y) || element)
-        : element;
-
-    const events = ['pointerdown', 'mousedown', 'pointerup', 'mouseup', eventTypeClick];
-
+    // 6. For double/triple clicks, synthetic events are needed because the hardware
+    // CDP click (phase 2) only fires a single click. For standard left/right clicks,
+    // skip synthetic dispatch entirely — the hardware click in phase 2 is sufficient
+    // and avoids double-firing on state-mutating elements (e.g. quantity buttons).
     if (clickType === 'double' || clickType === 'triple') {
-        events.push('dblclick');
-    }
+        let button = 0;
+        let buttons = 1;
+        const eventOptions = {
+            view: window,
+            bubbles: true,
+            cancelable: true,
+            clientX: x,
+            clientY: y,
+            screenX: window.screenX + x,
+            screenY: window.screenY + y,
+            button: button,
+            buttons: buttons
+        };
 
-    const clickCycles = (clickType === 'triple') ? 3 : (clickType === 'double' ? 2 : 1);
+        const dispatchTarget = document.elementFromPoint(x, y) || element;
+        const events = ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'dblclick'];
+        const clickCycles = (clickType === 'triple') ? 3 : 2;
 
-    for (let i = 1; i <= clickCycles; i++) {
-        events.forEach(eventType => {
-            let event;
-            const cycleOptions = { ...eventOptions, detail: i };
-            if (eventType.startsWith('pointer')) {
-                event = new PointerEvent(eventType, { ...cycleOptions, pointerId: 1, pointerType: 'mouse', isPrimary: true });
-            } else {
-                event = new MouseEvent(eventType, cycleOptions);
-            }
-            dispatchTarget.dispatchEvent(event);
-        });
-    }
-
-    // 7. Force Click (only for standard left click to be safe, standard click handles navigation)
-    if (clickType !== 'right' && clickType !== 'double' && clickType !== 'triple' && element.click) {
-        element.click();
+        for (let i = 1; i <= clickCycles; i++) {
+            events.forEach(eventType => {
+                let event;
+                const cycleOptions = { ...eventOptions, detail: i };
+                if (eventType.startsWith('pointer')) {
+                    event = new PointerEvent(eventType, { ...cycleOptions, pointerId: 1, pointerType: 'mouse', isPrimary: true });
+                } else {
+                    event = new MouseEvent(eventType, cycleOptions);
+                }
+                dispatchTarget.dispatchEvent(event);
+            });
+        }
     }
 
     return {

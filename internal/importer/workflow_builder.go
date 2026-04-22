@@ -21,11 +21,19 @@ import (
 
 // BuildWorkflows converts the semantic model into concrete workflows
 // with fully resolved TestSteps ready for execution.
-// repoDir is the absolute path to the Playwright project root — stored in
+// repoDir is the absolute path to the project root — stored in
 // repo_runtime_required step metadata so the CLI runner knows where to run.
-func BuildWorkflows(model *SemanticModel, index *FileIndex, cache *ASTCache, repoDir string) ([]Workflow, []string) {
+// adapter and caps are used to obtain framework-specific action maps and
+// the fallback CLI command; they must not be nil.
+func BuildWorkflows(model *SemanticModel, index *FileIndex, cache *ASTCache, repoDir string, adapter FrameworkAdapter, caps AdapterCapabilities) ([]Workflow, []string) {
 	var warnings []string
 	var workflows []Workflow
+
+	// Obtain framework-specific action maps from the adapter rather than
+	// relying on hardcoded package-level vars, so Selenium and future adapters
+	// get the correct classifications without any Playwright logic leaking in.
+	networkRouteActionsMap := adapter.NetworkRouteActions()
+	frameworkRuntimeActionsMap := adapter.FrameworkRuntimeActions()
 
 	baseURL := index.BaseURL
 
@@ -42,11 +50,13 @@ func BuildWorkflows(model *SemanticModel, index *FileIndex, cache *ASTCache, rep
 
 		for _, test := range suite.Tests {
 			tw := TestWorkflow{
-				Name:       test.Name,
-				SourceFile: test.SourceFile,
-				SourceLine: test.SourceLine,
-				DataDriven: test.DataDriven,
-				RepoDir:    repoDir,
+				Name:           test.Name,
+				SourceFile:     test.SourceFile,
+				SourceLine:     test.SourceLine,
+				DataDriven:     test.DataDriven,
+				RepoDir:        repoDir,
+				Framework:      index.Framework,
+				AdapterVersion: index.AdapterVersion,
 			}
 
 			// Merge: globalBeforeEach → suiteBeforeEach → test steps → suiteAfterEach → globalAfterEach
@@ -91,6 +101,17 @@ func BuildWorkflows(model *SemanticModel, index *FileIndex, cache *ASTCache, rep
 				suiteBaseURL = baseURL
 			}
 
+			// Pre-scan allSteps to determine execution mode before building steps.
+			// "framework_runtime" if any step requires the Playwright framework runtime;
+			// "native" otherwise. This controls how unresolved POM selectors are handled.
+			executionMode := "native"
+			for _, s := range allSteps {
+				if s.NodeType == NodeFrameworkRuntime {
+					executionMode = "framework_runtime"
+					break
+				}
+			}
+
 			for i, sem := range allSteps {
 				// Unresolved helper calls become skippable placeholder steps.
 				// The executor will skip them gracefully and mark them as failed
@@ -114,6 +135,10 @@ func BuildWorkflows(model *SemanticModel, index *FileIndex, cache *ASTCache, rep
 					} else if desc == "" {
 						desc = fmt.Sprintf("Unresolved helper: %s()", sem.Action)
 					}
+					reasonCode := string(ReasonHelperNotInlined)
+					if isLocatorRef {
+						reasonCode = string(ReasonPOMSelectorUnresolved)
+					}
 					step := models.TestStep{
 						StepNumber:  i + 1,
 						Type:        stepType,
@@ -126,6 +151,7 @@ func BuildWorkflows(model *SemanticModel, index *FileIndex, cache *ASTCache, rep
 							"unresolved":  true,
 							"helper_call": sem.Action,
 							"import_note": importNote,
+							"reason_code": reasonCode,
 						},
 					}
 					tw.Steps = append(tw.Steps, step)
@@ -157,19 +183,30 @@ func BuildWorkflows(model *SemanticModel, index *FileIndex, cache *ASTCache, rep
 					step.Metadata["ai_confidence"] = sem.AIConfidence
 				}
 
-				// Annotate repo_runtime_required steps with the provenance needed
-				// by PlaywrightCLIRunner: repo root + relative spec file path.
-				// At execution time, ExecuteTestCase reads these to run npx playwright test.
+				// Annotate framework_runtime_required steps with the provenance needed
+				// by the CLI runner: repo root, spec file, and the fallback CLI command
+				// derived from the adapter (e.g. "npx playwright test", "mvn test").
 				if sem.NodeType == NodeFrameworkRuntime {
 					if repoDir != "" {
 						step.Metadata["repo_dir"] = repoDir
 					}
-					// spec_file: relative path within repo, derived from provenance source file.
 					specFile := sem.Provenance.SourceFile
 					if specFile == "" {
 						specFile = test.SourceFile
 					}
 					step.Metadata["spec_file"] = specFile
+					if caps.FallbackRuntimeCmd != "" {
+						step.Metadata["fallback_cmd"] = caps.FallbackRuntimeCmd
+					}
+					if index.Framework != "" {
+						step.Metadata["runtime_framework"] = index.Framework
+					}
+					if wf.SuiteName != "" {
+						step.Metadata["test_class"] = wf.SuiteName
+					}
+					if tw.Name != "" {
+						step.Metadata["test_method"] = tw.Name
+					}
 				}
 
 				// Rewrite testIdAttribute if custom
@@ -188,10 +225,70 @@ func BuildWorkflows(model *SemanticModel, index *FileIndex, cache *ASTCache, rep
 						step.Selector = resolved
 						step.SelectorType = "css"
 						step.Target = resolved
+					} else {
+						// POM selector could not be statically resolved (parameterized method
+						// or class field not found). Branch by execution mode.
+						if step.Metadata == nil {
+							step.Metadata = make(map[string]interface{})
+						}
+						// Always preserve provenance for debugging/export.
+						step.Metadata["pom_original_selector"] = step.Selector
+
+						if executionMode == "native" {
+							// Native path: mark as unresolved_locator so the UI shows the
+							// red banner and the executor refuses the raw string as a DOM selector.
+							step.Type = "unresolved_locator"
+							step.Metadata["unresolved"] = true
+							step.Metadata["reason_code"] = string(ReasonPOMSelectorUnresolved)
+							step.Metadata["import_note"] = "POM selector could not be statically resolved. Edit this step to replace it with a concrete CSS/role selector."
+							if step.Description == "" {
+								step.Description = fmt.Sprintf("Unresolved locator: %s", step.Selector)
+							}
+						} else {
+							// Framework-runtime path: the raw POM call is valid when run via
+							// npx playwright test. Show a human-readable label in the UI; all
+							// provenance stays in metadata so the step remains inspectable and
+							// exportable. Clear the live selector so native chromedp can never
+							// accidentally receive it as a DOM selector.
+							step.Metadata["pom_unresolved"] = true
+							step.Metadata["reason_code"] = string(ReasonFrameworkRuntimeRequired)
+							step.Metadata["import_note"] = "Selector is a POM method call; executed by the framework runtime."
+							if step.Description == "" {
+								step.Description = buildPOMLabel(step.Action, step.Selector)
+							}
+							step.Selector = ""
+							step.SelectorType = ""
+						}
 					}
 				}
 
+				if !isMeaningfulStep(step) {
+					continue
+				}
 				tw.Steps = append(tw.Steps, step)
+			}
+
+			// Selenium: @BeforeMethod setUp() calls driver.get(url) but is excluded from
+			// step extraction. If BaseURL was resolved from those setup methods, inject a
+			// synthetic navigate step as step 1 so the runner doesn't open about:blank.
+			if index.Framework == "selenium" && suiteBaseURL != "" && !hasNavigateStep(tw.Steps) {
+				navStep := models.TestStep{
+					StepNumber:  1,
+					Type:        "navigate",
+					Action:      "navigate",
+					URL:         suiteBaseURL,
+					Description: fmt.Sprintf("Navigate to %s", suiteBaseURL),
+					Target:      suiteBaseURL,
+					Metadata: map[string]interface{}{
+						"source":      "selenium_setup_inferred",
+						"import_note": "Inferred from @BeforeMethod driver.get() — setup lifecycle excluded from step extraction.",
+					},
+				}
+				// Prepend and renumber
+				tw.Steps = append([]models.TestStep{navStep}, tw.Steps...)
+				for i := range tw.Steps {
+					tw.Steps[i].StepNumber = i + 1
+				}
 			}
 
 			// For data-driven tests: substitute any remaining {{varName}} placeholders in
@@ -257,7 +354,7 @@ func BuildWorkflows(model *SemanticModel, index *FileIndex, cache *ASTCache, rep
 			tw.Priority = detectWorkflowPriority(test.Name, tw.Tags)
 
 			// Classify test and detect unsupported patterns
-			tw.Classification, tw.UnsupportedPatterns = classifyTestNature(tw.Steps, allSteps)
+			tw.Classification, tw.UnsupportedPatterns = classifyTestNature(tw.Steps, allSteps, networkRouteActionsMap, frameworkRuntimeActionsMap)
 
 			// Extract structured route details from network routing steps
 			tw.RouteDetails = extractRouteDetails(tw.Steps, test.SourceFile)
@@ -268,10 +365,13 @@ func BuildWorkflows(model *SemanticModel, index *FileIndex, cache *ASTCache, rep
 			if len(tw.UnsupportedPatterns) > 0 {
 				for _, pat := range tw.UnsupportedPatterns {
 					tw.UnresolvedDeps = append(tw.UnresolvedDeps, UnresolvedDependency{
-						Kind:       "unsupported_pattern",
+						// framework_runtime_pattern: a Playwright API that cannot be
+						// translated to native step replay but is fully executable via
+						// npx playwright test (Playwright CLI). Not a broken import.
+						Kind:       "framework_runtime_pattern",
 						Name:       pat,
 						SourceFile: test.SourceFile,
-						Reason:     "wrapper/assertion pattern could not be fully expanded",
+						Reason:     "Playwright framework API — runs via CLI, not native step replay",
 					})
 				}
 			}
@@ -394,6 +494,7 @@ func semanticToTestStep(sem SemanticStep, stepNum int, baseURL string, defaultHe
 		}
 		step.Metadata["network_action"] = sem.Action
 		step.Metadata["non_executable"] = true
+		step.Metadata["reason_code"] = string(ReasonFrameworkRuntimeRequired)
 		step.Metadata["import_note"] = "Network routing pattern detected. This step validates network behavior and cannot be converted to a UI step."
 		// Propagate structured route metadata from AST parser
 		if sem.Metadata != nil {
@@ -621,16 +722,20 @@ func computeWorkflowImportState(tw TestWorkflow) ImportState {
 	if hasRuntimeVarNoProducer {
 		return StatePartialImport
 	}
-	if len(tw.UnsupportedPatterns) > 0 {
-		return StatePartialImport
-	}
 	if len(tw.UnresolvedHelpers) > 0 {
 		return StatePartialImport
 	}
-	// Tests with repo_runtime_required steps can run — just not natively.
-	// Return StateRepoRuntime rather than partial so they don't appear broken.
-	if hasRepoRuntime {
-		return StateRepoRuntime
+	// Tests with Playwright framework-runtime patterns (page.route(), browser.newContext(),
+	// context.newPage(), page.waitForResponse(), etc.) or repo_runtime_required steps
+	// can still run — just not as native step-by-step replay.
+	// Return StateRepoRuntime so they are not shown as broken imports.
+	// If no repo is available (RepoDir==""), fall back to StatePartialImport since
+	// there is no CLI fallback path.
+	if len(tw.UnsupportedPatterns) > 0 || hasRepoRuntime {
+		if tw.RepoDir != "" {
+			return StateRepoRuntime
+		}
+		return StatePartialImport
 	}
 	if tw.Confidence >= 80 || tw.Confidence == 0 {
 		return StateFullyImported
@@ -801,8 +906,11 @@ func adjustConfidenceForReplayability(base int, tw TestWorkflow) int {
 			score -= 20
 		case "helper":
 			score -= 12
-		case "wrapper_pattern", "unsupported_pattern":
+		case "wrapper_pattern":
 			score -= 10
+		case "framework_runtime_pattern":
+			// Can still run via Playwright CLI — minor penalty only
+			score -= 3
 		case "env_var":
 			score -= 8
 		case "auth_setup":
@@ -816,7 +924,8 @@ func adjustConfidenceForReplayability(base int, tw TestWorkflow) int {
 	}
 
 	if len(tw.UnsupportedPatterns) > 0 {
-		score -= 8
+		// Framework-runtime patterns: test runs via CLI, small penalty
+		score -= 3
 	}
 
 	if score < 0 {
@@ -850,33 +959,10 @@ func classifyEmptyReason(allSteps []SemanticStep) EmptyTestReason {
 
 // ─── Test Classification ───────────────────────────────────────
 
-// networkRouteActions are step actions that indicate network routing/interception.
-var networkRouteActions = map[string]string{
-	"set_route_handler":    "page.route()",
-	"route_from_har":       "page.routeFromHAR()",
-	"remove_route_handler": "page.unroute()",
-	"wait_for_response":    "page.waitForResponse()",
-	"wait_for_request":     "page.waitForRequest()",
-	"context_dispose":      "context.dispose()",
-	"route_fulfill":        "route.fulfill()",
-	"route_abort":          "route.abort()",
-	"route_continue":       "route.continue()",
-	"route_fetch":          "route.fetch()",
-	"request_fetch":        "page.request.fetch()",
-}
-
-// frameworkRuntimeActions are step actions that require the full framework runtime adapter.
-// Kept separate from networkRouteActions to avoid conflating network interception
-// with multi-context / evaluate patterns.
-var frameworkRuntimeActions = map[string]string{
-	"new_page_in_context":   "context.newPage() [multi-context]",
-	"new_browser_context":   "browser.newContext() [browser context control]",
-	"evaluate_complex":      "locator.evaluate() [complex fn or XPath selector]",
-	"repo_runtime_required": "helper() [runs via Playwright CLI repo runtime]",
-}
-
 // classifyTestNature determines the classification and unsupported patterns of a test.
-func classifyTestNature(steps []models.TestStep, semanticSteps []SemanticStep) (TestClassification, []string) {
+// networkRouteActions and frameworkRuntimeActions come from the active adapter so
+// Playwright-specific API names never appear in Selenium import output.
+func classifyTestNature(steps []models.TestStep, semanticSteps []SemanticStep, networkRouteActions, frameworkRuntimeActions map[string]string) (TestClassification, []string) {
 	hasUI := false
 	hasAPI := false
 	hasNetwork := false
@@ -995,6 +1081,56 @@ func extractRouteDetails(steps []models.TestStep, sourceFile string) []RouteDeta
 		details = append(details, rd)
 	}
 	return details
+}
+
+// isMeaningfulStep returns false for setup artifacts that should not appear
+// in the visible step list.
+//
+// Suppressed:
+//   - network_route/new_context — browser/request context creation from beforeEach
+//     or fixtures; this is Playwright setup machinery, not a user action.
+//   - assert steps with no selector, target, or value — blank assertions where the
+//     subject could not be resolved during import (e.g. "Assert to be").
+func hasNavigateStep(steps []models.TestStep) bool {
+	for _, s := range steps {
+		if s.Type == "navigate" {
+			return true
+		}
+	}
+	return false
+}
+
+func isMeaningfulStep(step models.TestStep) bool {
+	if step.Type == "network_route" && step.Action == "new_context" {
+		return false
+	}
+	if (step.Type == "assert" || strings.HasPrefix(step.Type, "assert")) &&
+		step.Selector == "" && step.Target == "" && step.Value == "" {
+		return false
+	}
+	return true
+}
+
+// buildPOMLabel derives a human-readable step label from a POM method call string.
+// e.g. action="click", selector="homePage.productId(productId)" → "Click product id (from setup data)"
+func buildPOMLabel(action, selector string) string {
+	// Strip argument list: "homePage.productId(productId)" → "homePage.productId"
+	clean := selector
+	if idx := strings.Index(clean, "("); idx != -1 {
+		clean = clean[:idx]
+	}
+	// Extract method name after last dot
+	method := clean
+	if dot := strings.LastIndex(clean, "."); dot >= 0 {
+		method = clean[dot+1:]
+	}
+	// Convert camelCase to words: "productId" → "product id"
+	re := regexp.MustCompile(`([a-z])([A-Z])`)
+	label := strings.ToLower(re.ReplaceAllString(method, "${1} ${2}"))
+	if action != "" {
+		return strings.ToUpper(action[:1]) + action[1:] + " " + label + " (from setup data)"
+	}
+	return strings.ToUpper(label[:1]) + label[1:] + " (from setup data)"
 }
 
 // resolvePOMSelector takes a POM-style selector string (e.g. "homePage.addToCart"

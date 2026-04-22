@@ -44,9 +44,15 @@ func RunImportPipeline(ctx context.Context, config *ImportConfig) (*ImportResult
 		return nil, err
 	}
 
+	// ── Framework detection ────────────────────────────────────
+	adapter, err := selectAdapter(config.RepoDir, config.FrameworkHint)
+	if err != nil {
+		return nil, fmt.Errorf("framework detection failed: %w", err)
+	}
+
 	// ── Stage 1: Repo Scanner ──────────────────────────────────
 	t1 := startStage("Stage 1: Scanning repository")
-	index, scanWarnings := ScanRepository(config.RepoDir)
+	index, caps, scanWarnings := adapter.Scan(config.RepoDir)
 	allWarnings = append(allWarnings, scanWarnings...)
 
 	if len(index.SpecFiles) == 0 {
@@ -81,8 +87,17 @@ func RunImportPipeline(ctx context.Context, config *ImportConfig) (*ImportResult
 		len(graph.Edges), len(graph.ResolvedFiles))
 
 	// ── Stage 3: AST Parser ────────────────────────────────────
+	// Dispatch based on index.Framework (set by adapter.Scan) so Selenium and
+	// future non-JS frameworks never enter the Node.js parser path.
 	t3 := startStage("Stage 3: Parsing files (AST)")
-	cache, parseWarnings := ParseFiles(index, graph)
+	var cache *ASTCache
+	var parseWarnings []string
+	switch index.Framework {
+	case "selenium":
+		cache, parseWarnings = ParseSeleniumFiles(index, graph)
+	default:
+		cache, parseWarnings = ParseFiles(index, graph)
+	}
 	allWarnings = append(allWarnings, parseWarnings...)
 
 	if len(cache.Files) == 0 {
@@ -102,8 +117,10 @@ func RunImportPipeline(ctx context.Context, config *ImportConfig) (*ImportResult
 	fmt.Printf("[pipeline]   → %d standalone helpers extracted from imported files\n", len(standaloneHelpers.Functions))
 
 	// ── Stage 4: Semantic Analyser ─────────────────────────────
+	// AnalyzeSemanticsForFramework dispatches to the correct path — Selenium
+	// semantic logic never touches the Playwright path and vice versa.
 	t4 := startStage("Stage 4: Analysing semantics")
-	model, semWarnings := AnalyzeSemantics(cache, index)
+	model, semWarnings := AnalyzeSemanticsForFramework(cache, index)
 	allWarnings = append(allWarnings, semWarnings...)
 
 	if len(model.Suites) == 0 {
@@ -140,7 +157,7 @@ func RunImportPipeline(ctx context.Context, config *ImportConfig) (*ImportResult
 
 	// ── Stage 4c: Helper Resolver ──────────────────────────────
 	t4c := startStage("Stage 4c: Resolving helper methods")
-	model, helperWarnings := ResolveHelpers(model, fixtureMap, standaloneHelpers)
+	model, helperWarnings := ResolveHelpers(model, fixtureMap, standaloneHelpers, index.Framework)
 	allWarnings = append(allWarnings, helperWarnings...)
 	stages = append(stages, t4c.success(map[string]int{"warnings": len(helperWarnings)}))
 	if err := checkCancelled(); err != nil {
@@ -172,7 +189,7 @@ func RunImportPipeline(ctx context.Context, config *ImportConfig) (*ImportResult
 
 	// ── Stage 5: Workflow Builder ──────────────────────────────
 	t5 := startStage("Stage 5: Building workflows")
-	workflows, wfWarnings := BuildWorkflows(model, index, cache, config.RepoDir)
+	workflows, wfWarnings := BuildWorkflows(model, index, cache, config.RepoDir, adapter, caps)
 	allWarnings = append(allWarnings, wfWarnings...)
 
 	totalTests := 0
@@ -241,12 +258,14 @@ func RunImportPipeline(ctx context.Context, config *ImportConfig) (*ImportResult
 
 	// ── Stage 8: Result Builder ────────────────────────────────
 	t8 := startStage("Stage 8: Building result")
-	result := BuildResult(index, graph, workflows, classified, detectedTestData, executionPlan, allWarnings, allErrors)
+	result := BuildResult(index, graph, workflows, classified, detectedTestData, executionPlan, allWarnings, allErrors, adapter.IsBrowserBuiltin)
 	stages = append(stages, t8.success(map[string]int{
 		"suites": result.Stats.Suites,
 		"tests":  result.Stats.TestCases,
 		"steps":  result.Stats.Steps,
 	}))
+
+	result.FallbackRuntimeCmd = caps.FallbackRuntimeCmd
 
 	// Attach pipeline trace
 	pipelineEnd := time.Now()

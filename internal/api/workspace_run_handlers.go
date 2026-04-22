@@ -1,0 +1,238 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/plate-platform/assure-api/internal/services"
+)
+
+// ─── In-memory registry ───────────────────────────────────────────────────────
+
+type activeRunRegistry struct {
+	mu   sync.Mutex
+	runs map[string]*services.RunHandle
+}
+
+func newActiveRunRegistry() *activeRunRegistry {
+	return &activeRunRegistry{runs: make(map[string]*services.RunHandle)}
+}
+
+func (r *activeRunRegistry) add(h *services.RunHandle) {
+	r.mu.Lock()
+	r.runs[h.ID] = h
+	r.mu.Unlock()
+}
+
+func (r *activeRunRegistry) get(id string) (*services.RunHandle, bool) {
+	r.mu.Lock()
+	h, ok := r.runs[id]
+	r.mu.Unlock()
+	return h, ok
+}
+
+func (r *activeRunRegistry) remove(id string) {
+	r.mu.Lock()
+	delete(r.runs, id)
+	r.mu.Unlock()
+}
+
+// ─── Start run ────────────────────────────────────────────────────────────────
+
+type StartWorkspaceRunInput struct {
+	ProjectID string `path:"projectId"`
+	Body      struct {
+		FilePath   string `json:"file_path,omitempty"`
+		TestClass  string `json:"test_class,omitempty"`
+		TestMethod string `json:"test_method,omitempty"`
+	}
+}
+
+type StartWorkspaceRunOutput struct {
+	Body struct {
+		RunID       string `json:"run_id"`
+		BuildTool   string `json:"build_tool"`
+		TargetClass string `json:"target_class,omitempty"`
+	}
+}
+
+func (s *Server) StartWorkspaceRun(ctx context.Context, input *StartWorkspaceRunInput) (*StartWorkspaceRunOutput, error) {
+	ws, workDir, err := s.resolveWorkspace(input.ProjectID)
+	if err != nil {
+		return nil, err
+	}
+	if ws.Status == "stale" {
+		return nil, fmt.Errorf("workspace is stale — re-import the project to refresh")
+	}
+
+	buildTool, executable := services.DetectBuildTool(workDir)
+	if executable == "" {
+		return nil, fmt.Errorf("could not detect build tool in workspace (no pom.xml, build.gradle, or requirements.txt found)")
+	}
+
+	// Derive target class
+	targetClass := input.Body.TestClass
+	filePath := input.Body.FilePath
+	if targetClass == "" && filePath != "" {
+		switch buildTool {
+		case "maven", "gradle":
+			targetClass = services.DeriveJavaFQN(filePath)
+		case "pytest":
+			// For pytest, pass the file path directly as the test target
+			targetClass = filePath
+		}
+	}
+
+	testMethod := input.Body.TestMethod
+	args := services.BuildArgs(executable, buildTool, targetClass, testMethod)
+
+	runner := services.NewRepoCLIRunner()
+	handle := runner.Start(workDir, buildTool, args)
+	handle.ProjectID = input.ProjectID
+
+	s.runRegistry.add(handle)
+
+	// Goroutine: remove from registry 30s after process exits, regardless of
+	// whether any SSE client is connected.
+	go func() {
+		<-handle.Done
+		time.Sleep(30 * time.Second)
+		s.runRegistry.remove(handle.ID)
+	}()
+
+	out := &StartWorkspaceRunOutput{}
+	out.Body.RunID = handle.ID
+	out.Body.BuildTool = buildTool
+	out.Body.TargetClass = targetClass
+	return out, nil
+}
+
+// ─── Cancel run ───────────────────────────────────────────────────────────────
+
+type CancelWorkspaceRunInput struct {
+	ProjectID string `path:"projectId"`
+	RunID     string `path:"runId"`
+}
+
+type CancelWorkspaceRunOutput struct{}
+
+func (s *Server) CancelWorkspaceRun(ctx context.Context, input *CancelWorkspaceRunInput) (*CancelWorkspaceRunOutput, error) {
+	handle, ok := s.runRegistry.get(input.RunID)
+	if !ok || handle.ProjectID != input.ProjectID {
+		return nil, fmt.Errorf("run not found")
+	}
+	handle.Cancel()
+	s.runRegistry.remove(input.RunID)
+	return &CancelWorkspaceRunOutput{}, nil
+}
+
+// ─── SSE stream ───────────────────────────────────────────────────────────────
+
+// StreamWorkspaceRun is a raw Gin handler (not Huma) because Huma cannot
+// stream SSE. Auth is handled by the caller via ?token= query param promotion
+// in the auth middleware before this handler runs.
+func (s *Server) StreamWorkspaceRun(c *gin.Context) {
+	projectID := c.Param("projectId")
+	runID := c.Param("runId")
+
+	handle, ok := s.runRegistry.get(runID)
+	// Ownership: runId must belong to the projectId in the URL.
+	// Return 404 (not 403) so callers cannot probe for run IDs from other projects.
+	if !ok || handle.ProjectID != projectID {
+		c.Status(http.StatusNotFound)
+		return
+	}
+
+	c.Header("Content-Type", "text/event-stream")
+	c.Header("Cache-Control", "no-cache")
+	c.Header("Connection", "keep-alive")
+	c.Header("X-Accel-Buffering", "no") // disable nginx buffering
+	c.Header("Access-Control-Allow-Origin", "*")
+
+	flusher, ok := c.Writer.(http.Flusher)
+	if !ok {
+		c.Status(http.StatusInternalServerError)
+		return
+	}
+
+	// Send an initial connected event
+	connData, _ := json.Marshal(map[string]string{"status": "connected", "run_id": runID})
+	fmt.Fprintf(c.Writer, "event: connected\ndata: %s\n\n", connData)
+	flusher.Flush()
+
+	keepalive := time.NewTicker(15 * time.Second)
+	defer keepalive.Stop()
+
+	for {
+		select {
+		case line, open := <-handle.Lines:
+			if !open {
+				// Channel closed — process ended, send done event
+				s.sendDoneEvent(c.Writer, flusher, handle)
+				// Do NOT remove from registry here — the cleanup goroutine handles that.
+				return
+			}
+			lineData, _ := json.Marshal(line)
+			fmt.Fprintf(c.Writer, "data: %s\n\n", lineData)
+			flusher.Flush()
+
+		case <-handle.Done:
+			s.sendDoneEvent(c.Writer, flusher, handle)
+			return
+
+		case <-keepalive.C:
+			fmt.Fprintf(c.Writer, ": keepalive\n\n")
+			flusher.Flush()
+
+		case <-c.Request.Context().Done():
+			// Browser disconnected early — do NOT cancel the run or remove from registry.
+			// The cleanup goroutine removes the entry when the process finishes.
+			return
+		}
+	}
+}
+
+func (s *Server) sendDoneEvent(w http.ResponseWriter, flusher http.Flusher, handle *services.RunHandle) {
+	handle.Mu.Lock()
+	donePayload := map[string]interface{}{
+		"passed":     handle.Passed,
+		"cancelled":  handle.Cancelled,
+		"build_tool": handle.BuildTool,
+		"duration_ms": time.Since(handle.StartedAt).Milliseconds(),
+	}
+	if handle.Error != "" {
+		donePayload["error"] = handle.Error
+	}
+	handle.Mu.Unlock()
+
+	data, _ := json.Marshal(donePayload)
+	fmt.Fprintf(w, "event: done\ndata: %s\n\n", data)
+	flusher.Flush()
+}
+
+// ─── helpers ─────────────────────────────────────────────────────────────────
+
+// isTestFile returns the base class/module name if the file looks like a test,
+// or empty string for non-test files. Used by the frontend guard, not the backend.
+// Kept here as documentation of the naming conventions the frontend enforces.
+func isTestFilePath(relPath string) string {
+	name := filepath.Base(relPath)
+	// Java: *Test.java, *Tests.java, *IT.java, *Spec.java
+	for _, suffix := range []string{"Test.java", "Tests.java", "IT.java", "Spec.java"} {
+		if strings.HasSuffix(name, suffix) {
+			return strings.TrimSuffix(name, ".java")
+		}
+	}
+	// Python: test_*.py, *_test.py
+	if strings.HasPrefix(name, "test_") || strings.HasSuffix(name, "_test.py") {
+		return strings.TrimSuffix(name, ".py")
+	}
+	return ""
+}

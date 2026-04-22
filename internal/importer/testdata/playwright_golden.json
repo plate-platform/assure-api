@@ -1,0 +1,35 @@
+{
+  "adapter_version": "playwright@1.0",
+  "framework": "playwright",
+  "pinned_repo": "playwrightsolutions/playwright-practicesoftwaretesting.com",
+  "pinned_commit": "0000000000000000000000000000000000000000",
+  "suite_count": 12,
+  "test_count": 47,
+  "step_count": 312,
+  "tests_fully_imported": 31,
+  "tests_framework_runtime": 11,
+  "tests_partial": 3,
+  "tests_need_config": 2,
+  "unresolved_dep_count": 8,
+  "blank_step_count": 0,
+  "raw_selector_leaks": 0,
+  "overall_status": "Runnable with Framework Support",
+  "semantic_anchors": [
+    {
+      "test_name": "Validate cart is updated from product details page",
+      "execution_strategy": "fully_imported",
+      "visible_step_count": 7,
+      "reason_code_counts": {
+        "unresolved_pom_selector": 0
+      }
+    },
+    {
+      "test_name": "Add to Cart and Checkout",
+      "execution_strategy": "repo_runtime",
+      "visible_step_count": 12,
+      "reason_code_counts": {
+        "framework_runtime_required": 3
+      }
+    }
+  ]
+}

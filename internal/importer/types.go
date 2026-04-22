@@ -15,6 +15,9 @@ type ImportConfig struct {
 	ProjectName     string // Custom project name (defaults to repo name)
 	AIAPIKey        string // OpenAI API key for AI helper expansion (optional)
 	AIModel         string // Model to use (defaults to gpt-4o)
+	// FrameworkHint bypasses automatic detection and forces a specific adapter.
+	// Valid values: "playwright", "selenium". Leave empty for auto-detection.
+	FrameworkHint string
 }
 
 // ─── Stage 1: Repo Scanner ─────────────────────────────────────
@@ -50,6 +53,7 @@ type FileIndex struct {
 	// Discovered configuration from playwright.config / package.json
 	Framework       string
 	Language        string
+	AdapterVersion  string // e.g. "playwright@1.0"; set by adapter.Scan()
 	BaseURL         string
 	TestDir         string
 	TestIdAttribute string
@@ -330,6 +334,8 @@ type TestWorkflow struct {
 	SourceFile          string
 	SourceLine          int
 	RepoDir             string // absolute path to the Playwright project root (for CLI fallback)
+	Framework           string // framework that produced this workflow (e.g. "playwright")
+	AdapterVersion      string // adapter version stamp (e.g. "playwright@1.0")
 	TestType            string // e2e, api, component
 	Tags                []string
 	Priority            string
@@ -455,9 +461,30 @@ type TestDetail struct {
 	DataDriven            *SemanticTestDataDriven `json:"data_driven,omitempty"`
 }
 
+// UnresolvedReasonCode is a stable, machine-readable code explaining why a step
+// could not be fully resolved. Used in CI contract checks and metrics dashboards.
+// The import_note field carries the human-readable version; reason_code is the
+// stable key that contracts and CI check.
+type UnresolvedReasonCode string
+
+const (
+	ReasonPOMSelectorUnresolved    UnresolvedReasonCode = "unresolved_pom_selector"
+	ReasonHelperNotInlined         UnresolvedReasonCode = "helper_not_inlined"
+	ReasonFixtureMissing           UnresolvedReasonCode = "fixture_missing"
+	ReasonEnvVarMissing            UnresolvedReasonCode = "env_var_missing"
+	ReasonFrameworkRuntimeRequired UnresolvedReasonCode = "framework_runtime_required"
+	ReasonEvaluateComplex          UnresolvedReasonCode = "evaluate_complex"
+	ReasonUnknown                  UnresolvedReasonCode = "unknown"
+)
+
 // ImportResult is the final output of the entire import pipeline.
 // The API handler maps this to HTTP response and database records.
 type ImportResult struct {
+	// Framework provenance
+	Framework          string `json:"framework,omitempty"`
+	AdapterVersion     string `json:"adapter_version,omitempty"`
+	FallbackRuntimeCmd string `json:"fallback_runtime_cmd,omitempty"` // e.g. "mvn test", "npx playwright test"
+
 	// Discovered metadata
 	FileIndex       *FileIndex
 	DependencyGraph *DependencyGraph
@@ -512,23 +539,26 @@ type ImportResult struct {
 
 // RunReadiness summarizes how many tests are ready to execute.
 type RunReadiness struct {
-	PercentReady       int    `json:"percent_ready"`
-	TestsReady         int    `json:"tests_ready"`
-	TestsNeedConfig    int    `json:"tests_need_config"`
-	TestsPartial       int    `json:"tests_partial"`
-	TestsRequireReview int    `json:"tests_require_review"`
-	Total              int    `json:"total"`
-	ReplayabilityLabel string `json:"replayability_label,omitempty"`
+	PercentReady          int    `json:"percent_ready"`           // native-only coverage %
+	PercentRunnable       int    `json:"percent_runnable"`        // native + framework-runtime coverage %
+	TestsReady            int    `json:"tests_ready"`             // fully translated, native step replay
+	TestsFrameworkRuntime int    `json:"tests_framework_runtime"` // runnable via Playwright CLI
+	TestsNeedConfig       int    `json:"tests_need_config"`
+	TestsPartial          int    `json:"tests_partial"`
+	TestsRequireReview    int    `json:"tests_require_review"`
+	Total                 int    `json:"total"`
+	ReplayabilityLabel    string `json:"replayability_label,omitempty"`
 }
 
 // PartialImportDetails summarizes unresolved items that prevent
 // full replayability and should be reviewed by the user.
 type PartialImportDetails struct {
-	UnresolvedHelpers     []string `json:"unresolved_helpers,omitempty"`
-	MissingFixtures       []string `json:"missing_fixtures,omitempty"`
-	MissingEnvVars        []string `json:"missing_env_vars,omitempty"`
-	RetryWrappers         []string `json:"retry_wrappers,omitempty"`
-	UnsupportedPatterns   []string `json:"unsupported_patterns,omitempty"`
-	AuthSetupDependencies []string `json:"auth_setup_dependencies,omitempty"`
-	UnresolvedAssertions  []string `json:"unresolved_assertions,omitempty"`
+	UnresolvedHelpers        []string `json:"unresolved_helpers,omitempty"`
+	MissingFixtures          []string `json:"missing_fixtures,omitempty"`
+	MissingEnvVars           []string `json:"missing_env_vars,omitempty"`
+	RetryWrappers            []string `json:"retry_wrappers,omitempty"`
+	UnsupportedPatterns      []string `json:"unsupported_patterns,omitempty"`
+	FrameworkRuntimePatterns []string `json:"framework_runtime_patterns,omitempty"` // runnable via Playwright CLI
+	AuthSetupDependencies    []string `json:"auth_setup_dependencies,omitempty"`
+	UnresolvedAssertions     []string `json:"unresolved_assertions,omitempty"`
 }

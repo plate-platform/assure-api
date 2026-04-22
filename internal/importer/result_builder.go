@@ -15,6 +15,9 @@ import (
 // Output: *ImportResult
 
 // BuildResult assembles the final import result from all pipeline stage outputs.
+// isBrowserBuiltin is adapter.IsBrowserBuiltin — passed in so result_builder has
+// no framework-specific knowledge; it only uses the function to decide whether a
+// dependency name is a built-in API call rather than a missing fixture.
 func BuildResult(
 	index *FileIndex,
 	graph *DependencyGraph,
@@ -24,8 +27,11 @@ func BuildResult(
 	executionPlan *ExecutionPlan,
 	pipelineWarnings []string,
 	pipelineErrors []string,
+	isBrowserBuiltin func(string) bool,
 ) *ImportResult {
 	result := &ImportResult{
+		Framework:        index.Framework,
+		AdapterVersion:   index.AdapterVersion,
 		FileIndex:        index,
 		DependencyGraph:  graph,
 		Workflows:        workflows,
@@ -109,7 +115,7 @@ func BuildResult(
 	}
 
 	// Pre-run validation
-	result.Validation = computeValidation(classified, index, result)
+	result.Validation = computeValidation(classified, index, result, isBrowserBuiltin)
 
 	// Run readiness
 	result.RunReadiness = computeRunReadiness(result)
@@ -140,6 +146,7 @@ func computeProjectState(result *ImportResult) ImportState {
 	hasPartial := false
 	hasSourceOnly := false
 	hasNeedsConfig := false
+	hasRepoRuntime := false
 
 	for _, sd := range result.SuiteDetails {
 		for _, td := range sd.Tests {
@@ -150,6 +157,8 @@ func computeProjectState(result *ImportResult) ImportState {
 				hasPartial = true
 			case StateNeedsConfig:
 				hasNeedsConfig = true
+			case StateRepoRuntime:
+				hasRepoRuntime = true
 			}
 		}
 	}
@@ -163,6 +172,10 @@ func computeProjectState(result *ImportResult) ImportState {
 	if hasPartial || hasSourceOnly {
 		return StatePartialImport
 	}
+	// All tests run via Playwright CLI — not partial, but not natively replayable
+	if hasRepoRuntime && !hasPartial && !hasSourceOnly {
+		return StateRepoRuntime
+	}
 	if result.Validation != nil && !result.Validation.IsRunnable {
 		return StateNeedsConfig
 	}
@@ -171,7 +184,9 @@ func computeProjectState(result *ImportResult) ImportState {
 
 // computeValidation checks for missing secrets, env vars, and auth
 // requirements that would prevent tests from running.
-func computeValidation(classified *models.ClassifiedVariables, index *FileIndex, result *ImportResult) *ImportValidation {
+// isBrowserBuiltin is adapter.IsBrowserBuiltin, used to distinguish built-in
+// framework API calls from genuinely missing fixtures.
+func computeValidation(classified *models.ClassifiedVariables, index *FileIndex, result *ImportResult, isBrowserBuiltin func(string) bool) *ImportValidation {
 	v := &ImportValidation{IsRunnable: true}
 
 	if classified != nil {
@@ -204,7 +219,7 @@ func computeValidation(classified *models.ClassifiedVariables, index *FileIndex,
 		for _, sd := range result.SuiteDetails {
 			for _, td := range sd.Tests {
 				for _, dep := range td.UnresolvedDeps {
-					if dep.Kind == "fixture" && dep.Name != "" && !isBrowserAPICall(dep.Name) {
+					if dep.Kind == "fixture" && dep.Name != "" && !isBrowserBuiltinCheck(dep.Name, isBrowserBuiltin) {
 						fixtureSet[dep.Name] = true
 					}
 				}
@@ -253,6 +268,9 @@ func computeImportStatus(tw TestWorkflow) string {
 	}
 	if tw.ImportState == StateNeedsConfig {
 		return "needs_review"
+	}
+	if tw.ImportState == StateRepoRuntime {
+		return "framework_runtime"
 	}
 	if tw.ImportState == StatePartialImport {
 		return "partial"
@@ -547,7 +565,11 @@ func InferBaseURL(workflows []Workflow) string {
 	return ""
 }
 
-// computeRunReadiness calculates how many tests are ready to execute.
+// computeRunReadiness calculates how many tests are ready to execute,
+// split into three buckets:
+//   - TestsReady: fully translated, runs via native step replay
+//   - TestsFrameworkRuntime: runs via Playwright CLI (not native step replay)
+//   - TestsPartial / TestsNeedConfig: genuinely incomplete, needs review
 func computeRunReadiness(result *ImportResult) *RunReadiness {
 	rr := &RunReadiness{}
 	for _, sd := range result.SuiteDetails {
@@ -556,6 +578,8 @@ func computeRunReadiness(result *ImportResult) *RunReadiness {
 			switch td.ImportState {
 			case StateFullyImported:
 				rr.TestsReady++
+			case StateRepoRuntime:
+				rr.TestsFrameworkRuntime++
 			case StateNeedsConfig:
 				rr.TestsNeedConfig++
 			case StatePartialImport:
@@ -573,9 +597,20 @@ func computeRunReadiness(result *ImportResult) *RunReadiness {
 	}
 	if rr.Total > 0 {
 		rr.PercentReady = rr.TestsReady * 100 / rr.Total
+		rr.PercentRunnable = (rr.TestsReady + rr.TestsFrameworkRuntime) * 100 / rr.Total
 	}
 	rr.TestsRequireReview = rr.TestsPartial + rr.TestsNeedConfig
-	rr.ReplayabilityLabel = itoa(rr.TestsReady) + "/" + itoa(rr.Total) + " tests replayable"
+	// Label: show native + framework-runtime breakdown
+	nativeLabel := itoa(rr.TestsReady) + "/" + itoa(rr.Total) + " native"
+	if rr.TestsFrameworkRuntime > 0 {
+		fw := result.Framework
+		if fw == "" {
+			fw = "Playwright"
+		}
+		rr.ReplayabilityLabel = nativeLabel + ", " + itoa(rr.TestsFrameworkRuntime) + " via " + fw + " CLI"
+	} else {
+		rr.ReplayabilityLabel = nativeLabel + " replayable"
+	}
 	return rr
 }
 
@@ -642,6 +677,9 @@ func buildPartialImportDetails(result *ImportResult) *PartialImportDetails {
 					pd.AuthSetupDependencies = append(pd.AuthSetupDependencies, dep.Name)
 				case "wrapper_pattern":
 					pd.RetryWrappers = append(pd.RetryWrappers, dep.Name)
+				case "framework_runtime_pattern":
+					// Playwright API that runs via CLI — separated from truly unsupported patterns
+					pd.FrameworkRuntimePatterns = append(pd.FrameworkRuntimePatterns, dep.Name)
 				case "unsupported_pattern":
 					pd.UnsupportedPatterns = append(pd.UnsupportedPatterns, dep.Name)
 				}
@@ -672,8 +710,11 @@ func buildPartialImportDetails(result *ImportResult) *PartialImportDetails {
 	pd.AuthSetupDependencies = dedupeStrings(pd.AuthSetupDependencies)
 	pd.UnresolvedAssertions = dedupeStrings(pd.UnresolvedAssertions)
 
+	pd.FrameworkRuntimePatterns = dedupeStrings(pd.FrameworkRuntimePatterns)
+
 	if len(pd.UnresolvedHelpers) == 0 && len(pd.MissingFixtures) == 0 && len(pd.MissingEnvVars) == 0 &&
-		len(pd.RetryWrappers) == 0 && len(pd.UnsupportedPatterns) == 0 && len(pd.AuthSetupDependencies) == 0 && len(pd.UnresolvedAssertions) == 0 {
+		len(pd.RetryWrappers) == 0 && len(pd.UnsupportedPatterns) == 0 && len(pd.AuthSetupDependencies) == 0 &&
+		len(pd.UnresolvedAssertions) == 0 && len(pd.FrameworkRuntimePatterns) == 0 {
 		return nil
 	}
 	return pd
@@ -697,11 +738,20 @@ func computeOverallStatus(result *ImportResult) string {
 	if result.ProjectState == StatePartialImport || rr.TestsPartial > 0 {
 		return "Partial Import"
 	}
+	// All tests run via Playwright CLI — runnable but not natively translated
+	if result.ProjectState == StateRepoRuntime ||
+		(rr.TestsFrameworkRuntime > 0 && rr.TestsPartial == 0 && rr.TestsReady == 0) {
+		return "Runnable with Framework Support"
+	}
+	// Mixed: some native, some framework-runtime, none partial
+	if rr.TestsFrameworkRuntime > 0 && rr.TestsPartial == 0 {
+		if len(result.Warnings) == 0 && len(result.Errors) == 0 {
+			return "Import Successful"
+		}
+		return "Import Completed with Warnings"
+	}
 	if rr.TestsReady == rr.Total && len(result.Warnings) == 0 && len(result.Errors) == 0 {
 		return "Import Successful"
-	}
-	if rr.TestsReady == rr.Total {
-		return "Import Completed with Warnings"
 	}
 	return "Import Completed with Warnings"
 }
@@ -720,6 +770,21 @@ func dedupeStrings(items []string) []string {
 		out = append(out, item)
 	}
 	return out
+}
+
+// isBrowserBuiltinCheck extracts the method name from a dependency string like
+// "adminContext.newPage()" and delegates to the adapter-supplied isBrowserBuiltin
+// predicate. Falls back to isBrowserAPICall when fn is nil.
+func isBrowserBuiltinCheck(name string, fn func(string) bool) bool {
+	if fn == nil {
+		return isBrowserAPICall(name)
+	}
+	clean := strings.TrimSuffix(name, "()")
+	dot := strings.LastIndex(clean, ".")
+	if dot < 0 {
+		return false
+	}
+	return fn(clean[dot+1:])
 }
 
 // isBrowserAPICall returns true when the dependency name looks like a Playwright

@@ -14,12 +14,17 @@ import (
 // This stage is framework-aware — it knows which config files and test
 // patterns to look for. Extend this to support Cypress, Selenium, etc.
 
+// PlaywrightAdapterVersion is the canonical version string for the Playwright adapter.
+// Increment this when the Playwright-specific import behavior changes in a breaking way.
+const PlaywrightAdapterVersion = "playwright@1.0"
+
 // ScanRepository walks a cloned repository and builds a FileIndex.
 func ScanRepository(repoDir string) (*FileIndex, []string) {
 	var warnings []string
 	index := &FileIndex{
-		Framework: "playwright",
-		Language:  "typescript",
+		Framework:      "playwright",
+		Language:       "typescript",
+		AdapterVersion: PlaywrightAdapterVersion,
 	}
 
 	// 1. Detect framework config files

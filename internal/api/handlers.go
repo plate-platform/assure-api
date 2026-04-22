@@ -1551,6 +1551,7 @@ type ImportFromGitHubInput struct {
 		RepoURL     string `json:"repo_url" required:"true" doc:"GitHub repository URL"`
 		ProjectName string `json:"project_name,omitempty" doc:"Custom project name (defaults to repo name)"`
 		BaseURL     string `json:"base_url,omitempty" doc:"Override base URL for testing"`
+		Framework   string `json:"framework,omitempty" doc:"Test framework hint (playwright, selenium); auto-detected if omitted"`
 	}
 }
 
@@ -1587,6 +1588,8 @@ type ImportFromGitHubOutput struct {
 		PartialImportDetails *importer.PartialImportDetails  `json:"partial_import_details,omitempty"`
 		ReplayabilitySummary string                          `json:"replayability_summary,omitempty"`
 		TestsRequireReview   int                             `json:"tests_require_review,omitempty"`
+		Framework            string                          `json:"framework,omitempty"`
+		FallbackRuntimeCmd   string                          `json:"fallback_runtime_cmd,omitempty"`
 		Warnings             []string                        `json:"warnings,omitempty"`
 		Errors               []string                        `json:"errors,omitempty"`
 	}
@@ -1672,6 +1675,7 @@ func (s *Server) ImportFromGitHub(ctx context.Context, input *ImportFromGitHubIn
 		RepoURL:         input.Body.RepoURL,
 		BaseURLOverride: input.Body.BaseURL,
 		ProjectName:     input.Body.ProjectName,
+		FrameworkHint:   input.Body.Framework,
 		AIAPIKey:        s.config.AI.OpenAI.APIKey,
 		AIModel:         s.config.AI.OpenAI.Model,
 	})
@@ -1766,7 +1770,7 @@ func (s *Server) ImportFromGitHub(ctx context.Context, input *ImportFromGitHubIn
 			tc := &models.TestCase{
 				SuiteID:     suite.ID,
 				Name:        tw.Name,
-				Description: fmt.Sprintf("Imported from Playwright: %s", tw.Name),
+				Description: fmt.Sprintf("Imported from %s: %s", pipelineResult.Framework, tw.Name),
 				Steps:       steps,
 				Status:      "draft",
 				Priority:    tw.Priority,
@@ -1915,6 +1919,8 @@ func (s *Server) ImportFromGitHub(ctx context.Context, input *ImportFromGitHubIn
 	result.Body.DetectedBaseURL = pipelineResult.DetectedBaseURL
 	result.Body.BaseURLAutoDetected = pipelineResult.BaseURLAutoDetected
 	result.Body.PartialImportDetails = pipelineResult.PartialDetails
+	result.Body.Framework = pipelineResult.Framework
+	result.Body.FallbackRuntimeCmd = pipelineResult.FallbackRuntimeCmd
 	if pipelineResult.RunReadiness != nil {
 		result.Body.ReplayabilitySummary = pipelineResult.RunReadiness.ReplayabilityLabel
 		result.Body.TestsRequireReview = pipelineResult.RunReadiness.TestsRequireReview

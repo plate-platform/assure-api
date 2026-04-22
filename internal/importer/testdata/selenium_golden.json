@@ -1,0 +1,35 @@
+{
+  "adapter_version": "selenium@1.0",
+  "framework": "selenium",
+  "pinned_repo": "",
+  "pinned_commit": "0000000000000000000000000000000000000000",
+  "suite_count": 0,
+  "test_count": 0,
+  "step_count": 0,
+  "tests_fully_imported": 0,
+  "tests_framework_runtime": 0,
+  "tests_partial": 0,
+  "tests_need_config": 0,
+  "unresolved_dep_count": 0,
+  "blank_step_count": 0,
+  "raw_selector_leaks": 0,
+  "overall_status": "Runnable with Framework Support",
+  "semantic_anchors": [
+    {
+      "test_name": "",
+      "execution_strategy": "fully_imported",
+      "visible_step_count": 0,
+      "reason_code_counts": {
+        "unresolved_pom_selector": 0
+      }
+    },
+    {
+      "test_name": "",
+      "execution_strategy": "repo_runtime",
+      "visible_step_count": 0,
+      "reason_code_counts": {
+        "framework_runtime_required": 0
+      }
+    }
+  ]
+}

@@ -24,35 +24,35 @@ import (
 // method calls where possible and recording unresolved helpers.
 // standaloneHelpers provides steps for top-level function calls imported
 // from helper files (e.g. createDefaultTodos(page)); pass nil to skip.
-func ResolveHelpers(model *SemanticModel, fixtures *FixtureMap, standaloneHelpers *StandaloneHelperMap) (*SemanticModel, []string) {
+func ResolveHelpers(model *SemanticModel, fixtures *FixtureMap, standaloneHelpers *StandaloneHelperMap, framework string) (*SemanticModel, []string) {
 	var warnings []string
 
 	for si := range model.Suites {
 		suite := &model.Suites[si]
 
 		// Resolve helpers in beforeEach
-		suite.BeforeEach = resolveStepList(suite.BeforeEach, fixtures, standaloneHelpers, &warnings)
+		suite.BeforeEach = resolveStepList(suite.BeforeEach, fixtures, standaloneHelpers, framework, &warnings)
 
 		// Resolve helpers in afterEach
-		suite.AfterEach = resolveStepList(suite.AfterEach, fixtures, standaloneHelpers, &warnings)
+		suite.AfterEach = resolveStepList(suite.AfterEach, fixtures, standaloneHelpers, framework, &warnings)
 
 		// Resolve helpers in each test
 		for ti := range suite.Tests {
 			test := &suite.Tests[ti]
-			test.Steps = resolveStepList(test.Steps, fixtures, standaloneHelpers, &warnings)
+			test.Steps = resolveStepList(test.Steps, fixtures, standaloneHelpers, framework, &warnings)
 		}
 	}
 
 	// Also resolve global hooks
-	model.GlobalBeforeEach = resolveStepList(model.GlobalBeforeEach, fixtures, standaloneHelpers, &warnings)
-	model.GlobalAfterEach = resolveStepList(model.GlobalAfterEach, fixtures, standaloneHelpers, &warnings)
+	model.GlobalBeforeEach = resolveStepList(model.GlobalBeforeEach, fixtures, standaloneHelpers, framework, &warnings)
+	model.GlobalAfterEach = resolveStepList(model.GlobalAfterEach, fixtures, standaloneHelpers, framework, &warnings)
 
 	return model, warnings
 }
 
 // resolveStepList processes a list of semantic steps, expanding helper
 // calls into inline steps where possible.
-func resolveStepList(steps []SemanticStep, fixtures *FixtureMap, standaloneHelpers *StandaloneHelperMap, warnings *[]string) []SemanticStep {
+func resolveStepList(steps []SemanticStep, fixtures *FixtureMap, standaloneHelpers *StandaloneHelperMap, framework string, warnings *[]string) []SemanticStep {
 	var resolved []SemanticStep
 
 	for _, step := range steps {
@@ -86,7 +86,7 @@ func resolveStepList(steps []SemanticStep, fixtures *FixtureMap, standaloneHelpe
 			// be decomposed into native Assure actions.
 			if standaloneHelpers.FoundFunctions[parts[0]] {
 				*warnings = append(*warnings, fmt.Sprintf("helper %s(): found but 0 translatable steps — preserved as framework_runtime_required", parts[0]))
-				resolved = append(resolved, makePreservedHelperStep(step, parts[0], ""))
+				resolved = append(resolved, makePreservedHelperStep(step, parts[0], "", framework))
 				continue
 			}
 		}
@@ -150,7 +150,7 @@ func resolveStepList(steps []SemanticStep, fixtures *FixtureMap, standaloneHelpe
 			// Preserve as framework_runtime_required — the helper exists, it just can't
 			// be decomposed into native Assure actions.
 			*warnings = append(*warnings, fmt.Sprintf("helper %s.%s(): method body has 0 extractable steps — preserved as framework_runtime_required", objectName, methodName))
-			resolved = append(resolved, makePreservedHelperStep(step, objectName+"."+methodName, ""))
+			resolved = append(resolved, makePreservedHelperStep(step, objectName+"."+methodName, "", framework))
 		}
 	}
 
@@ -418,13 +418,17 @@ func inlineASTSteps(astSteps []parser.ASTStep, objectName, methodName string) []
 // makePreservedHelperStep creates a framework_runtime_required SemanticStep for
 // a helper that was found (definition exists) but could not be translated into
 // native Assure steps. callerLabel is the call expression string shown in the UI.
-func makePreservedHelperStep(original SemanticStep, callerLabel, rawSource string) SemanticStep {
+func makePreservedHelperStep(original SemanticStep, callerLabel, rawSource, framework string) SemanticStep {
+	if framework == "" {
+		framework = "playwright"
+	}
 	meta := make(map[string]interface{})
 	// Carry over existing metadata (e.g. raw_source from the AST parser).
 	for k, v := range original.Metadata {
 		meta[k] = v
 	}
-	meta["framework"] = "playwright"
+	meta["runtime_framework"] = framework
+	meta["framework"] = framework // backwards compat
 	meta["capability"] = "repo_runtime_required"
 	if rawSource != "" {
 		meta["raw_source"] = rawSource
@@ -436,12 +440,12 @@ func makePreservedHelperStep(original SemanticStep, callerLabel, rawSource strin
 		NodeType:    NodeFrameworkRuntime,
 		Action:      "repo_runtime_required",
 		Target:      callerLabel,
-		Description: fmt.Sprintf("Helper %s — will run via Playwright CLI from the original repo. Native translation not available.", callerLabel),
+		Description: fmt.Sprintf("Helper %s — will run via %s runtime from the original repo. Native translation not available.", callerLabel, framework),
 		Metadata:    meta,
 		Provenance:  original.Provenance,
 		Confidence: StepConfidence{
 			Score:  70,
-			Reason: fmt.Sprintf("helper %s found but not natively translatable — runs via Playwright CLI repo runtime", callerLabel),
+			Reason: fmt.Sprintf("helper %s found but not natively translatable — runs via %s runtime", callerLabel, framework),
 		},
 	}
 }

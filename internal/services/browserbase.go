@@ -288,6 +288,19 @@ func refineClickSelector(cssSelector, targetHint string) string {
 	return refined
 }
 
+// pomSelectorRe matches raw POM method calls that are not valid DOM selectors.
+// e.g. "homePage.productId()" or "loginPage.usernameInput(id)"
+var pomSelectorRe = regexp.MustCompile(`^[a-zA-Z_]\w*\.[a-zA-Z_]\w*\s*\(`)
+
+// isPOMSelectorString returns true when sel looks like an unresolved POM method call.
+func isPOMSelectorString(sel string) bool { return pomSelectorRe.MatchString(sel) }
+
+// containsUnresolvedPlaceholder returns true when sel still has a {{...}} template token
+// that was never substituted with a real value at import time.
+func containsUnresolvedPlaceholder(sel string) bool {
+	return strings.Contains(sel, "{{") && strings.Contains(sel, "}}")
+}
+
 // resolvePlaywrightLocator converts Playwright-style selectors (e.g. "getByTestId(search-query)")
 // to real CSS or XPath selectors that chromedp can execute. Passes through already-valid selectors.
 func resolvePlaywrightLocator(selector string) string {
@@ -1482,6 +1495,20 @@ func (s *BrowserbaseService) executeStep(ctx context.Context, step *models.TestS
 	// reach the dedicated case instead of the generic "assert" fallback.
 	if actionType == "assert" && step.Action != "" && step.Action != "assert" {
 		actionType = step.Action
+	}
+
+	// Guard: reject steps that carry import artifacts that were never resolved
+	// to a real DOM selector. Fail fast with a clear message so the user knows
+	// to edit the step, rather than getting a cryptic "element not found" error.
+	if actionType == "unresolved_locator" {
+		label := step.Description
+		if label == "" {
+			label = step.Selector
+		}
+		return fmt.Errorf("step %q has an unresolved locator — edit the step to provide a concrete CSS/role selector", label)
+	}
+	if step.Selector != "" && (isPOMSelectorString(step.Selector) || containsUnresolvedPlaceholder(step.Selector)) {
+		return fmt.Errorf("selector %q is an unresolved import reference — update the step with a concrete CSS/role selector", step.Selector)
 	}
 
 	// Determine selector strategy based on selector format

@@ -30,10 +30,13 @@ browserbase:
   use_local: true
   remote_cdp_url: ""  # Set to ws://browserless:3000 for K8s headless Chrome
 
+execution:
+  inter_request_delay_ms: 1000
+
 ai:
   provider: "gemini"
   openai:
-    api_key: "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"
+    api_key: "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"
     model: "gpt-4o"
   anthropic:
     api_key: "${ANTHROPIC_API_KEY}"
