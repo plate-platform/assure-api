@@ -135,6 +135,10 @@ func resolveBuildTool(buildTool, executable string, dm *DetectionManifest, polic
 		return "", "", fmt.Errorf(
 			"pytest is required but not found. " +
 				"Install pytest on the runner host and ensure it is on PATH")
+	case "playwright":
+		return "", "", fmt.Errorf(
+			"npx is required but not found. " +
+				"Install Node.js on the runner host and ensure it is on PATH")
 	default:
 		return "", "", fmt.Errorf("build tool %q is required but the binary was not found on PATH", buildTool)
 	}

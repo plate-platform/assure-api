@@ -77,7 +77,7 @@ func (s *Server) StartWorkspaceRun(ctx context.Context, input *StartWorkspaceRun
 
 	buildTool, executable := services.DetectBuildTool(workDir)
 	if buildTool == "unknown" {
-		return nil, fmt.Errorf("could not detect build tool in workspace (no pom.xml, build.gradle, or requirements.txt found)")
+		return nil, huma.Error422UnprocessableEntity("could not detect build tool in workspace (no pom.xml, build.gradle, or requirements.txt found)")
 	}
 
 	// Derive target class

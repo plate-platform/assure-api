@@ -258,6 +258,10 @@ func DetectBuildTool(workDir string) (tool, executable string) {
 		fileExistsAbs(filepath.Join(workDir, "pyproject.toml")) {
 		return "pytest", resolveBin("pytest")
 	}
+	if fileExistsAbs(filepath.Join(workDir, "playwright.config.ts")) ||
+		fileExistsAbs(filepath.Join(workDir, "playwright.config.js")) {
+		return "playwright", resolveBin("npx")
+	}
 	return "unknown", ""
 }
 
@@ -305,6 +309,15 @@ func BuildArgs(executable, buildTool, targetClass, targetMethod string) []string
 			target += "::" + targetMethod
 		}
 		return []string{executable, target, "-v"}
+
+	case "playwright":
+		if targetClass == "" {
+			return []string{executable, "playwright", "test"}
+		}
+		if targetMethod != "" {
+			return []string{executable, "playwright", "test", targetClass, "--grep", targetMethod}
+		}
+		return []string{executable, "playwright", "test", targetClass}
 	}
 	return []string{executable}
 }
