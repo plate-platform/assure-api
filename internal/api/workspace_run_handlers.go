@@ -10,8 +10,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/danielgtaylor/huma/v2"
 	"github.com/gin-gonic/gin"
 	"github.com/plate-platform/assure-api/internal/services"
+	"github.com/plate-platform/assure-api/internal/tooling"
 )
 
 // ─── In-memory registry ───────────────────────────────────────────────────────
@@ -49,9 +51,10 @@ func (r *activeRunRegistry) remove(id string) {
 type StartWorkspaceRunInput struct {
 	ProjectID string `path:"projectId"`
 	Body      struct {
-		FilePath   string `json:"file_path,omitempty"`
-		TestClass  string `json:"test_class,omitempty"`
-		TestMethod string `json:"test_method,omitempty"`
+		FilePath    string `json:"file_path,omitempty"`
+		TestClass   string `json:"test_class,omitempty"`
+		TestMethod  string `json:"test_method,omitempty"`
+		BrowserMode string `json:"browser_mode,omitempty"` // "headless" (default) | "visible"
 	}
 }
 
@@ -73,7 +76,7 @@ func (s *Server) StartWorkspaceRun(ctx context.Context, input *StartWorkspaceRun
 	}
 
 	buildTool, executable := services.DetectBuildTool(workDir)
-	if executable == "" {
+	if buildTool == "unknown" {
 		return nil, fmt.Errorf("could not detect build tool in workspace (no pom.xml, build.gradle, or requirements.txt found)")
 	}
 
@@ -85,18 +88,45 @@ func (s *Server) StartWorkspaceRun(ctx context.Context, input *StartWorkspaceRun
 		case "maven", "gradle":
 			targetClass = services.DeriveJavaFQN(filePath)
 		case "pytest":
-			// For pytest, pass the file path directly as the test target
 			targetClass = filePath
 		}
 	}
 
-	testMethod := input.Body.TestMethod
-	args := services.BuildArgs(executable, buildTool, targetClass, testMethod)
+	mode := strings.ToLower(strings.TrimSpace(input.Body.BrowserMode))
+	if mode != "visible" {
+		mode = "headless"
+	}
+	baseEnv := []string{"ASSURE_BROWSER_MODE=" + mode}
+
+	dm, _ := tooling.LoadDetectionManifest(workDir) // nil → Resolve() detects synchronously inline
+
+	plan, resolveErr := tooling.Resolve(
+		workDir, input.ProjectID, buildTool, executable,
+		targetClass, input.Body.TestMethod, baseEnv, dm, s.toolingPolicy,
+	)
+	if resolveErr != nil {
+		return nil, huma.Error422UnprocessableEntity(resolveErr.Error())
+	}
 
 	runner := services.NewRepoCLIRunner()
-	handle := runner.Start(workDir, buildTool, args)
+	handle := runner.Start(workDir, buildTool, plan.Args, plan.Env, plan.CompilerRetryArgs)
 	handle.ProjectID = input.ProjectID
 	handle.TargetClass = targetClass
+
+	// Write resolution manifest after the run completes so any compiler-retry warning is captured.
+	plan.Resolution.RunID = handle.ID
+	go func() {
+		<-handle.Done
+		if handle.CompilerRetried {
+			plan.Resolution.Warnings = append(plan.Resolution.Warnings,
+				"Maven compiler level could not be determined from pom.xml; initial build failed with "+
+					"unsupported Java source/target. Retried with Java 8 compile override for runner compatibility.",
+			)
+		}
+		if err := tooling.WriteResolutionManifest(workDir, handle.ID, plan.Resolution); err != nil {
+			fmt.Printf("[tooling] could not write resolution manifest for run %s: %v\n", handle.ID, err)
+		}
+	}()
 
 	s.runRegistry.add(handle)
 

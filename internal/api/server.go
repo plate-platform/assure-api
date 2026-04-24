@@ -14,6 +14,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/plate-platform/assure-api/internal/config"
 	"github.com/plate-platform/assure-api/internal/services"
+	"github.com/plate-platform/assure-api/internal/tooling"
 	"github.com/plate-platform/plate-auth-common/auth"
 	"github.com/plate-platform/plate-auth-common/permissions"
 )
@@ -82,8 +83,9 @@ type Server struct {
 	runningTests  map[string]context.CancelFunc // test run ID -> cancel function
 	runMu         sync.Mutex                    // protects runningTests
 	sseHub        *SSEHub                       // SSE event hub for real-time updates
-	workspaceRoot string                        // base dir for persisted repo clones
-	runRegistry   *activeRunRegistry            // in-memory registry for workspace CLI runs
+	workspaceRoot  string                        // base dir for persisted repo clones
+	runRegistry    *activeRunRegistry            // in-memory registry for workspace CLI runs
+	toolingPolicy  tooling.ToolingPolicy         // controls which tool sources are permitted
 }
 
 func NewServer(cfg *config.Config, serviceManager *services.Manager) *Server {
@@ -195,6 +197,7 @@ func NewServer(cfg *config.Config, serviceManager *services.Manager) *Server {
 		sseHub:        NewSSEHub(),
 		workspaceRoot: workspaceRoot,
 		runRegistry:   newActiveRunRegistry(),
+		toolingPolicy: tooling.DefaultPolicy{},
 	}
 
 	server.setupRoutes()

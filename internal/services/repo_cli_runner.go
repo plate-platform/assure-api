@@ -40,10 +40,29 @@ type RunHandle struct {
 	EndedAt     time.Time
 	ExitCode    int
 
+	// CompilerRetried is set to true when a Maven compiler-compat retry was performed.
+	// Read by the handler after <-handle.Done to append the retry warning to the resolution manifest.
+	CompilerRetried bool
+
+	// retryArgs holds the augmented Maven args for a one-shot compiler-compat retry.
+	// Set nil immediately before the retry so no second attempt can occur.
+	retryArgs []string
+	// compilerCompatErrorSeen is set inline as lines stream in; checked after process exits.
+	compilerCompatErrorSeen bool
+
 	// Tail retains the most recent output lines for polling clients that
 	// are not attached to the SSE stream. Populated alongside Lines.
 	TailMu sync.Mutex
 	Tail   []string
+}
+
+// mavenCompilerCompatErrors are the exact strings emitted by javac when the declared
+// source/target level is no longer supported by the host JDK (JDK 17+ dropped < 8).
+var mavenCompilerCompatErrors = []string{
+	"Source option 6 is no longer supported",
+	"Source option 7 is no longer supported",
+	"Target option 6 is no longer supported",
+	"Target option 7 is no longer supported",
 }
 
 // MaxTailLines caps the per-run tail buffer.
@@ -93,7 +112,9 @@ func (h *RunHandle) Cancel() {
 // workDir must be the project root (where pom.xml / build.gradle / requirements.txt lives).
 // buildTool is one of "maven", "gradle", "pytest" (from DetectBuildTool).
 // args are the CLI arguments (already built by the caller based on target class/method).
-func (r *RepoCLIRunner) Start(workDir, buildTool string, args []string) *RunHandle {
+// retryArgs, when non-nil, enables a one-shot Maven compiler-compat retry: if the first run
+// fails with a recognized unsupported-source/target error, the run is restarted with retryArgs.
+func (r *RepoCLIRunner) Start(workDir, buildTool string, args, envExtra, retryArgs []string) *RunHandle {
 	ctx, cancel := context.WithCancel(context.Background())
 	handle := &RunHandle{
 		ID:        generateRunID(),
@@ -102,68 +123,113 @@ func (r *RepoCLIRunner) Start(workDir, buildTool string, args []string) *RunHand
 		cancel:    cancel,
 		BuildTool: buildTool,
 		StartedAt: time.Now(),
+		retryArgs: retryArgs,
 	}
 
 	go func() {
-		defer close(handle.Lines)
-		defer close(handle.Done)
+		// runOnce launches a subprocess and streams its output into handle.Lines.
+		// Sets handle.EndedAt, handle.ExitCode, handle.Passed on exit.
+		// Returns false if exec.Cmd.Start() fails (process could not launch at all).
+		runOnce := func(cmdArgs []string) bool {
+			cmd := exec.CommandContext(ctx, cmdArgs[0], cmdArgs[1:]...)
+			cmd.Dir = workDir
+			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+			if len(envExtra) > 0 {
+				cmd.Env = append(os.Environ(), envExtra...)
+			}
 
-		cmd := exec.CommandContext(ctx, args[0], args[1:]...)
-		cmd.Dir = workDir
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+			pr, pw := io.Pipe()
+			cmd.Stdout = pw
+			cmd.Stderr = pw
 
-		// Merge stdout and stderr into a single pipe
-		pr, pw := io.Pipe()
-		cmd.Stdout = pw
-		cmd.Stderr = pw
+			if err := cmd.Start(); err != nil {
+				handle.Mu.Lock()
+				handle.Error = fmt.Sprintf("failed to start process: %v", err)
+				handle.Mu.Unlock()
+				pw.Close()
+				return false
+			}
 
-		if err := cmd.Start(); err != nil {
-			handle.Mu.Lock()
-			handle.Error = fmt.Sprintf("failed to start process: %v", err)
-			handle.Mu.Unlock()
+			var wg sync.WaitGroup
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				scanner := bufio.NewScanner(pr)
+				scanner.Buffer(make([]byte, 256*1024), 256*1024)
+				for scanner.Scan() {
+					line := stripANSI(scanner.Text())
+					// Tail first so pollers see output even if SSE isn't attached.
+					handle.appendTail(line)
+					// Detect compiler-compat error inline as lines stream in.
+					if !handle.compilerCompatErrorSeen {
+						for _, pattern := range mavenCompilerCompatErrors {
+							if strings.Contains(line, pattern) {
+								handle.compilerCompatErrorSeen = true
+								break
+							}
+						}
+					}
+					select {
+					case handle.Lines <- line:
+					case <-ctx.Done():
+						return
+					}
+				}
+			}()
+
+			err := cmd.Wait()
 			pw.Close()
+			wg.Wait() // scanner goroutine done; compilerCompatErrorSeen is safe to read
+
+			handle.Mu.Lock()
+			handle.EndedAt = time.Now()
+			if cmd.ProcessState != nil {
+				handle.ExitCode = cmd.ProcessState.ExitCode()
+			}
+			if !handle.Cancelled {
+				handle.Passed = err == nil
+			}
+			handle.Mu.Unlock()
+			return true
+		}
+
+		// First run.
+		if !runOnce(args) {
+			close(handle.Lines)
+			close(handle.Done)
 			return
 		}
 
-		// Read process output in a goroutine so cmd.Wait() can proceed
-		var wg sync.WaitGroup
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			scanner := bufio.NewScanner(pr)
-			scanner.Buffer(make([]byte, 256*1024), 256*1024) // 256 KB — Maven traces can be long
-			for scanner.Scan() {
-				line := stripANSI(scanner.Text())
-				// Tail first so pollers see output even if SSE isn't attached
-				// and the Lines channel eventually blocks.
-				handle.appendTail(line)
+		// Compiler-compat retry — Maven only, at most once.
+		// Fires only when retryArgs were armed and the exact error strings appeared in output.
+		if len(handle.retryArgs) > 0 {
+			handle.Mu.Lock()
+			shouldRetry := handle.ExitCode != 0 && !handle.Cancelled
+			handle.Mu.Unlock()
+
+			if shouldRetry && handle.compilerCompatErrorSeen {
+				savedRetry := handle.retryArgs
+				handle.retryArgs = nil              // prevent any second retry
+				handle.compilerCompatErrorSeen = false
+
 				select {
-				case handle.Lines <- line:
+				case handle.Lines <- "[assure] Build failed with unsupported Java source/target. Retrying with Java 8 override...":
 				case <-ctx.Done():
-					return
 				}
+
+				handle.Mu.Lock()
+				handle.Passed = false
+				handle.Error = ""
+				handle.ExitCode = 0
+				handle.Mu.Unlock()
+
+				handle.CompilerRetried = true
+				runOnce(savedRetry)
 			}
-		}()
+		}
 
-		err := cmd.Wait()
-		pw.Close()
-		wg.Wait()
-
-		handle.Mu.Lock()
-		defer handle.Mu.Unlock()
-		handle.EndedAt = time.Now()
-		if cmd.ProcessState != nil {
-			handle.ExitCode = cmd.ProcessState.ExitCode()
-		}
-		if handle.Cancelled {
-			return // already marked
-		}
-		if err != nil {
-			// Non-zero exit = test failure, not a runner error
-			handle.Passed = false
-		} else {
-			handle.Passed = true
-		}
+		close(handle.Lines)
+		close(handle.Done)
 	}()
 
 	return handle
@@ -171,26 +237,37 @@ func (r *RepoCLIRunner) Start(workDir, buildTool string, args []string) *RunHand
 
 // DetectBuildTool inspects workDir and returns (toolName, executable).
 // Wrapper scripts (mvnw / gradlew) are preferred over system-installed binaries.
+// System binaries (mvn, gradle, pytest) are resolved to absolute paths via PATH
+// at detection time so the subprocess launch never depends on the child's PATH.
 func DetectBuildTool(workDir string) (tool, executable string) {
 	if fileExistsAbs(filepath.Join(workDir, "mvnw")) {
 		return "maven", "./mvnw"
 	}
 	if fileExistsAbs(filepath.Join(workDir, "pom.xml")) {
-		return "maven", "mvn"
+		return "maven", resolveBin("mvn")
 	}
 	if fileExistsAbs(filepath.Join(workDir, "gradlew")) {
 		return "gradle", "./gradlew"
 	}
 	if fileExistsAbs(filepath.Join(workDir, "build.gradle")) ||
 		fileExistsAbs(filepath.Join(workDir, "build.gradle.kts")) {
-		return "gradle", "gradle"
+		return "gradle", resolveBin("gradle")
 	}
 	if fileExistsAbs(filepath.Join(workDir, "requirements.txt")) ||
 		fileExistsAbs(filepath.Join(workDir, "setup.py")) ||
 		fileExistsAbs(filepath.Join(workDir, "pyproject.toml")) {
-		return "pytest", "pytest"
+		return "pytest", resolveBin("pytest")
 	}
 	return "unknown", ""
+}
+
+// resolveBin resolves a command name to its absolute path via exec.LookPath.
+// Falls back to the bare name if not found (caller checks for empty executable).
+func resolveBin(name string) string {
+	if path, err := exec.LookPath(name); err == nil {
+		return path
+	}
+	return ""
 }
 
 // BuildArgs constructs the CLI arguments for running tests.

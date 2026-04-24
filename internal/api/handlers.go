@@ -14,6 +14,7 @@ import (
 	"github.com/plate-platform/assure-api/internal/models"
 	"github.com/plate-platform/assure-api/internal/parser"
 	"github.com/plate-platform/assure-api/internal/services"
+	"github.com/plate-platform/assure-api/internal/tooling"
 )
 
 var templateVarRe = regexp.MustCompile(`\$\{(\w+)\}`)
@@ -1734,6 +1735,20 @@ func (s *Server) ImportFromGitHub(ctx context.Context, input *ImportFromGitHubIn
 		if wsErr := s.services.DB.UpsertWorkspace(ws); wsErr != nil {
 			fmt.Printf("Warning: failed to save workspace record for project %s: %v\n", project.ID, wsErr)
 		}
+	}
+
+	// Async tooling detection — non-blocking; Resolve() handles missing manifest at run time.
+	if workspacePersisted {
+		go func() {
+			dm, err := tooling.Detect(workDir, project.ID, pipelineResult.FileIndex.Framework)
+			if err != nil {
+				fmt.Printf("[tooling] detection failed for project %s: %v\n", project.ID, err)
+				return
+			}
+			if err := tooling.WriteDetectionManifest(workDir, dm); err != nil {
+				fmt.Printf("[tooling] could not write detection manifest for project %s: %v\n", project.ID, err)
+			}
+		}()
 	}
 
 	// 6. Persist suites and test cases from pipeline workflows
