@@ -2,6 +2,7 @@ package tooling
 
 import (
 	"bufio"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -34,12 +35,97 @@ func Detect(workDir, projectID, framework string) (*DetectionManifest, error) {
 		dm.BuildTool.Name = "pytest"
 	}
 
+	// Playwright detection — triggered by manifest framework, config file presence,
+	// or @playwright/test in package.json (handles repos without a config file).
+	playwrightConfigPresent := fileExists(filepath.Join(workDir, "playwright.config.ts")) ||
+		fileExists(filepath.Join(workDir, "playwright.config.js"))
+	playwrightInPkg := packageJSONContainsPlaywright(filepath.Join(workDir, "package.json"))
+	if dm.Framework == "playwright" || playwrightConfigPresent || playwrightInPkg {
+		dm.Framework = "playwright"
+		detectPlaywright(workDir, dm)
+	}
+
 	// Runtime tool detection (browser driver) — Selenium projects only in MVP
 	if framework == "selenium" {
 		dm.RuntimeTool = detectSeleniumDriver(workDir, dm)
 	}
 
 	return dm, nil
+}
+
+// detectPlaywright populates Playwright-specific fields in dm.
+// dm.BuildTool.Name is intentionally left empty — BuildTool is not meaningful for Node repos;
+// PackageManager and Framework are the authoritative routing fields.
+func detectPlaywright(workDir string, dm *DetectionManifest) {
+	dm.RunnerFamily = "node"
+
+	dm.Lockfiles = &LockfilePresence{
+		PackageLock: fileExists(filepath.Join(workDir, "package-lock.json")),
+		YarnLock:    fileExists(filepath.Join(workDir, "yarn.lock")),
+		PnpmLock:    fileExists(filepath.Join(workDir, "pnpm-lock.yaml")),
+	}
+	switch {
+	case dm.Lockfiles.PackageLock:
+		dm.PackageManager = "npm"
+	case dm.Lockfiles.YarnLock:
+		dm.PackageManager = "yarn"
+	case dm.Lockfiles.PnpmLock:
+		dm.PackageManager = "pnpm"
+	default:
+		dm.PackageManager = "unknown"
+	}
+
+	dm.PlaywrightVersion = extractPlaywrightVersion(filepath.Join(workDir, "package.json"))
+}
+
+// packageJSONContainsPlaywright returns true when package.json lists @playwright/test
+// or playwright in dependencies or devDependencies. Used to classify repos that have
+// no playwright.config.ts/js but are still Playwright projects.
+func packageJSONContainsPlaywright(pkgPath string) bool {
+	data, err := os.ReadFile(pkgPath)
+	if err != nil {
+		return false
+	}
+	var pkg struct {
+		Dependencies    map[string]string `json:"dependencies"`
+		DevDependencies map[string]string `json:"devDependencies"`
+	}
+	if err := json.Unmarshal(data, &pkg); err != nil {
+		return false
+	}
+	for _, m := range []map[string]string{pkg.DevDependencies, pkg.Dependencies} {
+		if _, ok := m["@playwright/test"]; ok {
+			return true
+		}
+		if _, ok := m["playwright"]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// extractPlaywrightVersion reads package.json and returns the raw version string for
+// @playwright/test (checked first) or playwright. Returns "" if not found or on error.
+func extractPlaywrightVersion(pkgPath string) string {
+	data, err := os.ReadFile(pkgPath)
+	if err != nil {
+		return ""
+	}
+	var pkg struct {
+		Dependencies    map[string]string `json:"dependencies"`
+		DevDependencies map[string]string `json:"devDependencies"`
+	}
+	if err := json.Unmarshal(data, &pkg); err != nil {
+		return ""
+	}
+	for _, key := range []string{"@playwright/test", "playwright"} {
+		for _, m := range []map[string]string{pkg.DevDependencies, pkg.Dependencies} {
+			if v, ok := m[key]; ok {
+				return v
+			}
+		}
+	}
+	return ""
 }
 
 func detectSeleniumDriver(workDir string, dm *DetectionManifest) *RuntimeToolRequirement {

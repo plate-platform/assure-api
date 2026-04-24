@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"path/filepath"
@@ -80,14 +81,14 @@ func (s *Server) StartWorkspaceRun(ctx context.Context, input *StartWorkspaceRun
 		return nil, huma.Error422UnprocessableEntity("could not detect build tool in workspace (no pom.xml, build.gradle, or requirements.txt found)")
 	}
 
-	// Derive target class
+	// Derive target class. Playwright uses file paths as-is; Java needs FQN conversion.
 	targetClass := input.Body.TestClass
 	filePath := input.Body.FilePath
 	if targetClass == "" && filePath != "" {
 		switch buildTool {
 		case "maven", "gradle":
 			targetClass = services.DeriveJavaFQN(filePath)
-		case "pytest":
+		case "pytest", "playwright":
 			targetClass = filePath
 		}
 	}
@@ -105,11 +106,39 @@ func (s *Server) StartWorkspaceRun(ctx context.Context, input *StartWorkspaceRun
 		targetClass, input.Body.TestMethod, baseEnv, dm, s.toolingPolicy,
 	)
 	if resolveErr != nil {
-		return nil, huma.Error422UnprocessableEntity(resolveErr.Error())
+		// Only typed validation errors become 422 — genuine internal errors stay as 500.
+		var mpe *tooling.MissingPrerequisiteError
+		var upe *tooling.UnsupportedPackageManagerError
+		var pde *tooling.PolicyDeniedToolError
+		if errors.As(resolveErr, &mpe) || errors.As(resolveErr, &upe) || errors.As(resolveErr, &pde) {
+			return nil, huma.Error422UnprocessableEntity(resolveErr.Error())
+		}
+		return nil, resolveErr
 	}
 
-	runner := services.NewRepoCLIRunner()
-	handle := runner.Start(workDir, buildTool, plan.Args, plan.Env, plan.CompilerRetryArgs)
+	// Launch run — Playwright repos use NodeRunConfig; all other repos use plan.Args.
+	var handle *services.RunHandle
+	if plan.NodeRunConfig != nil {
+		switch plan.NodeRunConfig.RunnerMode {
+		case "container":
+			cr := services.NewContainerRunner()
+			handle = cr.Start(
+				plan.WorkDir,
+				plan.NodeRunConfig.Image,
+				plan.NodeRunConfig.InstallArgs,
+				plan.NodeRunConfig.TestArgs,
+				plan.Env,
+			)
+		case "host":
+			nr := services.NewNodeHostRunner()
+			handle = nr.Start(plan.WorkDir, plan.NodeRunConfig.InstallArgs, plan.NodeRunConfig.TestArgs, plan.Env)
+		default:
+			return nil, fmt.Errorf("unknown node runner mode %q", plan.NodeRunConfig.RunnerMode)
+		}
+	} else {
+		runner := services.NewRepoCLIRunner()
+		handle = runner.Start(plan.WorkDir, buildTool, plan.Args, plan.Env, plan.CompilerRetryArgs)
+	}
 	handle.ProjectID = input.ProjectID
 	handle.TargetClass = targetClass
 

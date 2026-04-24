@@ -10,12 +10,23 @@ import (
 // DetectionManifest records what a workspace repo requires at a tool level.
 // Written async at import time. Contains repo facts only — no host-resolved paths.
 type DetectionManifest struct {
-	ProjectID  string                  `json:"project_id"`
-	DetectedAt time.Time               `json:"detected_at"`
-	Framework  string                  `json:"framework"` // "selenium" | "playwright" | "unknown"
-	BuildTool  BuildToolRequirement    `json:"build_tool"`
-	RuntimeTool *RuntimeToolRequirement `json:"runtime_tool,omitempty"`
-	Warnings   []string                `json:"warnings,omitempty"`
+	ProjectID         string                  `json:"project_id"`
+	DetectedAt        time.Time               `json:"detected_at"`
+	Framework         string                  `json:"framework"`                    // "selenium" | "playwright" | "unknown"
+	RunnerFamily      string                  `json:"runner_family,omitempty"`      // "node" | "java" | "python" | "unknown"
+	PackageManager    string                  `json:"package_manager,omitempty"`    // "npm" | "yarn" | "pnpm" | "unknown"
+	PlaywrightVersion string                  `json:"playwright_version,omitempty"` // raw version string from package.json
+	Lockfiles         *LockfilePresence       `json:"lockfiles,omitempty"`
+	BuildTool         BuildToolRequirement    `json:"build_tool"`
+	RuntimeTool       *RuntimeToolRequirement `json:"runtime_tool,omitempty"`
+	Warnings          []string                `json:"warnings,omitempty"`
+}
+
+// LockfilePresence records which package manager lockfiles exist in the repo root.
+type LockfilePresence struct {
+	PackageLock bool `json:"package_lock"` // package-lock.json present
+	YarnLock    bool `json:"yarn_lock"`    // yarn.lock present
+	PnpmLock    bool `json:"pnpm_lock"`    // pnpm-lock.yaml present
 }
 
 // BuildToolRequirement describes the build system the project uses.
@@ -34,13 +45,19 @@ type RuntimeToolRequirement struct {
 
 // ResolutionManifest records what was actually used for a specific run.
 type ResolutionManifest struct {
-	RunID       string        `json:"run_id"`
-	ProjectID   string        `json:"project_id"`
-	ResolvedAt  time.Time     `json:"resolved_at"`
-	BuildTool   ResolvedTool  `json:"build_tool"`
-	RuntimeTool *ResolvedTool `json:"runtime_tool,omitempty"`
-	EnvKeys     []string      `json:"env_keys"` // env var names only, no values
-	Warnings    []string      `json:"warnings,omitempty"`
+	RunID                     string        `json:"run_id"`
+	ProjectID                 string        `json:"project_id"`
+	ResolvedAt                time.Time     `json:"resolved_at"`
+	Framework                 string        `json:"framework,omitempty"`
+	RunnerFamily              string        `json:"runner_family,omitempty"`
+	RunnerMode                string        `json:"runner_mode,omitempty"`                  // "host" | "container"
+	PackageManager            string        `json:"package_manager,omitempty"`
+	DetectedPlaywrightVersion string        `json:"detected_playwright_version,omitempty"`
+	SelectedRunnerImage       string        `json:"selected_runner_image,omitempty"`
+	BuildTool                 ResolvedTool  `json:"build_tool"`
+	RuntimeTool               *ResolvedTool `json:"runtime_tool,omitempty"`
+	EnvKeys                   []string      `json:"env_keys"` // env var names only, no values
+	Warnings                  []string      `json:"warnings,omitempty"`
 }
 
 // ResolvedTool records the concrete binary that was used for a run.
@@ -58,7 +75,19 @@ type RunPlan struct {
 	Args              []string
 	Env               []string
 	Resolution        *ResolutionManifest
-	CompilerRetryArgs []string // non-nil for Maven with unknown compiler level; not JSON-persisted
+	CompilerRetryArgs []string       // Maven only; non-nil for unknown compiler level; not JSON-persisted
+	NodeRunConfig     *NodeRunConfig // Playwright only; non-nil when framework=playwright; not JSON-persisted
+}
+
+// NodeRunConfig tells the handler how to execute a Playwright run.
+// All arg lists are passed directly to exec — no shell strings — to avoid
+// quoting/injection risks from file paths or test titles with spaces.
+type NodeRunConfig struct {
+	RunnerMode  string   // "host" | "container"
+	Image       string   // container image name (container mode only)
+	NpmPath     string   // absolute npm binary path (host mode only)
+	InstallArgs []string // e.g. ["/usr/local/bin/npm", "ci", "--prefer-offline"]
+	TestArgs    []string // e.g. ["/usr/local/bin/npm", "exec", "--", "playwright", "test", "file.spec.ts"]
 }
 
 const detectionManifestRelPath = "assure/detection_manifest.json"

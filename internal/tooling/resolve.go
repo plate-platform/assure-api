@@ -10,6 +10,8 @@ import (
 	"github.com/plate-platform/assure-api/internal/services"
 )
 
+const defaultNodeRunnerImage = "assure-runner-node:latest"
+
 // Resolve determines the final executable, args, and env for a workspace run.
 // It owns arg construction (via services.BuildArgs) and env assembly.
 // If dm is nil (detection not yet complete), Detect() is run synchronously as a fallback.
@@ -30,6 +32,12 @@ func Resolve(
 			go func() { WriteDetectionManifest(workDir, detected) }() //nolint:errcheck
 		}
 		dm = detected
+	}
+
+	// Playwright early-exit: routes on either the buildTool name (from DetectBuildTool)
+	// or the manifest framework (for repos that may not have a playwright.config file).
+	if buildTool == "playwright" || (dm != nil && dm.Framework == "playwright") {
+		return resolvePlaywright(workDir, projectID, targetClass, testMethod, baseEnv, dm, policy)
 	}
 
 	resolution := &ResolutionManifest{
@@ -220,6 +228,118 @@ func resolveDriverPath(name string, policy ToolingPolicy) (path, source string, 
 	}
 
 	return "", "", nil
+}
+
+// resolvePlaywright handles Playwright/Node repos as a separate path from the Java/Python
+// resolution logic. It validates the package manager, routes to container or host mode,
+// and returns a RunPlan with a populated NodeRunConfig (no Args field needed).
+func resolvePlaywright(
+	workDir, projectID, targetClass, testMethod string,
+	baseEnv []string, dm *DetectionManifest, policy ToolingPolicy,
+) (*RunPlan, error) {
+	pm := ""
+	pwVersion := ""
+	if dm != nil {
+		pm = dm.PackageManager
+		pwVersion = dm.PlaywrightVersion
+	}
+	if pm == "" {
+		pm = "unknown"
+	}
+
+	resolution := &ResolutionManifest{
+		ProjectID:                 projectID,
+		ResolvedAt:                time.Now(),
+		Framework:                 "playwright",
+		RunnerFamily:              "node",
+		PackageManager:            pm,
+		DetectedPlaywrightVersion: pwVersion,
+	}
+
+	if pm != "npm" {
+		var msg string
+		if pm == "unknown" {
+			msg = "No supported lockfile was found in this Playwright repo. " +
+				"MVP currently supports npm repos identified by package-lock.json. " +
+				"Commit a package-lock.json or switch to npm."
+		} else {
+			msg = fmt.Sprintf(
+				"This Playwright repo uses %s, which is not supported in MVP. "+
+					"npm-based Playwright repos are supported; %s support is planned for a later release.",
+				pm, pm)
+		}
+		return nil, &UnsupportedPackageManagerError{PackageManager: pm, Message: msg}
+	}
+
+	// Build test args: npm exec -- playwright test [file] [--grep title]
+	// "--" prevents npm from interpreting playwright flags as npm options.
+	testArgs := []string{"npm", "exec", "--", "playwright", "test"}
+	if targetClass != "" {
+		testArgs = append(testArgs, targetClass)
+	}
+	if testMethod != "" {
+		testArgs = append(testArgs, "--grep", testMethod)
+	}
+
+	env := BuildEnv(baseEnv, resolution)
+
+	if policy.RunnerMode() == "container" {
+		resolution.RunnerMode = "container"
+		resolution.SelectedRunnerImage = defaultNodeRunnerImage
+		resolution.BuildTool = ResolvedTool{Name: "npm", Source: "container"}
+
+		return &RunPlan{
+			WorkDir:    workDir,
+			BuildTool:  "playwright",
+			Env:        env,
+			Resolution: resolution,
+			NodeRunConfig: &NodeRunConfig{
+				RunnerMode:  "container",
+				Image:       defaultNodeRunnerImage,
+				InstallArgs: []string{"npm", "ci", "--prefer-offline"},
+				TestArgs:    testArgs,
+			},
+		}, nil
+	}
+
+	// Self-hosted: validate node + npm on PATH.
+	nodePath, nodeErr := exec.LookPath("node")
+	npmPath, npmErr := exec.LookPath("npm")
+	if nodeErr != nil || npmErr != nil {
+		return nil, &MissingPrerequisiteError{
+			Tool: "node+npm",
+			Message: "Node.js and npm are required for Playwright projects but were not found on the runner host. " +
+				"Install Node.js and ensure npm is on PATH.",
+		}
+	}
+	if !policy.AllowSystemPath("node", nodePath) || !policy.AllowSystemPath("npm", npmPath) {
+		return nil, &PolicyDeniedToolError{
+			Tool:    "node+npm",
+			Message: "System PATH tools are not permitted by the active tooling policy.",
+		}
+	}
+
+	resolution.RunnerMode = "host"
+	resolution.BuildTool = ResolvedTool{Name: "npm", Path: npmPath, Source: "system_path"}
+
+	// Replace the generic "npm" in testArgs[0] with the resolved absolute path so the
+	// subprocess launch never depends on PATH in the child environment.
+	hostTestArgs := make([]string, len(testArgs))
+	copy(hostTestArgs, testArgs)
+	hostTestArgs[0] = npmPath
+
+	return &RunPlan{
+		WorkDir:    workDir,
+		BuildTool:  "playwright",
+		Env:        env,
+		Resolution: resolution,
+		NodeRunConfig: &NodeRunConfig{
+			RunnerMode:  "host",
+			NpmPath:     npmPath,
+			InstallArgs: []string{npmPath, "ci", "--prefer-offline"},
+			TestArgs:    hostTestArgs,
+		},
+	}, nil
 }
 
 // chromePreflight warns if no Chrome browser binary is found on PATH.
