@@ -88,6 +88,7 @@ type NodeRunConfig struct {
 	NpmPath     string   // absolute npm binary path (host mode only)
 	InstallArgs []string // e.g. ["/usr/local/bin/npm", "ci", "--prefer-offline"]
 	TestArgs    []string // e.g. ["/usr/local/bin/npm", "exec", "--", "playwright", "test", "file.spec.ts"]
+	ReportPath  string   // absolute path for Playwright JSON report output (empty = not enabled)
 }
 
 const detectionManifestRelPath = "assure/detection_manifest.json"
@@ -132,4 +133,49 @@ func WriteResolutionManifest(workDir, runID string, rm *ResolutionManifest) erro
 		return err
 	}
 	return os.WriteFile(path, data, 0644)
+}
+
+// RunResult holds the final outcome of a workspace CLI run persisted to disk.
+// This lets GetWorkspaceRun serve completed-run data even after the in-memory
+// registry entry has been evicted.
+type RunResult struct {
+	RunID       string    `json:"run_id"`
+	ProjectID   string    `json:"project_id"`
+	Status      string    `json:"status"` // passed | failed | cancelled
+	ExitCode    int       `json:"exit_code"`
+	Error       string    `json:"error,omitempty"`
+	BuildTool   string    `json:"build_tool"`
+	TargetClass string    `json:"target_class,omitempty"`
+	DurationMs  int64     `json:"duration_ms"`
+	StartedAt   time.Time `json:"started_at"`
+	CompletedAt time.Time `json:"completed_at"`
+	Output      []string  `json:"output"`
+}
+
+func WriteRunResult(workDir string, result *RunResult) error {
+	dir := filepath.Join(workDir, resolutionManifestRelDir, result.RunID)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(result, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(dir, "run_result.json"), data, 0644)
+}
+
+func LoadRunResult(workDir, runID string) (*RunResult, error) {
+	path := filepath.Join(workDir, resolutionManifestRelDir, runID, "run_result.json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var result RunResult
+	if err := json.Unmarshal(data, &result); err != nil {
+		return nil, err
+	}
+	return &result, nil
 }

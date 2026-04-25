@@ -1348,8 +1348,23 @@ func (s *Server) ListTestRuns(ctx context.Context, input *ListTestRunsInput) (*L
 				}
 			}
 		}
-		// Clear results from list response to keep payload small
-		runs[i].Results = nil
+		// For repo_mode runs keep lightweight stats (no screenshots/full steps).
+		// For all other runs clear results entirely to keep payload small.
+		if runs[i].ExecutionMode == "repo_mode" && runs[i].Results != nil {
+			light := map[string]interface{}{}
+			for _, k := range []string{"passed_tests", "failed_tests", "run_id", "build_tool", "target_class", "exit_code"} {
+				if v, ok := runs[i].Results[k]; ok {
+					light[k] = v
+				}
+			}
+			if len(light) > 0 {
+				runs[i].Results = light
+			} else {
+				runs[i].Results = nil
+			}
+		} else {
+			runs[i].Results = nil
+		}
 	}
 
 	// Auto-fix any stale "running" runs that have no active goroutine
@@ -1358,6 +1373,12 @@ func (s *Server) ListTestRuns(ctx context.Context, input *ListTestRunsInput) (*L
 			s.runMu.Lock()
 			_, isActive := s.runningTests[runs[i].ID]
 			s.runMu.Unlock()
+
+			// Also check the workspace run registry by DB run ID — workspace runs use a
+			// separate internal ID (wrun-...) so we match by the DB UUID stored on the handle.
+			if !isActive {
+				isActive = s.runRegistry.hasDBRunID(runs[i].ID)
+			}
 
 			if !isActive {
 				fmt.Printf("🔧 Detected stale running test run %s in list — auto-fixing to cancelled.\n", runs[i].ID)
@@ -1405,6 +1426,11 @@ func (s *Server) GetTestRun(ctx context.Context, input *GetTestRunInput) (*GetTe
 		s.runMu.Lock()
 		_, isActive := s.runningTests[run.ID]
 		s.runMu.Unlock()
+
+		// Also check the workspace run registry by DB run ID.
+		if !isActive {
+			isActive = s.runRegistry.hasDBRunID(run.ID)
+		}
 
 		if !isActive {
 			// No goroutine is running for this test — it's stale

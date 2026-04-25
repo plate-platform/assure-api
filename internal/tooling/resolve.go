@@ -256,23 +256,28 @@ func resolvePlaywright(
 		DetectedPlaywrightVersion: pwVersion,
 	}
 
-	if pm != "npm" {
-		var msg string
-		if pm == "unknown" {
-			msg = "No supported lockfile was found in this Playwright repo. " +
-				"MVP currently supports npm repos identified by package-lock.json. " +
-				"Commit a package-lock.json or switch to npm."
-		} else {
-			msg = fmt.Sprintf(
-				"This Playwright repo uses %s, which is not supported in MVP. "+
-					"npm-based Playwright repos are supported; %s support is planned for a later release.",
-				pm, pm)
-		}
+	if pm != "npm" && pm != "unknown" {
+		msg := fmt.Sprintf(
+			"This Playwright repo uses %s, which is not supported in MVP. "+
+				"npm-based Playwright repos are supported; %s support is planned for a later release.",
+			pm, pm)
 		return nil, &UnsupportedPackageManagerError{PackageManager: pm, Message: msg}
 	}
 
-	// Build test args: npm exec -- playwright test [file] [--grep title]
+	// Repos without a committed lockfile are treated as npm — use "npm install"
+	// (which generates a lockfile) rather than "npm ci" (which requires one).
+	noLockfile := pm == "unknown"
+	if noLockfile {
+		resolution.PackageManager = "npm"
+		resolution.Warnings = append(resolution.Warnings,
+			"No package-lock.json found; running npm install instead of npm ci. "+
+				"Commit a package-lock.json for faster, reproducible installs.")
+	}
+
+	// Build test args: npm exec -- playwright test [file] [--grep title] --reporter=list,json
 	// "--" prevents npm from interpreting playwright flags as npm options.
+	// "--reporter=list,json" runs the list reporter (terminal ✓/✗ output) alongside the
+	// JSON reporter (writes to PLAYWRIGHT_JSON_OUTPUT_NAME for structured step results).
 	testArgs := []string{"npm", "exec", "--", "playwright", "test"}
 	if targetClass != "" {
 		testArgs = append(testArgs, targetClass)
@@ -280,8 +285,13 @@ func resolvePlaywright(
 	if testMethod != "" {
 		testArgs = append(testArgs, "--grep", testMethod)
 	}
+	testArgs = append(testArgs, "--reporter=list,json")
+
+	// JSON report output path — written by the json reporter when PLAYWRIGHT_JSON_OUTPUT_NAME is set.
+	reportPath := filepath.Join(workDir, "assure", "pw-results.json")
 
 	env := BuildEnv(baseEnv, resolution)
+	env = append(env, "PLAYWRIGHT_JSON_OUTPUT_NAME="+reportPath)
 
 	if policy.RunnerMode() == "container" {
 		resolution.RunnerMode = "container"
@@ -296,8 +306,14 @@ func resolvePlaywright(
 			NodeRunConfig: &NodeRunConfig{
 				RunnerMode:  "container",
 				Image:       defaultNodeRunnerImage,
-				InstallArgs: []string{"npm", "ci", "--prefer-offline"},
-				TestArgs:    testArgs,
+				InstallArgs: func() []string {
+					if noLockfile {
+						return []string{"npm", "install"}
+					}
+					return []string{"npm", "ci", "--prefer-offline"}
+				}(),
+				TestArgs:   testArgs,
+				ReportPath: reportPath,
 			},
 		}, nil
 	}
@@ -336,8 +352,14 @@ func resolvePlaywright(
 		NodeRunConfig: &NodeRunConfig{
 			RunnerMode:  "host",
 			NpmPath:     npmPath,
-			InstallArgs: []string{npmPath, "ci", "--prefer-offline"},
-			TestArgs:    hostTestArgs,
+			InstallArgs: func() []string {
+				if noLockfile {
+					return []string{npmPath, "install"}
+				}
+				return []string{npmPath, "ci", "--prefer-offline"}
+			}(),
+			TestArgs:   hostTestArgs,
+			ReportPath: reportPath,
 		},
 	}, nil
 }

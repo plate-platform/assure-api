@@ -26,8 +26,9 @@ func NewRepoCLIRunner() *RepoCLIRunner { return &RepoCLIRunner{} }
 // RunHandle holds the state for a single in-flight test run.
 type RunHandle struct {
 	ID          string
-	ProjectID   string      // set by the API handler after Start returns
-	TargetClass string      // set by the API handler after Start returns
+	ProjectID   string // set by the API handler after Start returns
+	TargetClass string // set by the API handler after Start returns
+	DBRunID     string // Supabase UUID of the test_run record; set after CreateTestRun
 	Lines       chan string // stdout+stderr lines, ANSI-stripped
 	Done        chan struct{}
 	cancel      context.CancelFunc

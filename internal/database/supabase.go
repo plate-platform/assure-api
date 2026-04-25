@@ -274,6 +274,9 @@ func (c *SupabaseClient) CreateTestProject(project *models.TestProject) error {
 	} else {
 		payload["status"] = "active"
 	}
+	if project.RepositoryURL != "" {
+		payload["repository_url"] = project.RepositoryURL
+	}
 
 	resp, err := c.makeRequest("POST", "test_projects", payload)
 	if err != nil {
@@ -1004,8 +1007,13 @@ func (c *SupabaseClient) GetTestRun(id string) (*models.TestRun, error) {
 
 func (c *SupabaseClient) CreateTestRun(run *models.TestRun) error {
 	payload := map[string]interface{}{
-		"status":         run.Status,
-		"steps_executed": run.StepsExecuted,
+		"status": run.Status,
+	}
+	if run.StepsExecuted != nil {
+		payload["steps_executed"] = run.StepsExecuted
+	}
+	if run.StartedAt != nil {
+		payload["started_at"] = run.StartedAt
 	}
 
 	// Support both suite_id and scenario_id

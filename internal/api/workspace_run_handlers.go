@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/gin-gonic/gin"
+	"github.com/plate-platform/assure-api/internal/models"
 	"github.com/plate-platform/assure-api/internal/services"
 	"github.com/plate-platform/assure-api/internal/tooling"
 )
@@ -45,6 +47,19 @@ func (r *activeRunRegistry) remove(id string) {
 	r.mu.Lock()
 	delete(r.runs, id)
 	r.mu.Unlock()
+}
+
+// hasDBRunID reports whether any active workspace run has the given Supabase DB run ID.
+// Used by the stale-run detector to avoid cancelling a run that just started.
+func (r *activeRunRegistry) hasDBRunID(dbID string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, h := range r.runs {
+		if h.DBRunID == dbID {
+			return true
+		}
+	}
+	return false
 }
 
 // ─── Start run ────────────────────────────────────────────────────────────────
@@ -116,6 +131,10 @@ func (s *Server) StartWorkspaceRun(ctx context.Context, input *StartWorkspaceRun
 		return nil, resolveErr
 	}
 
+	// Ensure the assure/ output directory exists so the Playwright JSON reporter
+	// can write its report file (PLAYWRIGHT_JSON_OUTPUT_NAME points inside it).
+	_ = os.MkdirAll(filepath.Join(workDir, "assure"), 0755)
+
 	// Launch run — Playwright repos use NodeRunConfig; all other repos use plan.Args.
 	var handle *services.RunHandle
 	if plan.NodeRunConfig != nil {
@@ -142,7 +161,30 @@ func (s *Server) StartWorkspaceRun(ctx context.Context, input *StartWorkspaceRun
 	handle.ProjectID = input.ProjectID
 	handle.TargetClass = targetClass
 
-	// Write resolution manifest after the run completes so any compiler-retry warning is captured.
+	// Create a "running" test run record immediately so it appears live in Recent Test Runs.
+	var dbRunID string
+	if s.services.DB != nil {
+		startedAt := handle.StartedAt
+		dbRun := &models.TestRun{
+			ProjectID:     input.ProjectID,
+			Status:        "running",
+			ExecutionMode: "repo_mode",
+			StartedAt:     &startedAt,
+			Results: map[string]interface{}{
+				"run_id":       handle.ID,
+				"build_tool":   buildTool,
+				"target_class": targetClass,
+			},
+		}
+		if err := s.services.DB.CreateTestRun(dbRun); err != nil {
+			fmt.Printf("[workspace] could not create test run record: %v\n", err)
+		} else {
+			dbRunID = dbRun.ID
+			handle.DBRunID = dbRunID // allows stale-detector to find this run by DB UUID
+		}
+	}
+
+	// Write resolution manifest + run result to disk; update the DB record on completion.
 	plan.Resolution.RunID = handle.ID
 	go func() {
 		<-handle.Done
@@ -155,15 +197,80 @@ func (s *Server) StartWorkspaceRun(ctx context.Context, input *StartWorkspaceRun
 		if err := tooling.WriteResolutionManifest(workDir, handle.ID, plan.Resolution); err != nil {
 			fmt.Printf("[tooling] could not write resolution manifest for run %s: %v\n", handle.ID, err)
 		}
+
+		// Persist run result so GetWorkspaceRun can serve it after the registry evicts the entry.
+		handle.Mu.Lock()
+		status := "failed"
+		if handle.Passed {
+			status = "passed"
+		} else if handle.Cancelled {
+			status = "cancelled"
+		}
+		result := &tooling.RunResult{
+			RunID:       handle.ID,
+			ProjectID:   handle.ProjectID,
+			Status:      status,
+			ExitCode:    handle.ExitCode,
+			Error:       handle.Error,
+			BuildTool:   handle.BuildTool,
+			TargetClass: handle.TargetClass,
+			DurationMs:  handle.EndedAt.Sub(handle.StartedAt).Milliseconds(),
+			StartedAt:   handle.StartedAt,
+			CompletedAt: handle.EndedAt,
+			Output:      handle.SnapshotTail(),
+		}
+		handle.Mu.Unlock()
+
+		if err := tooling.WriteRunResult(workDir, result); err != nil {
+			fmt.Printf("[tooling] could not write run result for %s: %v\n", handle.ID, err)
+		}
+
+		// Parse structured test steps from the report file or output lines.
+		steps := parseRunSteps(plan, workDir, result.Output)
+
+		// Tally pass/fail counts from the parsed steps.
+		passedTests, failedTests := 0, 0
+		for _, step := range steps {
+			if s, _ := step["status"].(string); s == "passed" || s == "healed" {
+				passedTests++
+			} else if s == "failed" {
+				failedTests++
+			}
+		}
+
+		// Update the persistent record to final status.
+		if s.services.DB != nil && dbRunID != "" {
+			completedAt := result.CompletedAt
+			runResults := map[string]interface{}{
+				"run_id":        handle.ID,
+				"build_tool":    handle.BuildTool,
+				"target_class":  handle.TargetClass,
+				"exit_code":     handle.ExitCode,
+				"passed_tests":  passedTests,
+				"failed_tests":  failedTests,
+			}
+			if len(steps) > 0 {
+				runResults["steps"] = steps
+			}
+			if err := s.services.DB.UpdateTestRun(dbRunID, &models.TestRun{
+				Status:       status,
+				ErrorMessage: result.Error,
+				DurationMs:   int(result.DurationMs),
+				CompletedAt:  &completedAt,
+				Results:      runResults,
+			}); err != nil {
+				fmt.Printf("[workspace] could not update test run record %s: %v\n", dbRunID, err)
+			}
+		}
 	}()
 
 	s.runRegistry.add(handle)
 
-	// Goroutine: remove from registry 30s after process exits, regardless of
-	// whether any SSE client is connected.
+	// Keep completed runs in the registry for 10 min so the frontend can reconnect
+	// after tab navigation without losing live output.
 	go func() {
 		<-handle.Done
-		time.Sleep(30 * time.Second)
+		time.Sleep(10 * time.Minute)
 		s.runRegistry.remove(handle.ID)
 	}()
 
@@ -217,58 +324,85 @@ type GetWorkspaceRunOutput struct {
 
 func (s *Server) GetWorkspaceRun(ctx context.Context, input *GetWorkspaceRunInput) (*GetWorkspaceRunOutput, error) {
 	handle, ok := s.runRegistry.get(input.RunID)
-	if !ok || handle.ProjectID != input.ProjectID {
+	if ok && handle.ProjectID != input.ProjectID {
 		return nil, fmt.Errorf("run not found")
 	}
 
-	running := handle.IsRunning()
+	// Registry hit — serve live data.
+	if ok {
+		running := handle.IsRunning()
 
-	handle.Mu.Lock()
-	started := handle.StartedAt
-	ended := handle.EndedAt
-	passed := handle.Passed
-	cancelled := handle.Cancelled
-	errMsg := handle.Error
-	buildTool := handle.BuildTool
-	targetClass := handle.TargetClass
-	exitCode := handle.ExitCode
-	handle.Mu.Unlock()
+		handle.Mu.Lock()
+		started := handle.StartedAt
+		ended := handle.EndedAt
+		passed := handle.Passed
+		cancelled := handle.Cancelled
+		errMsg := handle.Error
+		buildTool := handle.BuildTool
+		targetClass := handle.TargetClass
+		exitCode := handle.ExitCode
+		handle.Mu.Unlock()
 
-	var status string
-	switch {
-	case running:
-		status = "running"
-	case cancelled:
-		status = "cancelled"
-	case passed:
-		status = "passed"
-	default:
-		status = "failed"
+		var status string
+		switch {
+		case running:
+			status = "running"
+		case cancelled:
+			status = "cancelled"
+		case passed:
+			status = "passed"
+		default:
+			status = "failed"
+		}
+
+		var durationMs int64
+		if running || ended.IsZero() {
+			durationMs = time.Since(started).Milliseconds()
+		} else {
+			durationMs = ended.Sub(started).Milliseconds()
+		}
+
+		out := &GetWorkspaceRunOutput{}
+		out.Body.RunID = handle.ID
+		out.Body.Status = status
+		out.Body.BuildTool = buildTool
+		out.Body.TargetClass = targetClass
+		out.Body.StartedAt = started.UTC().Format(time.RFC3339Nano)
+		if !ended.IsZero() {
+			out.Body.EndedAt = ended.UTC().Format(time.RFC3339Nano)
+		}
+		out.Body.DurationMs = durationMs
+		if !running {
+			ec := exitCode
+			out.Body.ExitCode = &ec
+		}
+		out.Body.Error = errMsg
+		out.Body.Tail = handle.SnapshotTail()
+		return out, nil
 	}
 
-	var durationMs int64
-	if running || ended.IsZero() {
-		durationMs = time.Since(started).Milliseconds()
-	} else {
-		durationMs = ended.Sub(started).Milliseconds()
+	// Registry miss — fall back to disk-persisted result (handles returns after 10-min eviction).
+	_, workDir, wsErr := s.resolveWorkspace(input.ProjectID)
+	if wsErr != nil {
+		return nil, fmt.Errorf("run not found")
+	}
+	saved, loadErr := tooling.LoadRunResult(workDir, input.RunID)
+	if loadErr != nil || saved == nil || saved.ProjectID != input.ProjectID {
+		return nil, fmt.Errorf("run not found")
 	}
 
 	out := &GetWorkspaceRunOutput{}
-	out.Body.RunID = handle.ID
-	out.Body.Status = status
-	out.Body.BuildTool = buildTool
-	out.Body.TargetClass = targetClass
-	out.Body.StartedAt = started.UTC().Format(time.RFC3339Nano)
-	if !ended.IsZero() {
-		out.Body.EndedAt = ended.UTC().Format(time.RFC3339Nano)
-	}
-	out.Body.DurationMs = durationMs
-	if !running {
-		ec := exitCode
-		out.Body.ExitCode = &ec
-	}
-	out.Body.Error = errMsg
-	out.Body.Tail = handle.SnapshotTail()
+	out.Body.RunID = saved.RunID
+	out.Body.Status = saved.Status
+	out.Body.BuildTool = saved.BuildTool
+	out.Body.TargetClass = saved.TargetClass
+	out.Body.StartedAt = saved.StartedAt.UTC().Format(time.RFC3339Nano)
+	out.Body.EndedAt = saved.CompletedAt.UTC().Format(time.RFC3339Nano)
+	out.Body.DurationMs = saved.DurationMs
+	ec := saved.ExitCode
+	out.Body.ExitCode = &ec
+	out.Body.Error = saved.Error
+	out.Body.Tail = saved.Output
 	return out, nil
 }
 
@@ -357,6 +491,44 @@ func (s *Server) sendDoneEvent(w http.ResponseWriter, flusher http.Flusher, hand
 }
 
 // ─── helpers ─────────────────────────────────────────────────────────────────
+
+// parseRunSteps extracts structured test step results from a completed workspace run.
+// For Playwright it reads the JSON reporter output; for Maven/Gradle it reads Surefire XML;
+// for all others it falls back to parsing raw output lines.
+func parseRunSteps(plan *tooling.RunPlan, workDir string, outputLines []string) []map[string]interface{} {
+	buildTool := plan.BuildTool
+
+	// Playwright: try JSON report first, fall back to text parsing.
+	if buildTool == "playwright" || (plan.NodeRunConfig != nil) {
+		reportPath := ""
+		if plan.NodeRunConfig != nil {
+			reportPath = plan.NodeRunConfig.ReportPath
+		}
+		if reportPath != "" {
+			if steps, err := tooling.ParsePlaywrightReport(reportPath); err == nil && len(steps) > 0 {
+				return steps
+			}
+		}
+		// Fallback: parse raw terminal output lines.
+		return tooling.ParsePlaywrightTextOutput(outputLines)
+	}
+
+	// Maven: read Surefire XML reports.
+	if buildTool == "maven" {
+		if steps, err := tooling.ParseMavenSurefireReports(workDir); err == nil && len(steps) > 0 {
+			return steps
+		}
+	}
+
+	// Gradle: read JUnit XML reports from build/test-results/.
+	if buildTool == "gradle" {
+		if steps, err := tooling.ParseGradleTestResults(workDir); err == nil && len(steps) > 0 {
+			return steps
+		}
+	}
+
+	return nil
+}
 
 // isTestFile returns the base class/module name if the file looks like a test,
 // or empty string for non-test files. Used by the frontend guard, not the backend.
