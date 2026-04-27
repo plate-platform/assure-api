@@ -63,6 +63,21 @@ func (r *PlaywrightCLIRunner) RunTest(ctx context.Context, repoDir, specFile, te
 			return nil, fmt.Errorf("npm install failed in %s: %w\n%s", repoDir, installErr, installBuf.String())
 		}
 		fmt.Printf("🎭 npm install complete\n")
+
+		// @playwright/test may not be in the project's package.json (e.g. the project
+		// inherits it from a monorepo root). Install it explicitly if still absent.
+		if _, statErr2 := os.Stat(pwModDir); statErr2 != nil {
+			fmt.Printf("🎭 Playwright CLI: @playwright/test not in package.json — installing explicitly\n")
+			npmAddPW := exec.CommandContext(ctx, "npm", "install", "--save-dev", "@playwright/test")
+			npmAddPW.Dir = repoDir
+			var addBuf bytes.Buffer
+			npmAddPW.Stdout = &addBuf
+			npmAddPW.Stderr = &addBuf
+			if addErr := npmAddPW.Run(); addErr != nil {
+				return nil, fmt.Errorf("npm install @playwright/test failed in %s: %w\n%s", repoDir, addErr, addBuf.String())
+			}
+			fmt.Printf("🎭 @playwright/test installed\n")
+		}
 	}
 
 	// 2. Ensure Chromium browser binaries are installed.
