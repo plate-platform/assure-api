@@ -980,7 +980,22 @@ func (c *SupabaseClient) ListTestRunsByProject(projectID string, page, limit int
 	return runs, nil
 }
 
+// isFullUUID reports whether s is a canonical UUID (xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx).
+func isFullUUID(s string) bool {
+	return len(s) == 36 && strings.Count(s, "-") == 4
+}
+
 func (c *SupabaseClient) GetTestRun(id string) (*models.TestRun, error) {
+	// If the caller passed a full UUID, do a direct equality lookup.
+	if isFullUUID(id) {
+		return c.getTestRunByFullID(id)
+	}
+	// Short suffix (e.g. the 8-char display form shown in the UI).
+	// Fetch recent runs and find the one whose UUID ends with the suffix.
+	return c.getTestRunBySuffix(id)
+}
+
+func (c *SupabaseClient) getTestRunByFullID(id string) (*models.TestRun, error) {
 	endpoint := fmt.Sprintf("test_runs?id=eq.%s&select=*", id)
 	resp, err := c.makeRequest("GET", endpoint, nil)
 	if err != nil {
@@ -1001,8 +1016,41 @@ func (c *SupabaseClient) GetTestRun(id string) (*models.TestRun, error) {
 	if len(runs) == 0 {
 		return nil, fmt.Errorf("test run not found")
 	}
-
 	return &runs[0], nil
+}
+
+// getTestRunBySuffix resolves a short display ID (last N chars of the UUID) by
+// fetching recent runs and matching client-side. PostgREST cannot do suffix
+// matching on UUID columns without a cast, so we pull IDs only and then fetch
+// the full row once we have the UUID.
+func (c *SupabaseClient) getTestRunBySuffix(suffix string) (*models.TestRun, error) {
+	suffix = strings.ToLower(strings.ReplaceAll(suffix, "-", ""))
+	// Fetch the 200 most-recent run IDs — lightweight (id column only).
+	resp, err := c.makeRequest("GET", "test_runs?select=id&limit=200&order=started_at.desc.nullslast", nil)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		return nil, fmt.Errorf("failed to list test runs for suffix lookup: %s - %s", resp.Status, string(body))
+	}
+
+	var rows []struct {
+		ID string `json:"id"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&rows); err != nil {
+		return nil, fmt.Errorf("failed to decode run list: %w", err)
+	}
+
+	for _, row := range rows {
+		normalized := strings.ToLower(strings.ReplaceAll(row.ID, "-", ""))
+		if strings.HasSuffix(normalized, suffix) {
+			return c.getTestRunByFullID(row.ID)
+		}
+	}
+	return nil, fmt.Errorf("test run not found")
 }
 
 func (c *SupabaseClient) CreateTestRun(run *models.TestRun) error {
