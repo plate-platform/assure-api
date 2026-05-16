@@ -1,0 +1,16 @@
+apiVersion: v2
+name: assure
+description: |
+  Plate Assure — OSS test-automation service. Ships with a bundled PostgreSQL
+  dependency so the open-source build runs end-to-end without a Supabase
+  account (Plan 03 Phase 2c). Disable the subchart and point POSTGRES_DSN at an
+  external database for production.
+type: application
+version: 0.1.0
+appVersion: "1.0.0"
+
+dependencies:
+  - name: postgresql
+    version: "~15.5.0"
+    repository: https://charts.bitnami.com/bitnami
+    condition: postgresql.enabled

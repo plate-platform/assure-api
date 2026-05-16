@@ -3,7 +3,7 @@ package parser
 import (
 	"testing"
 
-	"github.com/plate-platform/assure-api/internal/models"
+	"github.com/plate-platform/assure-api/models"
 )
 
 func TestParseSimpleTest(t *testing.T) {

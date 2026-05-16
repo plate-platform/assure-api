@@ -1,4 +1,10 @@
 # compiled binaries
-assure
+# anchored to repo root — a bare "assure" also matched deploy/helm/assure/ etc.
+/assure
+/assure-api
+/assure-service
+/assure_server
+/test-automation-service
+/tmp_assure
 *.test
 

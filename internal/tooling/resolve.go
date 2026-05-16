@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/plate-platform/assure-api/internal/services"
+	"github.com/plate-platform/assure-api/services"
 )
 
 const defaultNodeRunnerImage = "assure-runner-node:latest"

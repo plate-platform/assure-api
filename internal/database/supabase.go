@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/plate-platform/assure-api/internal/models"
+	"github.com/plate-platform/assure-api/models"
 )
 
 // testRunListColumns lists all test_run columns EXCEPT the heavy ones (results, steps_executed)

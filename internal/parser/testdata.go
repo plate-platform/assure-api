@@ -4,7 +4,7 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/plate-platform/assure-api/internal/models"
+	"github.com/plate-platform/assure-api/models"
 )
 
 // DetectTestData analyzes a parsed suite and the original file content to detect

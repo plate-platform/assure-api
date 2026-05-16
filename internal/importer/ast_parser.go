@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"path/filepath"
 
-	"github.com/plate-platform/assure-api/internal/models"
+	"github.com/plate-platform/assure-api/models"
 	"github.com/plate-platform/assure-api/internal/parser"
 )
 

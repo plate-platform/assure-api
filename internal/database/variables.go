@@ -6,7 +6,7 @@ import (
 	"io"
 	"net/http"
 
-	"github.com/plate-platform/assure-api/internal/models"
+	"github.com/plate-platform/assure-api/models"
 )
 
 // === Environments ===

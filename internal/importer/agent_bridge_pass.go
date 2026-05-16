@@ -1,3 +1,7 @@
+// DEPRECATED — Plan 03 Phase 2f.
+//
+// Agent-bridge importer pass; depends on agents/. In the enterprise overlay
+// this should run against drivers.AIProvider. Kept here for one release.
 package importer
 
 import (
@@ -7,7 +11,7 @@ import (
 	"sync"
 
 	"github.com/plate-platform/assure-api/internal/agents"
-	"github.com/plate-platform/assure-api/internal/models"
+	"github.com/plate-platform/assure-api/models"
 )
 
 // ─── Stage 4e: Agent Bridge Pass ──────────────────────────────

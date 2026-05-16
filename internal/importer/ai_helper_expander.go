@@ -1,3 +1,8 @@
+// DEPRECATED — Plan 03 Phase 2f.
+//
+// AI-assisted importer pass that depends on services.AIService. In the
+// enterprise overlay this should be reimplemented against drivers.AIProvider.
+// Kept here for one release.
 package importer
 
 import (

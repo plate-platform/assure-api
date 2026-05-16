@@ -3,7 +3,7 @@ package importer
 import (
 	"strings"
 
-	"github.com/plate-platform/assure-api/internal/models"
+	"github.com/plate-platform/assure-api/models"
 )
 
 // ─── Stage 8: Result Builder ───────────────────────────────────

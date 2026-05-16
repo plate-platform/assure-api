@@ -1,0 +1,61 @@
+# Default values for the OSS Plate Assure chart.
+
+replicaCount: 1
+
+image:
+  repository: ghcr.io/plate-platform/assure-api
+  tag: ""            # defaults to .Chart.appVersion
+  pullPolicy: IfNotPresent
+
+service:
+  type: ClusterIP
+  port: 8085
+
+# ── Storage (Plan 03 Phase 2c) ───────────────────────────────────
+# By default the bundled PostgreSQL subchart is enabled and the assure
+# container is wired to it via POSTGRES_DSN. For production, set
+# postgresql.enabled=false and supply database.externalDSN (or a pre-existing
+# secret) pointing at a managed Postgres.
+database:
+  # externalDSN, when set, overrides the bundled subchart connection string.
+  # e.g. postgres://user:pass@host:5432/assure?sslmode=require
+  externalDSN: ""
+  # existingSecret/secretKey let you source the DSN from a secret you manage.
+  existingSecret: ""
+  secretKey: "POSTGRES_DSN"
+
+# Bitnami PostgreSQL subchart values. Only consumed when postgresql.enabled.
+postgresql:
+  enabled: true
+  auth:
+    username: assure
+    password: assure
+    database: assure
+  primary:
+    persistence:
+      enabled: true
+      size: 8Gi
+
+# Application config. AUTH_* / AI / Browserbase keys are intentionally left
+# empty here — supply them via a secret in real deployments. The OSS build runs
+# fine with all of them blank (local browser, no AI).
+config:
+  authEnabled: false
+  # extraEnv is appended verbatim to the container env list.
+  extraEnv: []
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 256Mi
+  limits:
+    cpu: "1"
+    memory: 1Gi
+
+# Chromium needs a writable /dev/shm; the OSS local browser driver runs here.
+podSecurityContext: {}
+securityContext: {}
+
+nodeSelector: {}
+tolerations: []
+affinity: {}

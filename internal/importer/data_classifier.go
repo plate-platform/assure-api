@@ -1,9 +1,9 @@
 package importer
 
 import (
-	"github.com/plate-platform/assure-api/internal/models"
+	"github.com/plate-platform/assure-api/models"
 	"github.com/plate-platform/assure-api/internal/parser"
-	"github.com/plate-platform/assure-api/internal/services"
+	"github.com/plate-platform/assure-api/services"
 )
 
 // ─── Stage 6: Data & Variable Classifier ───────────────────────

@@ -9,9 +9,9 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/plate-platform/assure-api/internal/api"
-	"github.com/plate-platform/assure-api/internal/config"
-	"github.com/plate-platform/assure-api/internal/services"
+	"github.com/plate-platform/assure-api/api"
+	"github.com/plate-platform/assure-api/config"
+	"github.com/plate-platform/assure-api/services"
 	"github.com/spf13/cobra"
 )
 
