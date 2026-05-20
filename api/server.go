@@ -115,7 +115,7 @@ func NewServer(cfg *config.Config, serviceManager *services.Manager) *Server {
 			Audience:   cfg.Auth.Audience,
 			HMACSecret: cfg.Auth.HMACSecret,
 			SkipVerify: cfg.Auth.SkipVerify,
-			SkipPaths:  []string{"/health", "/metrics"},
+			SkipPaths:  []string{"/health", "/metrics", "/api/v1/features"},
 		}
 		authMiddleware, err := auth.NewMiddleware(authConfig)
 		if err != nil {

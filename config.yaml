@@ -12,6 +12,9 @@ auth:
   issuer: "https://authentik.konsolit.org/application/o/plate-local/"
   audience: "LL5SrnhX42gRML23o1DWpn9d09IWUIMKcPZXhtmt"
   skip_verify: false
+  skip_paths:
+    - /api/v1/features
+    - /health
   
 database:
   supabase_url: "https://yppegjoodcblrewmpxoo.supabase.co"
