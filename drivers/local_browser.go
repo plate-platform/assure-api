@@ -111,6 +111,13 @@ type localSession struct {
 
 func (s *localSession) ID() string { return s.id }
 
+// normalizeStepVerb is the local-driver shim over the shared step-verb
+// normaliser. This executor's dispatch switch is all lower-case, so the
+// shared (case-preserving) result is lower-cased here.
+func normalizeStepVerb(step *models.TestStep) string {
+	return strings.ToLower(models.NormalizeStepVerb(step))
+}
+
 func (s *localSession) Execute(ctx context.Context, step *models.TestStep) (*StepResult, error) {
 	start := time.Now()
 	res := &StepResult{Status: "passed"}
@@ -133,12 +140,7 @@ func (s *localSession) Execute(ctx context.Context, step *models.TestStep) (*Ste
 		return step.Selector
 	}
 
-	action := strings.ToLower(step.Type)
-	if action == "assert" && step.Action != "" && step.Action != "assert" {
-		// The semantic analyzer sometimes leaves Type="assert" with the specific
-		// kind in Action — match the legacy dispatcher's behaviour.
-		action = strings.ToLower(step.Action)
-	}
+	action := normalizeStepVerb(step)
 
 	var err error
 	switch action {
@@ -263,7 +265,9 @@ func (s *localSession) Execute(ctx context.Context, step *models.TestStep) (*Ste
 		} else if d, _ := strconv.Atoi(strings.TrimSpace(step.Value)); d > 0 {
 			time.Sleep(time.Duration(d) * time.Millisecond)
 		} else {
-			err = fmt.Errorf("wait: either Selector or numeric Value (ms) is required")
+			// A bare wait (no selector, no duration) — e.g. an AI-generated
+			// "waitForNavigation" — is a brief settle pause, not an error.
+			time.Sleep(500 * time.Millisecond)
 		}
 
 	// ── Screenshot ────────────────────────────────────────────────

@@ -1499,19 +1499,12 @@ func (s *BrowserbaseService) executeStep(ctx context.Context, step *models.TestS
 	defer stepCancel()
 	ctx = stepCtx
 
-	// Determine action type from either Type or Action field
-	actionType := step.Type
-	if actionType == "" {
-		actionType = step.Action
-	}
-
-	// All NodeAssertion steps have Type="assert" but Action holds the normalized
-	// assertion kind (assert_text, assert_class, assert_visible, etc.) set by
-	// the semantic analyzer. Use the more specific action for dispatch so we
-	// reach the dedicated case instead of the generic "assert" fallback.
-	if actionType == "assert" && step.Action != "" && step.Action != "assert" {
-		actionType = step.Action
-	}
+	// Resolve the dispatch verb to this executor's canonical vocabulary. This
+	// handles Type-vs-Action placement, the Type="assert"/Action=kind case from
+	// the semantic analyzer, and the loose verbs AI test generation emits
+	// ("navigateTo", "setValue", "assertVisible", …) which would otherwise fall
+	// through the switch and no-op. See models.NormalizeStepVerb.
+	actionType := models.NormalizeStepVerb(step)
 
 	// Guard: reject steps that carry import artifacts that were never resolved
 	// to a real DOM selector. Fail fast with a clear message so the user knows
@@ -1540,12 +1533,6 @@ func (s *BrowserbaseService) executeStep(ctx context.Context, step *models.TestS
 	} else if strings.Contains(selector, "data-comet-id") {
 		// Comet selectors use CSS attribute selectors
 		selectorOption = chromedp.ByQuery
-	}
-
-	// "press" (from newTodo.press('Enter') in Playwright) is semantically identical
-	// to "press_key" — normalize so both reach the same handler.
-	if actionType == "press" {
-		actionType = "press_key"
 	}
 
 	switch actionType {

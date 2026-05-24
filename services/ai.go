@@ -302,11 +302,24 @@ func (s *AIService) AnalyzeApp(ctx context.Context, url string, screenshot []byt
 		return nil, err
 	}
 
-	// Parse JSON array
+	// Parse the JSON array of scenario strings the model was asked to return.
+	// Use extractJSONArray — extractJSON only finds {...} objects, so an array
+	// reply parsed to "" and fell through to a raw newline split that kept the
+	// ```json fence and brackets as bogus "scenarios".
 	var scenarios []string
-	if err := json.Unmarshal([]byte(extractJSON(response)), &scenarios); err != nil {
-		// If parsing fails, split by newlines
-		scenarios = strings.Split(response, "\n")
+	if err := json.Unmarshal([]byte(extractJSONArray(response)), &scenarios); err != nil {
+		// The model didn't return a clean array — salvage it line by line,
+		// dropping code fences, bare brackets, list bullets and empty lines.
+		scenarios = nil
+		for _, line := range strings.Split(response, "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" || strings.HasPrefix(line, "```") {
+				continue
+			}
+			if line = strings.Trim(line, "[],\"' \t-"); line != "" {
+				scenarios = append(scenarios, line)
+			}
+		}
 	}
 
 	return scenarios, nil
