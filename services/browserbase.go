@@ -2860,8 +2860,12 @@ func (s *BrowserbaseService) ExecuteAutonomously(ctx context.Context, url string
 				}
 
 				if isStuck && s.aiService != nil && len(beforeScreenshot) > 0 {
-					// Force AI to determine coordinates from the screenshot
-					coordCtx, coordCancel := context.WithTimeout(context.Background(), 60*time.Second)
+					// Force AI to determine coordinates from the screenshot.
+					// Derives from the enclosing ctx so cost attribution (project_id,
+					// run_id) plumbed by the autonomous-run goroutine reaches the
+					// AIService method. context.Background() here would silently
+					// strip those values — see cost_context_propagation_test.go.
+					coordCtx, coordCancel := context.WithTimeout(ctx, 60*time.Second)
 					coords, coordErr := s.aiService.GenerateCoordinates(
 						coordCtx,
 						nextStep.Target,
@@ -3073,7 +3077,9 @@ func (s *BrowserbaseService) ExecuteAutonomously(ctx context.Context, url string
 							chromedp.Run(session.ChromeCtx, chromedp.CaptureScreenshot(&afterScreenshot))
 						}
 						fmt.Println("  🎯 Attempting screenshot coordinate click after visual verification failure...")
-						coordCtx, coordCancel := context.WithTimeout(context.Background(), 60*time.Second)
+						// Derives from the enclosing ctx so cost attribution survives —
+						// same reasoning as the earlier GenerateCoordinates call site.
+						coordCtx, coordCancel := context.WithTimeout(ctx, 60*time.Second)
 						coords, coordErr := s.aiService.GenerateCoordinates(
 							coordCtx,
 							nextStep.Target,
@@ -5489,8 +5495,10 @@ func (s *BrowserbaseService) ExecuteWithRetry(ctx context.Context, step *models.
 
 		// On retry, escalate to coordinate mode if we don't have good coordinates
 		if attempt == 1 {
-			// Provide a clean context for AI to generate coordinates
-			aiGenCtx, genCancel := context.WithTimeout(context.Background(), 60*time.Second)
+			// Derives from the enclosing ctx so cost attribution (project_id,
+			// run_id) plumbed by the handler reaches the AIService method.
+			// context.Background() here would silently strip those values.
+			aiGenCtx, genCancel := context.WithTimeout(ctx, 60*time.Second)
 			coords, err := s.aiService.GenerateCoordinates(
 				aiGenCtx,
 				step.Target,

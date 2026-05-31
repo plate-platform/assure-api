@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/plate-platform/assure-api/internal/costreporter"
 	"github.com/plate-platform/assure-api/models"
 )
 
@@ -114,8 +115,14 @@ func (s *Server) CreateTestScenario(ctx context.Context, input *CreateTestScenar
 			scenario.Name = generateScenarioTitle(input.Body.Description)
 		}
 
+		// Cost attribution (Phase 7.5 review). No test run exists yet at
+		// scenario-creation time, so only project_id is plumbed.
+		aiCtx := costreporter.NewContext(ctx, costreporter.CostContext{
+			ProjectID: input.Body.ProjectID,
+		})
+
 		// Generate test steps using AI — Plan 03 registry routing
-		steps, err := s.generateTestStepsViaRegistry(ctx, input.Body.Description, appURL, nil)
+		steps, err := s.generateTestStepsViaRegistry(aiCtx, input.Body.Description, appURL, nil)
 		if err != nil {
 			fmt.Printf("Failed to generate steps: %v\n", err)
 			// Continue without steps rather than failing
@@ -263,13 +270,22 @@ func (s *Server) ExecuteTestScenario(ctx context.Context, input *ExecuteTestScen
 		s.services.ScenarioRunner != nil &&
 		s.services.ScenarioRunner.CanRunScenario(scenario)
 
+	// Cost attribution (Phase 7.5 review). testRun.ID isn't assigned until
+	// the underlying runner finishes, so we can only thread project_id at
+	// this layer — AI events from inside ExecuteTestScenario / attemptSelfHeal
+	// land with project_id populated and run_id empty. Fixing the latter
+	// requires creating the test run row before execution starts.
+	execCtx := costreporter.NewContext(ctx, costreporter.CostContext{
+		ProjectID: scenario.ProjectID,
+	})
+
 	switch {
 	case useRegistry:
 		fmt.Printf("Execution path: registry runner (Carry-over 1)\n")
-		testRun, err = s.services.ScenarioRunner.ExecuteTestScenario(ctx, scenario, "", nil)
+		testRun, err = s.services.ScenarioRunner.ExecuteTestScenario(execCtx, scenario, "", nil)
 	case s.services.Browserbase != nil:
 		fmt.Printf("Execution path: legacy services.BrowserbaseService\n")
-		testRun, err = s.services.Browserbase.ExecuteTestScenario(ctx, scenario, nil)
+		testRun, err = s.services.Browserbase.ExecuteTestScenario(execCtx, scenario, nil)
 	default:
 		return nil, fmt.Errorf("no execution path available: registry runner not enabled and Browserbase service not configured")
 	}

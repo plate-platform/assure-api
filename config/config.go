@@ -26,6 +26,16 @@ type ExecutionConfig struct {
 	// api_*, etc.) always fall back to the legacy path regardless. Default
 	// false — flip per-deployment once parity is verified.
 	UseRegistryRunner bool `yaml:"use_registry_runner"`
+	// UseAIChatGateway — cost dashboard plan Phase 7 (§8.3). When true,
+	// AIService.callAIWithUsage delegates to ai-chat-api's POST /api/completion
+	// instead of calling providers directly. Centralizes credentials, model
+	// routing, and cost reporting in one chokepoint — and is the prerequisite
+	// for any future budget enforcement or model-downgrade policy.
+	//
+	// Defaults to false so existing deployments don't change behavior. Flip
+	// per-deployment once AI_CHAT_API_URL and AI_CHAT_API_S2S_TOKEN are set
+	// and the gateway is verified for the same providers Assure currently uses.
+	UseAIChatGateway bool `yaml:"use_ai_chat_gateway"`
 }
 
 type AuthConfig struct {
@@ -139,6 +149,9 @@ func LoadConfig(path string) (*Config, error) {
 	}
 	if v := os.Getenv("USE_REGISTRY_RUNNER"); v != "" {
 		cfg.Execution.UseRegistryRunner = v == "true" || v == "TRUE" || v == "1"
+	}
+	if v := os.Getenv("USE_AI_CHAT_GATEWAY"); v != "" {
+		cfg.Execution.UseAIChatGateway = v == "true" || v == "TRUE" || v == "1"
 	}
 	if key := os.Getenv("OPENAI_API_KEY"); key != "" {
 		cfg.AI.OpenAI.APIKey = key

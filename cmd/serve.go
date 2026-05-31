@@ -11,6 +11,8 @@ import (
 
 	"github.com/plate-platform/assure-api/api"
 	"github.com/plate-platform/assure-api/config"
+	"github.com/plate-platform/assure-api/internal/costreporter"
+	"github.com/plate-platform/assure-api/internal/startupvalidator"
 	"github.com/plate-platform/assure-api/services"
 	"github.com/spf13/cobra"
 )
@@ -35,6 +37,11 @@ func init() {
 }
 
 func runServer() {
+	// Plan §5.4 / §7.5 startup validation. Fails fast on bad/missing
+	// PLATE_ENV, BYOK + PLATE_CUSTOMER_ID mismatch, and customer-facing envs
+	// without an explicit customer or PLATE_INTERNAL_DEPLOYMENT flag.
+	startupCfg := startupvalidator.ValidateOrExit()
+
 	// Load configuration
 	cfg, err := config.LoadConfig(configFile)
 	if err != nil {
@@ -49,6 +56,27 @@ func runServer() {
 
 	// Initialize services
 	serviceManager := services.NewManager(cfg)
+
+	// Construct the cost reporter only when explicitly configured. AI requests
+	// must work in local dev without cost-api running.
+	var costReporter *costreporter.Reporter
+	if token := os.Getenv("COST_API_S2S_TOKEN"); token != "" {
+		costAPIURL := os.Getenv("COST_API_URL")
+		if costAPIURL == "" {
+			costAPIURL = "http://localhost:8090"
+		}
+		costReporter = costreporter.New(costreporter.Config{
+			CostAPIURL:    costAPIURL,
+			S2SToken:      token,
+			Environment:   startupCfg.PlateEnv,
+			CustomerID:    startupCfg.CustomerID,
+			ProviderPayer: startupCfg.ProviderPayer,
+		})
+		serviceManager.SetCostReporter(costReporter)
+		fmt.Printf("Cost reporter configured → %s\n", costAPIURL)
+	} else {
+		fmt.Println("Cost reporter disabled (COST_API_S2S_TOKEN not set)")
+	}
 
 	// Create and configure server
 	server := api.NewServer(cfg, serviceManager)
@@ -69,6 +97,9 @@ func runServer() {
 		fmt.Println("\nShutting down server...")
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
+		if costReporter != nil {
+			costReporter.Shutdown(ctx)
+		}
 		httpServer.Shutdown(ctx)
 	}()
 

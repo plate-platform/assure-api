@@ -2,8 +2,11 @@ package services
 
 import (
 	"fmt"
+	"os"
 
 	"github.com/plate-platform/assure-api/config"
+	"github.com/plate-platform/assure-api/internal/aichatclient"
+	"github.com/plate-platform/assure-api/internal/costreporter"
 	"github.com/plate-platform/assure-api/internal/database"
 	"github.com/plate-platform/assure-api/drivers"
 )
@@ -32,6 +35,40 @@ type Manager struct {
 	// driver-supported step types — otherwise they fall back to the legacy
 	// engine.
 	ScenarioRunner *drivers.ScenarioRunner
+	// CostReporter posts AI usage events to cost-api (plan §5/§6). Optional —
+	// nil when COST_API_S2S_TOKEN isn't set. Attached via SetCostReporter so
+	// the constructor signature stays backward-compatible.
+	CostReporter *costreporter.Reporter
+	// AIChatGateway is the Phase 7 client (plan §8.3). When set AND
+	// cfg.Execution.UseAIChatGateway=true, callAIWithUsage routes through
+	// it instead of hitting providers directly. Constructed by NewManager
+	// from AI_CHAT_API_URL + AI_CHAT_API_S2S_TOKEN env vars.
+	AIChatGateway *aichatclient.Client
+}
+
+// SetCostReporter attaches the reporter to Manager and propagates it into
+// services that emit AI cost events (currently AIService).
+func (m *Manager) SetCostReporter(cr *costreporter.Reporter) {
+	m.CostReporter = cr
+	if m.AI != nil {
+		m.AI.SetCostReporter(cr)
+	}
+}
+
+// initAIChatGateway constructs the Phase 7 client from env vars and wires
+// it into AIService. Safe to call when AI is nil (no-op). Safe to call when
+// the env vars are unset — the client stays nil and Enabled() returns false
+// so callAIWithUsage falls back to direct provider calls.
+func (m *Manager) initAIChatGateway() {
+	url := os.Getenv("AI_CHAT_API_URL")
+	token := os.Getenv("AI_CHAT_API_S2S_TOKEN")
+	if token == "" {
+		return
+	}
+	m.AIChatGateway = aichatclient.NewClient(url, token)
+	if m.AI != nil {
+		m.AI.SetAIChatGatewayClient(m.AIChatGateway)
+	}
 }
 
 // NewManager creates a new service manager with all services initialized
@@ -151,6 +188,10 @@ func NewManager(cfg *config.Config) *Manager {
 	// It is always built; callers consult CanRunScenario + the config flag
 	// before routing through it.
 	m.ScenarioRunner = drivers.NewScenarioRunner(m.Drivers, m.TestRunner, cfg.Execution.InterRequestDelayMs)
+
+	// Phase 7 — construct the ai-chat-api gateway client. No-op if the env
+	// vars aren't set; callAIWithUsage falls back to direct provider calls.
+	m.initAIChatGateway()
 
 	return m
 }

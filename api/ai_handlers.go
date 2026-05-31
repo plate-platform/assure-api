@@ -16,6 +16,7 @@ import (
 
 	"github.com/chromedp/chromedp"
 	"github.com/plate-platform/assure-api/drivers"
+	"github.com/plate-platform/assure-api/internal/costreporter"
 	"github.com/plate-platform/assure-api/models"
 	"github.com/plate-platform/assure-api/services"
 )
@@ -439,6 +440,15 @@ func (s *Server) ExecuteAutonomous(ctx context.Context, input *ExecuteAutonomous
 				})
 			}
 		}
+
+		// Cost attribution (Phase 7.5 review). Tag the goroutine ctx so every
+		// AIService method invoked downstream inherits project_id + run_id
+		// via the context value chain. Submodule is stamped by each
+		// AIService method itself (see services/cost_context.go).
+		bgCtx = costreporter.NewContext(bgCtx, costreporter.CostContext{
+			ProjectID: projectID,
+			RunID:     capturedTestRunID,
+		})
 
 		testRun, steps, err := s.services.Browserbase.ExecuteAutonomously(bgCtx, urlToExecute, goal, maxSteps, browserType, onStepComplete)
 		if err != nil {

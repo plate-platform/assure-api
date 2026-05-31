@@ -24,6 +24,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/plate-platform/assure-api/config"
+	"github.com/plate-platform/assure-api/internal/aichatclient"
+	"github.com/plate-platform/assure-api/internal/costreporter"
 	"github.com/plate-platform/assure-api/models"
 )
 
@@ -61,6 +63,14 @@ func isSizeValue(text string) bool {
 type AIService struct {
 	config     *config.Config
 	httpClient *http.Client
+	// cr posts cost-attribution events to cost-api per plan §5/§6. nil when
+	// disabled (no S2S token configured). Reporter calls are non-blocking
+	// and never affect AI request success.
+	cr *costreporter.Reporter
+	// gateway is the Phase 7 ai-chat-api client (plan §8.3). nil when
+	// disabled or the gateway env vars are missing. callAIWithUsage checks
+	// both this AND cfg.Execution.UseAIChatGateway before routing through.
+	gateway *aichatclient.Client
 }
 
 // NewAIService creates a new AI service
@@ -73,8 +83,23 @@ func NewAIService(cfg *config.Config) *AIService {
 	}
 }
 
+// SetCostReporter attaches a cost reporter. Called by services.Manager once
+// the reporter is constructed. Phase 2.
+func (s *AIService) SetCostReporter(cr *costreporter.Reporter) {
+	s.cr = cr
+}
+
+// SetAIChatGatewayClient attaches the Phase 7 gateway client (plan §8.3).
+// Routing only happens when cfg.Execution.UseAIChatGateway=true AND the
+// client is Enabled() — otherwise callAIWithUsage stays on the legacy
+// direct-provider path.
+func (s *AIService) SetAIChatGatewayClient(c *aichatclient.Client) {
+	s.gateway = c
+}
+
 // GenerateTestSteps generates test steps from a natural language prompt
 func (s *AIService) GenerateTestSteps(ctx context.Context, prompt string, baseURL string, screenshot []byte) ([]models.TestStep, error) {
+	ctx = withSubmodule(ctx, subTestGeneration)
 	systemPrompt := `You are an expert test automation engineer. Generate test steps from the user's description. Return a JSON array of test steps. SELECTOR RULES:
 Generate multiple selector candidates.
 Priority: [data-testid] > ARIA role > Label text > Exact text > Stable CSS. JSON STRUCTURE: { type, description, selector, selector_candidates: [{type, value, confidence}], value, url }.`
@@ -126,6 +151,7 @@ Priority: [data-testid] > ARIA role > Label text > Exact text > Stable CSS. JSON
 
 // GenerateTestTitle generates a title for a test based on steps
 func (s *AIService) GenerateTestTitle(ctx context.Context, steps []models.TestStep) (string, error) {
+	ctx = withSubmodule(ctx, subTestSummary)
 	var stepDescriptions []string
 	for _, step := range steps {
 		stepDescriptions = append(stepDescriptions, step.Description)
@@ -151,6 +177,7 @@ func (s *AIService) GenerateTestTitle(ctx context.Context, steps []models.TestSt
 // goal was actually achieved based on the final screenshot and executed steps.
 // This is the last line of defence against false-positive completions.
 func (s *AIService) VerifyGoalCompletion(ctx context.Context, goal string, executedSteps []models.TestStep, screenshot []byte) (bool, string, error) {
+	ctx = withSubmodule(ctx, subSelfHealing)
 	if len(screenshot) == 0 {
 		return false, "no screenshot available for goal verification", nil
 	}
@@ -240,6 +267,7 @@ Respond with JSON ONLY:
 
 // GenerateTestSummary generates a natural language summary of a test run
 func (s *AIService) GenerateTestSummary(ctx context.Context, stepsLog string, status string, screenshot []byte) (string, error) {
+	ctx = withSubmodule(ctx, subTestSummary)
 	prompt := fmt.Sprintf("Summarize this test execution in 2-3 sentences:\n\nStatus: %s\n\nSteps:\n%s", status, stepsLog)
 
 	var messages []map[string]interface{}
@@ -267,6 +295,7 @@ func (s *AIService) GenerateTestSummary(ctx context.Context, stepsLog string, st
 
 // AnalyzeApp analyzes a webpage and suggests test scenarios
 func (s *AIService) AnalyzeApp(ctx context.Context, url string, screenshot []byte, htmlContent string) ([]string, error) {
+	ctx = withSubmodule(ctx, subImportAnalysis)
 	prompt := fmt.Sprintf("Visit the URL, extract page purpose, and suggest 5 critical test scenarios (e.g., \"Verify Login Flow\", \"Test Checkout\").\n\nURL: %s", url)
 
 	if htmlContent != "" {
@@ -327,6 +356,7 @@ func (s *AIService) AnalyzeApp(ctx context.Context, url string, screenshot []byt
 
 // Chat handles general AI chat for test assistance
 func (s *AIService) Chat(ctx context.Context, message string, context string) (string, error) {
+	ctx = withSubmodule(ctx, subAssistant)
 	systemPrompt := "You are an expert test automation assistant. Help users write better tests, debug issues, and understand test results."
 
 	if context != "" {
@@ -343,6 +373,7 @@ func (s *AIService) Chat(ctx context.Context, message string, context string) (s
 
 // DecideNextAction decides the next action for autonomous testing
 func (s *AIService) DecideNextAction(ctx context.Context, goal string, currentState string, screenshot []byte, previousActions []models.AgentAction) (*models.AgentAction, bool, error) {
+	ctx = withSubmodule(ctx, subAutonomousTesting)
 	var actionsLog strings.Builder
 	for _, a := range previousActions {
 		status := "✓"
@@ -450,46 +481,42 @@ func (s *AIService) DecideNextAction(ctx context.Context, goal string, currentSt
 }
 
 // callAI routes to the configured AI provider
+// callAI is the convenience wrapper used by methods that don't need the
+// token usage in their return signature. It delegates to callAIWithUsage
+// so all dispatch logic (fallback chain, gateway routing, cost reporting,
+// Anthropic usage parsing) stays in one place — see Phase 7.5 review.
+//
+// Previously this was a parallel copy of callAIWithUsage's switch
+// statement that called the no-usage variants. The duplication meant that
+// (a) the 10 methods using callAI never emitted cost events, and (b) any
+// change to fallback or gateway logic had to be made twice. Both gone.
 func (s *AIService) callAI(ctx context.Context, messages []map[string]interface{}, temperature float32) (string, error) {
-	provider := s.config.AI.Provider
-	if provider == "" {
-		provider = "openai"
-	}
-
-	var resp string
-	var err error
-
-	switch provider {
-	case "gemini":
-		resp, err = s.callGemini(ctx, messages, temperature)
-		if err != nil {
-			fmt.Printf("⚠️ Gemini failed: %v. Falling back to OpenAI...\n", err)
-			resp, err = s.callOpenAI(ctx, messages, temperature)
-			if err != nil {
-				fmt.Printf("⚠️ OpenAI fallback failed: %v. Falling back to Anthropic...\n", err)
-				resp, err = s.callAnthropic(ctx, messages, temperature)
-			}
-		}
-	case "anthropic":
-		resp, err = s.callAnthropic(ctx, messages, temperature)
-		if err != nil {
-			fmt.Printf("⚠️ Anthropic failed: %v. Falling back to OpenAI...\n", err)
-			resp, err = s.callOpenAI(ctx, messages, temperature)
-		}
-	default:
-		// "openai"
-		resp, err = s.callOpenAI(ctx, messages, temperature)
-		if err != nil {
-			fmt.Printf("⚠️ OpenAI failed: %v. Falling back to Anthropic...\n", err)
-			resp, err = s.callAnthropic(ctx, messages, temperature)
-		}
-	}
-
+	resp, _, err := s.callAIWithUsage(ctx, messages, temperature)
 	return resp, err
 }
 
-// callAIWithUsage routes to the configured AI provider and returns token usage
+// callAIWithUsage routes to the configured AI provider and returns token usage.
+// Tracks the actually-used provider (after any fallback) for cost-api attribution.
+//
+// Phase 7 — if UseAIChatGateway is on and the gateway client is configured,
+// delegate to ai-chat-api instead. Cost reporting in that path is owned by
+// ai-chat-api (its own CostReporter); we skip our local reportCost to avoid
+// double-counting. The legacy direct-provider path below is unchanged.
 func (s *AIService) callAIWithUsage(ctx context.Context, messages []map[string]interface{}, temperature float32) (string, *models.TokenUsage, error) {
+	if s.config.Execution.UseAIChatGateway && s.gateway.Enabled() {
+		// Pass through to the gateway. provider/model selection happens server-
+		// side in ai-chat-api's pickModel(); we don't override unless the
+		// caller asked for a specific Anthropic/OpenAI/Gemini model on the
+		// AIService config.
+		modelHint := s.modelForProvider(s.config.AI.Provider)
+		resp, usage, err := s.gateway.Generate(ctx, messages, aichatclient.CompletionOptions{
+			Model:       modelHint,
+			Temperature: temperature,
+		})
+		return resp, usage, err
+	}
+
+	start := time.Now()
 	provider := s.config.AI.Provider
 	if provider == "" {
 		provider = "openai"
@@ -498,36 +525,82 @@ func (s *AIService) callAIWithUsage(ctx context.Context, messages []map[string]i
 	var resp string
 	var usage *models.TokenUsage
 	var err error
+	actualProvider := provider // tracks the provider that ultimately handled the call
 
 	switch provider {
 	case "gemini":
 		resp, usage, err = s.callGeminiWithUsage(ctx, messages, temperature)
 		if err != nil {
 			fmt.Printf("⚠️ Gemini failed: %v. Falling back to OpenAI...\n", err)
+			actualProvider = "openai"
 			resp, usage, err = s.callOpenAIWithUsage(ctx, messages, temperature)
 			if err != nil {
 				fmt.Printf("⚠️ OpenAI fallback failed: %v. Falling back to Anthropic...\n", err)
-				resp, err = s.callAnthropic(ctx, messages, temperature)
-				usage = nil // Anthropic usage not implemented yet
+				actualProvider = "anthropic"
+				resp, usage, err = s.callAnthropicWithUsage(ctx, messages, temperature)
 			}
 		}
 	case "anthropic":
-		resp, err = s.callAnthropic(ctx, messages, temperature)
-		usage = nil // Anthropic usage tracking not implemented
+		actualProvider = "anthropic"
+		resp, usage, err = s.callAnthropicWithUsage(ctx, messages, temperature)
 		if err != nil {
 			fmt.Printf("⚠️ Anthropic failed: %v. Falling back to OpenAI...\n", err)
+			actualProvider = "openai"
 			resp, usage, err = s.callOpenAIWithUsage(ctx, messages, temperature)
 		}
 	default:
+		actualProvider = "openai"
 		resp, usage, err = s.callOpenAIWithUsage(ctx, messages, temperature)
 		if err != nil {
 			fmt.Printf("⚠️ OpenAI failed: %v. Falling back to Anthropic...\n", err)
-			resp, err = s.callAnthropic(ctx, messages, temperature)
-			usage = nil
+			actualProvider = "anthropic"
+			resp, usage, err = s.callAnthropicWithUsage(ctx, messages, temperature)
 		}
 	}
 
+	// Plan §6 cost attribution. Non-blocking; never affects the AI request.
+	s.reportCost(ctx, actualProvider, usage, err, time.Since(start).Milliseconds())
 	return resp, usage, err
+}
+
+// reportCost posts a usage event to cost-api for the just-completed call.
+// Silently no-ops if the reporter isn't configured (e.g. local dev without
+// COST_API_S2S_TOKEN).
+func (s *AIService) reportCost(ctx context.Context, provider string, usage *models.TokenUsage, callErr error, latencyMs int64) {
+	if s.cr == nil {
+		return
+	}
+	status := "success"
+	errType := ""
+	if callErr != nil {
+		status = "failed"
+		errType = callErr.Error()
+	}
+	var inTok, outTok int64
+	if usage != nil {
+		inTok = int64(usage.PromptTokens)
+		outTok = int64(usage.CompletionTokens)
+	}
+	s.cr.Report(ctx, costreporter.ReportInput{
+		Provider:     provider,
+		Model:        s.modelForProvider(provider),
+		InputTokens:  inTok,
+		OutputTokens: outTok,
+		Status:       status,
+		ErrorType:    errType,
+		LatencyMs:    latencyMs,
+	})
+}
+
+func (s *AIService) modelForProvider(provider string) string {
+	switch provider {
+	case "anthropic":
+		return s.config.AI.Anthropic.Model
+	case "gemini":
+		return s.config.AI.Gemini.Model
+	default:
+		return s.config.AI.OpenAI.Model
+	}
 }
 
 func (s *AIService) callOpenAI(ctx context.Context, messages []map[string]interface{}, temperature float32) (string, error) {
@@ -1174,6 +1247,112 @@ func (s *AIService) callAnthropic(ctx context.Context, messages []map[string]int
 	return result.Content[0].Text, nil
 }
 
+// callAnthropicWithUsage mirrors callAnthropic but parses Anthropic's
+// top-level `usage` block (input_tokens / output_tokens) — the same source
+// of truth the Anthropic console bills against. Without this, Anthropic-
+// branch events in callAIWithUsage land with 0 tokens / 0 cost, which
+// silently undercounts every dashboard view.
+//
+// Reference response shape (Anthropic Messages API):
+//
+//	{
+//	  "id": "msg_...",
+//	  "content": [{"type": "text", "text": "..."}],
+//	  "usage": { "input_tokens": 123, "output_tokens": 456 }
+//	}
+//
+// Total tokens are derived locally (Anthropic doesn't return a total).
+func (s *AIService) callAnthropicWithUsage(ctx context.Context, messages []map[string]interface{}, temperature float32) (string, *models.TokenUsage, error) {
+	if s.config.AI.Anthropic.APIKey == "" {
+		return "", nil, fmt.Errorf("Anthropic API key not configured")
+	}
+
+	model := s.config.AI.Anthropic.Model
+	if model == "" {
+		model = "claude-3-5-sonnet-20241022"
+	}
+
+	var system string
+	var anthropicMessages []map[string]interface{}
+	for _, msg := range messages {
+		role, _ := msg["role"].(string)
+		content := msg["content"]
+		if role == "system" {
+			if s, ok := content.(string); ok {
+				system = s
+			}
+			continue
+		}
+		anthropicMessages = append(anthropicMessages, map[string]interface{}{
+			"role":    role,
+			"content": content,
+		})
+	}
+
+	payload := map[string]interface{}{
+		"model":       model,
+		"max_tokens":  4096,
+		"messages":    anthropicMessages,
+		"temperature": temperature,
+	}
+	if system != "" {
+		payload["system"] = system
+	}
+
+	jsonData, err := json.Marshal(payload)
+	if err != nil {
+		return "", nil, err
+	}
+
+	reqCtx, reqCancel := context.WithTimeout(ctx, 60*time.Second)
+	defer reqCancel()
+	req, err := http.NewRequestWithContext(reqCtx, "POST", "https://api.anthropic.com/v1/messages", bytes.NewBuffer(jsonData))
+	if err != nil {
+		return "", nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("x-api-key", s.config.AI.Anthropic.APIKey)
+	req.Header.Set("anthropic-version", "2023-06-01")
+
+	resp, err := s.httpClient.Do(req)
+	if err != nil {
+		return "", nil, err
+	}
+	defer resp.Body.Close() //nolint:errcheck
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return "", nil, err
+	}
+
+	if resp.StatusCode != http.StatusOK {
+		return "", nil, fmt.Errorf("Anthropic API error: %s", string(body))
+	}
+
+	var result struct {
+		Content []struct {
+			Text string `json:"text"`
+		} `json:"content"`
+		Usage struct {
+			InputTokens  int `json:"input_tokens"`
+			OutputTokens int `json:"output_tokens"`
+		} `json:"usage"`
+	}
+	if err := json.Unmarshal(body, &result); err != nil {
+		return "", nil, err
+	}
+	if len(result.Content) == 0 {
+		return "", nil, fmt.Errorf("no response from Anthropic")
+	}
+
+	usage := &models.TokenUsage{
+		PromptTokens:     result.Usage.InputTokens,
+		CompletionTokens: result.Usage.OutputTokens,
+		TotalTokens:      result.Usage.InputTokens + result.Usage.OutputTokens,
+	}
+	return result.Content[0].Text, usage, nil
+}
+
 func parseTestStepsFromJSON(response string) ([]models.TestStep, error) {
 	jsonStr := extractJSONArray(response)
 
@@ -1216,7 +1395,8 @@ func parseTestStepsFromJSON(response string) ([]models.TestStep, error) {
 
 // SelfHealStep analyzes the current page state and suggests an alternative action when a step fails
 func (s *AIService) SelfHealStep(ctx context.Context, failedStep *models.TestStep, errorMsg string, pageHTML string, screenshot []byte) ([]models.TestStep, error) {
-	prompt := fmt.Sprintf(`A test step failed. 
+	ctx = withSubmodule(ctx, subSelfHealing)
+	prompt := fmt.Sprintf(`A test step failed.
 
 FAILED STEP:
 - Type: %s
@@ -1305,6 +1485,7 @@ Return JSON with:
 
 // DecideNextActionWithCometTree uses the Comet architecture for smarter element selection
 func (s *AIService) DecideNextActionWithCometTree(ctx context.Context, goal string, screenshot []byte, executedSteps []models.TestStep, cometTreeJSON string, openTabsJSON string, currentURL ...string) ([]models.TestStep, bool, *models.TokenUsage, error) {
+	ctx = withSubmodule(ctx, subAutonomousTesting)
 	// Extract current URL (optional variadic param for backward compatibility)
 	pageURL := ""
 	if len(currentURL) > 0 {
@@ -2337,6 +2518,7 @@ NEVER: Use XPath as primary strategy (use as last selectorCandidates fallback on
 
 // VerifyStepCompletion verifies if the last action was successful using before/after visual comparison
 func (s *AIService) VerifyStepCompletion(ctx context.Context, stepDescription string, action string, beforeURL string, afterURL string, beforeScreenshot []byte, afterScreenshot []byte) (bool, string, error) {
+	ctx = withSubmodule(ctx, subSelfHealing)
 	if len(afterScreenshot) == 0 {
 		return false, "could not capture screenshot for verification (visual validation is strictly required)", nil
 	}
@@ -2727,6 +2909,7 @@ func (s *AIService) GenerateCoordinates(ctx context.Context,
 	description string,
 	screenshot []byte) ([]int, error) {
 
+	ctx = withSubmodule(ctx, subAutonomousTesting)
 	prompt := fmt.Sprintf(`
 Look at this screenshot carefully.
 
