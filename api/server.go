@@ -406,9 +406,36 @@ func (s *Server) setupRoutes() {
 		Method:      "GET",
 		Path:        "/api/v1/projects/{projectId}/workspace",
 		Summary:     "Get Workspace",
-		Description: "Get workspace metadata for a project",
+		Description: "Get workspace metadata, current generator identity, staleness, and capability flags driving the Repo View UI",
 		Tags:        []string{"Workspace"},
 	}, s.GetWorkspace)
+
+	huma.Register(s.api, huma.Operation{
+		OperationID: "generate-workspace",
+		Method:      "POST",
+		Path:        "/api/v1/projects/{projectId}/workspace/generate",
+		Summary:     "Generate Workspace",
+		Description: "Render a Playwright TypeScript workspace from the project's native test cases. Refuses on imported/detached workspaces.",
+		Tags:        []string{"Workspace"},
+	}, s.GenerateWorkspace)
+
+	huma.Register(s.api, huma.Operation{
+		OperationID: "regenerate-workspace",
+		Method:      "POST",
+		Path:        "/api/v1/projects/{projectId}/workspace/regenerate",
+		Summary:     "Regenerate Workspace",
+		Description: "Re-render the generated workspace. Requires origin=generated; pass force=true to overwrite dirty state.",
+		Tags:        []string{"Workspace"},
+	}, s.RegenerateWorkspace)
+
+	huma.Register(s.api, huma.Operation{
+		OperationID: "detach-workspace",
+		Method:      "POST",
+		Path:        "/api/v1/projects/{projectId}/workspace/detach",
+		Summary:     "Detach Workspace",
+		Description: "Convert a generated workspace into a user-owned (detached) workspace. Idempotent. Rejects imported workspaces.",
+		Tags:        []string{"Workspace"},
+	}, s.DetachWorkspace)
 
 	huma.Register(s.api, huma.Operation{
 		OperationID: "get-workspace-tree",
@@ -1037,4 +1064,16 @@ func (s *Server) setupRoutes() {
 		Description: "Get aggregated agent suggestion statistics for a project",
 		Tags:        []string{"Agent"},
 	}, s.GetAgentStats)
+
+	// === Cost proxy (Phase 4, plan §17.2) ===
+	// Forwards to cost-api with S2S auth. assure-enterprise-mfe's
+	// CostDashboardTab calls this; cost-api never sees a user JWT.
+	huma.Register(s.api, huma.Operation{
+		OperationID: "get-run-cost",
+		Method:      "GET",
+		Path:        "/api/v1/cost/runs/{run_id}",
+		Summary:     "AI cost for a test run",
+		Description: "Proxies to cost-api. Disabled with 503 when COST_API_S2S_TOKEN is unset.",
+		Tags:        []string{"Cost"},
+	}, s.GetRunCost)
 }
