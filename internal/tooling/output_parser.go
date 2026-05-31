@@ -63,6 +63,98 @@ func ParsePlaywrightReport(reportPath string) ([]map[string]interface{}, error) 
 	return steps, nil
 }
 
+// ─── Assure per-action step report ──────────────────────────────────────────
+//
+// Written by the bundled assure-steps-reporter.cjs in generated workspaces. It
+// captures the test.step() wrappers the generator emits around each native
+// action, giving per-action status instead of one row per spec.
+
+type assureStepsReport struct {
+	Tests []assureStepsTest `json:"tests"`
+}
+
+type assureStepsTest struct {
+	Title  string            `json:"title"`
+	File   string            `json:"file"`
+	Status string            `json:"status"` // playwright result status: passed|failed|timedOut|skipped|interrupted
+	Error  string            `json:"error"`
+	Steps  []assureStepEntry `json:"steps"`
+}
+
+type assureStepEntry struct {
+	Title    string `json:"title"`
+	Status   string `json:"status"` // passed | failed
+	Duration int    `json:"duration"`
+	Error    string `json:"error"`
+}
+
+// ParsePlaywrightStepsReport reads the assure step reporter's output and returns
+// one UI step per native action (flat), in the same map shape as
+// ParsePlaywrightReport. When a test failed but no individual step captured the
+// failure (e.g. a hung action whose step never ended), a synthetic failed row is
+// appended so the failure stays visible.
+func ParsePlaywrightStepsReport(reportPath string) ([]map[string]interface{}, error) {
+	data, err := os.ReadFile(reportPath)
+	if err != nil {
+		return nil, err
+	}
+	var rep assureStepsReport
+	if err := json.Unmarshal(data, &rep); err != nil {
+		return nil, err
+	}
+
+	var steps []map[string]interface{}
+	n := 0
+	for _, t := range rep.Tests {
+		anyFailed := false
+		for _, s := range t.Steps {
+			n++
+			status := s.Status
+			if status == "" {
+				status = "passed"
+			}
+			if status == "failed" {
+				anyFailed = true
+			}
+			desc := s.Title
+			if t.Title != "" {
+				desc = t.Title + " › " + s.Title
+			}
+			step := map[string]interface{}{
+				"step_number": n,
+				"type":        "step",
+				"action":      "step",
+				"description": desc,
+				"status":      status,
+				"metadata":    map[string]interface{}{"source_file": t.File},
+			}
+			if s.Error != "" {
+				step["error"] = s.Error
+			}
+			steps = append(steps, step)
+		}
+
+		testFailed := t.Status == "failed" || t.Status == "timedOut" || t.Status == "interrupted"
+		if testFailed && !anyFailed {
+			n++
+			msg := t.Error
+			if msg == "" {
+				msg = "Test " + t.Status
+			}
+			steps = append(steps, map[string]interface{}{
+				"step_number": n,
+				"type":        "step",
+				"action":      "step",
+				"description": t.Title + " › (test " + t.Status + ")",
+				"status":      "failed",
+				"metadata":    map[string]interface{}{"source_file": t.File},
+				"error":       msg,
+			})
+		}
+	}
+	return steps, nil
+}
+
 func walkPWSuites(suites []pwSuite, parentTitle string, steps *[]map[string]interface{}, stepNum *int) {
 	for _, suite := range suites {
 		// Build display title for this suite level.

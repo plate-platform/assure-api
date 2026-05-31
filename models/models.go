@@ -19,23 +19,50 @@ type TestProject struct {
 	FailedRuns    int        `json:"failed_runs"`
 }
 
-// Workspace tracks a persisted clone of a GitHub repo for a test project.
+// Workspace tracks a per-project on-disk workspace. Two flavors:
+//   - origin=imported: cloned from a GitHub repo (existing behavior).
+//   - origin=generated: rendered from native test cases by the generator.
+//   - origin=detached: user-owned after explicit detach from a generated workspace.
+//
 // WorkDir is resolved at runtime from config.Server.WorkspaceRoot; it is not
 // stored in the database because it is environment-specific.
 type Workspace struct {
-	ID           string     `json:"id,omitempty"`
-	ProjectID    string     `json:"project_id"`
-	RepoURL      string     `json:"repo_url"`
-	Branch       string     `json:"branch,omitempty"`
-	CommitSHA    string     `json:"commit_sha,omitempty"`
-	WorkDir      string     `json:"work_dir,omitempty"` // runtime-only, not persisted
-	Status       string     `json:"status"`             // ready | stale | error
-	LastSyncedAt *time.Time `json:"last_synced_at,omitempty"`
-	LastOpenedAt *time.Time `json:"last_opened_at,omitempty"`
-	DirtyState   bool       `json:"dirty_state"`
-	CreatedAt    *time.Time `json:"created_at,omitempty"`
-	UpdatedAt    *time.Time `json:"updated_at,omitempty"`
+	ID                string                 `json:"id,omitempty"`
+	ProjectID         string                 `json:"project_id"`
+	RepoURL           string                 `json:"repo_url"`
+	Branch            string                 `json:"branch,omitempty"`
+	CommitSHA         string                 `json:"commit_sha,omitempty"`
+	WorkDir           string                 `json:"work_dir,omitempty"` // runtime-only, not persisted
+	Status            string                 `json:"status"`             // ready | stale | error | generating
+	LastSyncedAt      *time.Time             `json:"last_synced_at,omitempty"`
+	LastOpenedAt      *time.Time             `json:"last_opened_at,omitempty"`
+	DirtyState        bool                   `json:"dirty_state"`
+	Origin            string                 `json:"origin"` // imported | generated | detached
+	Framework         string                 `json:"framework,omitempty"`
+	Language          string                 `json:"language,omitempty"`
+	GeneratorID       string                 `json:"generator_id,omitempty"`
+	LastGeneratedAt   *time.Time             `json:"last_generated_at,omitempty"`
+	GeneratorConfig   map[string]interface{} `json:"generator_config,omitempty"`
+	WorkspaceChecksum string                 `json:"workspace_checksum,omitempty"`
+	LastError         string                 `json:"last_error,omitempty"`
+	CreatedAt         *time.Time             `json:"created_at,omitempty"`
+	UpdatedAt         *time.Time             `json:"updated_at,omitempty"`
 }
+
+// Workspace origin values.
+const (
+	WorkspaceOriginImported  = "imported"
+	WorkspaceOriginGenerated = "generated"
+	WorkspaceOriginDetached  = "detached"
+)
+
+// Workspace status values.
+const (
+	WorkspaceStatusReady      = "ready"
+	WorkspaceStatusStale      = "stale"
+	WorkspaceStatusError      = "error"
+	WorkspaceStatusGenerating = "generating"
+)
 
 // TestSuite represents a collection of test cases within a project
 type TestSuite struct {
@@ -104,7 +131,9 @@ type TestStep struct {
 	Target               string                 `json:"target,omitempty"`                // Semantic target description
 	Selector             string                 `json:"selector,omitempty"`              // CSS/XPath selector
 	SelectorType         string                 `json:"selector_type,omitempty"`         // css, xpath, text, role
-	Value                string                 `json:"value,omitempty"`                 // Input value or expected value
+	Value                string                 `json:"value,omitempty"`                 // Input value or expected value (when ValueSource is "" or "literal")
+	ValueSource          string                 `json:"value_source,omitempty"`          // "" | "literal" | "env" — how to resolve the input value at run time
+	ValueKey             string                 `json:"value_key,omitempty"`             // key to look up when ValueSource == "env"
 	URL                  string                 `json:"url,omitempty"`                   // For navigate steps
 	Timeout              int                    `json:"timeout,omitempty"`               // Timeout in ms
 	Optional             bool                   `json:"optional,omitempty"`              // If true, step failure won't fail test

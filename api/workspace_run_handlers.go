@@ -91,6 +91,16 @@ func (s *Server) StartWorkspaceRun(ctx context.Context, input *StartWorkspaceRun
 		return nil, fmt.Errorf("workspace is stale — re-import the project to refresh")
 	}
 
+	// Run guard: in-progress generation must finish before running, and a
+	// failed-generation row blocks runs against the generated workspace
+	// (detached workspaces are user-owned and runnable regardless).
+	if ws.Status == models.WorkspaceStatusGenerating {
+		return nil, huma.Error409Conflict("Workspace generation is in progress.")
+	}
+	if ws.Status == models.WorkspaceStatusError && ws.Origin == models.WorkspaceOriginGenerated {
+		return nil, huma.Error409Conflict("Workspace generation failed; regenerate before running.")
+	}
+
 	buildTool, executable := services.DetectBuildTool(workDir)
 	if buildTool == "unknown" {
 		return nil, huma.Error422UnprocessableEntity("could not detect build tool in workspace (no pom.xml, build.gradle, or requirements.txt found)")
@@ -113,6 +123,12 @@ func (s *Server) StartWorkspaceRun(ctx context.Context, input *StartWorkspaceRun
 		mode = "headless"
 	}
 	baseEnv := []string{"ASSURE_BROWSER_MODE=" + mode}
+
+	// Generated specs use relative URLs (page.goto('/login')); pass the
+	// project's Base URL so they resolve at run time without per-test config.
+	if project, _ := s.services.DB.GetTestProject(input.ProjectID); project != nil && project.BaseURL != "" {
+		baseEnv = append(baseEnv, "ASSURE_BASE_URL="+project.BaseURL)
+	}
 
 	dm, _ := tooling.LoadDetectionManifest(workDir) // nil → Resolve() detects synchronously inline
 
@@ -452,6 +468,14 @@ func (s *Server) StreamWorkspaceRun(c *gin.Context) {
 				// Do NOT remove from registry here — the cleanup goroutine handles that.
 				return
 			}
+			// The bundled step reporter prints per-action markers to stdout. Turn
+			// them into structured step_complete events the UI renders live
+			// (liveRunSteps), and keep them out of the raw terminal stream.
+			if rest, ok := strings.CutPrefix(strings.TrimSpace(line), "##ASSURE_STEP##"); ok {
+				fmt.Fprintf(c.Writer, "event: step_complete\ndata: {\"step\": %s}\n\n", rest)
+				flusher.Flush()
+				continue
+			}
 			lineData, _ := json.Marshal(line)
 			fmt.Fprintf(c.Writer, "data: %s\n\n", lineData)
 			flusher.Flush()
@@ -498,11 +522,19 @@ func (s *Server) sendDoneEvent(w http.ResponseWriter, flusher http.Flusher, hand
 func parseRunSteps(plan *tooling.RunPlan, workDir string, outputLines []string) []map[string]interface{} {
 	buildTool := plan.BuildTool
 
-	// Playwright: try JSON report first, fall back to text parsing.
+	// Playwright: prefer the per-action step report (generated workspaces bundle
+	// the assure step reporter), then the spec-level JSON report, then raw text.
 	if buildTool == "playwright" || (plan.NodeRunConfig != nil) {
 		reportPath := ""
+		stepsReportPath := ""
 		if plan.NodeRunConfig != nil {
 			reportPath = plan.NodeRunConfig.ReportPath
+			stepsReportPath = plan.NodeRunConfig.StepsReportPath
+		}
+		if stepsReportPath != "" {
+			if steps, err := tooling.ParsePlaywrightStepsReport(stepsReportPath); err == nil && len(steps) > 0 {
+				return steps
+			}
 		}
 		if reportPath != "" {
 			if steps, err := tooling.ParsePlaywrightReport(reportPath); err == nil && len(steps) > 0 {

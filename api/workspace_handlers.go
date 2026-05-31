@@ -12,6 +12,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/danielgtaylor/huma/v2"
+
 	"github.com/plate-platform/assure-api/models"
 )
 
@@ -272,6 +274,12 @@ func (s *Server) WriteWorkspaceFile(ctx context.Context, input *WriteWorkspaceFi
 		return nil, fmt.Errorf("workspace is stale — re-import the project before editing")
 	}
 
+	// Generated workspaces are read-only until the user explicitly detaches.
+	// Server-side guard so direct API calls can't bypass the UI banner.
+	if ws.Origin == models.WorkspaceOriginGenerated {
+		return nil, huma.Error409Conflict("Workspace is generated; detach before editing generated files.")
+	}
+
 	absPath, err := safeJoin(workDir, input.Body.Path)
 	if err != nil {
 		return nil, fmt.Errorf("invalid path: %w", err)
@@ -306,24 +314,8 @@ func (s *Server) WriteWorkspaceFile(ctx context.Context, input *WriteWorkspaceFi
 	return out, nil
 }
 
-// ── Get Workspace Metadata ────────────────────────────────────────────────────
-
-type GetWorkspaceInput struct {
-	ProjectID string `path:"projectId"`
-}
-
-type GetWorkspaceOutput struct {
-	Body *models.Workspace
-}
-
-func (s *Server) GetWorkspace(ctx context.Context, input *GetWorkspaceInput) (*GetWorkspaceOutput, error) {
-	ws, workDir, err := s.resolveWorkspace(input.ProjectID)
-	if err != nil {
-		return nil, err
-	}
-	ws.WorkDir = workDir
-	return &GetWorkspaceOutput{Body: ws}, nil
-}
+// GetWorkspace lives in workspace_generate_handlers.go alongside the
+// generate/regenerate/detach handlers — they share the rich response shape.
 
 // ── Internal helpers ──────────────────────────────────────────────────────────
 

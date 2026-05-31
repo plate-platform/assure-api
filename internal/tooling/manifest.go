@@ -89,6 +89,9 @@ type NodeRunConfig struct {
 	InstallArgs []string // e.g. ["/usr/local/bin/npm", "ci", "--prefer-offline"]
 	TestArgs    []string // e.g. ["/usr/local/bin/npm", "exec", "--", "playwright", "test", "file.spec.ts"]
 	ReportPath  string   // absolute path for Playwright JSON report output (empty = not enabled)
+	// StepsReportPath is where the bundled assure step reporter writes per-action
+	// results (empty = the workspace has no step reporter, e.g. imported repos).
+	StepsReportPath string
 }
 
 const detectionManifestRelPath = "assure/detection_manifest.json"

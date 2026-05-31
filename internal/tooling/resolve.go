@@ -285,13 +285,27 @@ func resolvePlaywright(
 	if testMethod != "" {
 		testArgs = append(testArgs, "--grep", testMethod)
 	}
-	testArgs = append(testArgs, "--reporter=list,json")
+	// If the workspace bundles the assure step reporter (generated workspaces
+	// do; imported repos don't), add it so we get per-action step results.
+	// Referencing a missing reporter module would make Playwright error, so it's
+	// strictly conditional on the file existing.
+	reporterArg := "--reporter=list,json"
+	stepsReportPath := ""
+	stepsReporterFile := filepath.Join(workDir, "assure-steps-reporter.cjs")
+	if _, statErr := os.Stat(stepsReporterFile); statErr == nil {
+		reporterArg += "," + stepsReporterFile
+		stepsReportPath = filepath.Join(workDir, "assure", "pw-steps.json")
+	}
+	testArgs = append(testArgs, reporterArg)
 
 	// JSON report output path — written by the json reporter when PLAYWRIGHT_JSON_OUTPUT_NAME is set.
 	reportPath := filepath.Join(workDir, "assure", "pw-results.json")
 
 	env := BuildEnv(baseEnv, resolution)
 	env = append(env, "PLAYWRIGHT_JSON_OUTPUT_NAME="+reportPath)
+	if stepsReportPath != "" {
+		env = append(env, "ASSURE_STEPS_OUTPUT="+stepsReportPath)
+	}
 
 	if policy.RunnerMode() == "container" {
 		resolution.RunnerMode = "container"
@@ -312,8 +326,9 @@ func resolvePlaywright(
 					}
 					return []string{"npm", "ci", "--prefer-offline"}
 				}(),
-				TestArgs:   testArgs,
-				ReportPath: reportPath,
+				TestArgs:        testArgs,
+				ReportPath:      reportPath,
+				StepsReportPath: stepsReportPath,
 			},
 		}, nil
 	}
@@ -358,8 +373,9 @@ func resolvePlaywright(
 				}
 				return []string{npmPath, "ci", "--prefer-offline"}
 			}(),
-			TestArgs:   hostTestArgs,
-			ReportPath: reportPath,
+			TestArgs:        hostTestArgs,
+			ReportPath:      reportPath,
+			StepsReportPath: stepsReportPath,
 		},
 	}, nil
 }

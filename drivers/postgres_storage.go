@@ -163,7 +163,7 @@ const ragCols = `id, project_id, type, name, url, file_path, content, status, er
 
 const suggestionCols = `id, project_id, test_case_id, run_id, step_index, trigger, agent_type, confidence, status, payload, accepted_by, created_at, resolved_at`
 
-const workspaceCols = `id, project_id, repo_url, branch, commit_sha, status, dirty_state, last_synced_at, last_opened_at, created_at, updated_at`
+const workspaceCols = `id, project_id, repo_url, branch, commit_sha, status, dirty_state, last_synced_at, last_opened_at, origin, framework, language, generator_id, last_generated_at, generator_config, workspace_checksum, last_error, created_at, updated_at`
 
 const environmentCols = `id, project_id, name, is_default, created_at, updated_at`
 
@@ -328,12 +328,20 @@ func scanSuggestion(sc scanner) (*models.AgentSuggestion, error) {
 }
 
 func scanWorkspace(sc scanner) (*models.Workspace, error) {
-	var w models.Workspace
+	var (
+		w               models.Workspace
+		generatorConfig []byte
+	)
 	err := sc.Scan(&w.ID, &w.ProjectID, &w.RepoURL, &w.Branch, &w.CommitSHA,
 		&w.Status, &w.DirtyState, &w.LastSyncedAt, &w.LastOpenedAt,
+		&w.Origin, &w.Framework, &w.Language, &w.GeneratorID,
+		&w.LastGeneratedAt, &generatorConfig, &w.WorkspaceChecksum, &w.LastError,
 		&w.CreatedAt, &w.UpdatedAt)
 	if err != nil {
 		return nil, err
+	}
+	if err := scanJSON(generatorConfig, &w.GeneratorConfig); err != nil {
+		return nil, fmt.Errorf("postgres: scan workspace generator_config: %w", err)
 	}
 	return &w, nil
 }
@@ -1190,12 +1198,16 @@ func (s *PostgresStorage) ResolveAgentSuggestion(id string, status models.AgentS
 func (s *PostgresStorage) UpsertWorkspace(w *models.Workspace) error {
 	status := w.Status
 	if status == "" {
-		status = "ready"
+		status = models.WorkspaceStatusReady
+	}
+	origin := w.Origin
+	if origin == "" {
+		origin = models.WorkspaceOriginImported
 	}
 	row := s.db.QueryRow(
 		`INSERT INTO workspaces
-		   (project_id, repo_url, branch, commit_sha, status, dirty_state, last_synced_at)
-		 VALUES ($1,$2,$3,$4,$5,$6, now())
+		   (project_id, repo_url, branch, commit_sha, status, dirty_state, last_synced_at, origin)
+		 VALUES ($1,$2,$3,$4,$5,$6, now(), $7)
 		 ON CONFLICT (project_id) DO UPDATE SET
 		   repo_url = EXCLUDED.repo_url,
 		   branch = EXCLUDED.branch,
@@ -1203,9 +1215,10 @@ func (s *PostgresStorage) UpsertWorkspace(w *models.Workspace) error {
 		   status = EXCLUDED.status,
 		   dirty_state = EXCLUDED.dirty_state,
 		   last_synced_at = now(),
+		   origin = EXCLUDED.origin,
 		   updated_at = now()
 		 RETURNING `+workspaceCols,
-		w.ProjectID, w.RepoURL, w.Branch, w.CommitSHA, status, w.DirtyState)
+		w.ProjectID, w.RepoURL, w.Branch, w.CommitSHA, status, w.DirtyState, origin)
 	created, err := scanWorkspace(row)
 	if err != nil {
 		return fmt.Errorf("postgres: upsert workspace: %w", err)
@@ -1255,6 +1268,210 @@ func (s *PostgresStorage) SetWorkspaceDirty(projectID string, dirty bool) error 
 		return fmt.Errorf("postgres: set workspace dirty: %w", err)
 	}
 	return nil
+}
+
+// ─── Workspace generation flow (native projects) ─────────────────
+
+// ClaimWorkspaceForGeneration runs a WHERE-guarded UPSERT to atomically
+// transition the row to status='generating'. See drivers/storage.go for the
+// state machine. Concurrent claims for the same project resolve to one
+// success and one refusal because workspaces.project_id is UNIQUE.
+func (s *PostgresStorage) ClaimWorkspaceForGeneration(projectID string, force bool) (*models.Workspace, error) {
+	row := s.db.QueryRow(
+		`INSERT INTO workspaces (project_id, status, origin)
+		 VALUES ($1, 'generating', 'generated')
+		 ON CONFLICT (project_id) DO UPDATE SET
+		   status = 'generating',
+		   last_error = '',
+		   updated_at = now()
+		   WHERE workspaces.origin = 'generated'
+		     AND workspaces.status IN ('ready', 'stale', 'error')
+		     AND (workspaces.dirty_state = false OR $2::bool = true)
+		 RETURNING `+workspaceCols,
+		projectID, force)
+	claimed, err := scanWorkspace(row)
+	if err == nil {
+		return claimed, nil
+	}
+	if err != sql.ErrNoRows {
+		return nil, fmt.Errorf("postgres: claim workspace: %w", err)
+	}
+	// Conflict-WHERE refused the update. Read the existing row so the caller
+	// can produce a precise refusal message.
+	current, getErr := s.GetWorkspaceByProjectID(projectID)
+	if getErr != nil {
+		return nil, fmt.Errorf("postgres: claim refusal lookup: %w", getErr)
+	}
+	if current == nil {
+		// Vanishingly unlikely (another transaction inserted then deleted)
+		// but treat as unknown refusal so the caller still gets a 4xx.
+		return nil, &ErrWorkspaceClaimRefused{
+			Reason:  ClaimRefusalUnknown,
+			Message: "workspace claim refused: row not found",
+		}
+	}
+	refusal := mapClaimRefusal(current, force)
+	return nil, refusal
+}
+
+func mapClaimRefusal(current *models.Workspace, force bool) *ErrWorkspaceClaimRefused {
+	switch current.Status {
+	case models.WorkspaceStatusGenerating:
+		return &ErrWorkspaceClaimRefused{
+			Reason:  ClaimRefusalAlreadyGenerating,
+			Message: "Generation already in progress.",
+			Current: current,
+		}
+	}
+	switch current.Origin {
+	case models.WorkspaceOriginImported:
+		return &ErrWorkspaceClaimRefused{
+			Reason:  ClaimRefusalImported,
+			Message: "This project has an imported workspace; cannot generate.",
+			Current: current,
+		}
+	case models.WorkspaceOriginDetached:
+		return &ErrWorkspaceClaimRefused{
+			Reason:  ClaimRefusalDetached,
+			Message: "Workspace is detached; reattach is not supported in MVP.",
+			Current: current,
+		}
+	}
+	if current.Origin == models.WorkspaceOriginGenerated && current.DirtyState && !force {
+		return &ErrWorkspaceClaimRefused{
+			Reason:  ClaimRefusalDirty,
+			Message: "Workspace has unsaved edits; pass force=true or detach instead.",
+			Current: current,
+		}
+	}
+	return &ErrWorkspaceClaimRefused{
+		Reason:  ClaimRefusalUnknown,
+		Message: "Workspace claim refused.",
+		Current: current,
+	}
+}
+
+// FinalizeGeneratedWorkspace records the successful end of a generation run.
+// Called from the generator after disk work + atomic rename succeed.
+func (s *PostgresStorage) FinalizeGeneratedWorkspace(projectID string, p FinalizeWorkspaceParams) (*models.Workspace, error) {
+	origin := p.Origin
+	if origin == "" {
+		origin = models.WorkspaceOriginGenerated
+	}
+	row := s.db.QueryRow(
+		`UPDATE workspaces SET
+		   origin = $2,
+		   framework = $3,
+		   language = $4,
+		   generator_id = $5,
+		   generator_config = $6,
+		   workspace_checksum = $7,
+		   last_generated_at = $8,
+		   status = 'ready',
+		   last_error = '',
+		   dirty_state = false,
+		   updated_at = now()
+		 WHERE project_id = $1
+		 RETURNING `+workspaceCols,
+		projectID, origin, p.Framework, p.Language, p.GeneratorID,
+		jsonbObject(p.GeneratorConfig), p.WorkspaceChecksum, p.LastGeneratedAt)
+	updated, err := scanWorkspace(row)
+	if err == sql.ErrNoRows {
+		return nil, ErrWorkspaceNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("postgres: finalize workspace: %w", err)
+	}
+	return updated, nil
+}
+
+// MarkWorkspaceGenerationFailed records a post-claim failure on the row.
+// Pre-claim validation failures should return 400 instead and never call this.
+func (s *PostgresStorage) MarkWorkspaceGenerationFailed(projectID, errMsg string) error {
+	_, err := s.db.Exec(
+		`UPDATE workspaces SET status = 'error', last_error = $2, updated_at = now()
+		 WHERE project_id = $1`,
+		projectID, errMsg)
+	if err != nil {
+		return fmt.Errorf("postgres: mark workspace generation failed: %w", err)
+	}
+	return nil
+}
+
+// DetachWorkspace flips a generated workspace to detached. Idempotent:
+// already-detached rows return unchanged; imported rows return
+// ErrWorkspaceCannotDetach; missing rows return ErrWorkspaceNotFound.
+func (s *PostgresStorage) DetachWorkspace(projectID string) (*models.Workspace, error) {
+	current, err := s.GetWorkspaceByProjectID(projectID)
+	if err != nil {
+		return nil, fmt.Errorf("postgres: detach lookup: %w", err)
+	}
+	if current == nil {
+		return nil, ErrWorkspaceNotFound
+	}
+	switch current.Origin {
+	case models.WorkspaceOriginImported:
+		return nil, ErrWorkspaceCannotDetach
+	case models.WorkspaceOriginDetached:
+		// Idempotent no-op.
+		return current, nil
+	}
+	row := s.db.QueryRow(
+		`UPDATE workspaces SET
+		   origin = 'detached',
+		   dirty_state = true,
+		   status = 'ready',
+		   last_error = '',
+		   updated_at = now()
+		 WHERE project_id = $1
+		 RETURNING `+workspaceCols,
+		projectID)
+	updated, err := scanWorkspace(row)
+	if err == sql.ErrNoRows {
+		return nil, ErrWorkspaceNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("postgres: detach workspace: %w", err)
+	}
+	return updated, nil
+}
+
+// UpdateTestCaseSource stamps the generated workspace's spec file location on
+// a test case so future round-trip (post-MVP) and "jump to native step" UX
+// have a stable pointer.
+func (s *PostgresStorage) UpdateTestCaseSource(testCaseID, sourceFile string, sourceLine int) error {
+	_, err := s.db.Exec(
+		`UPDATE test_cases SET source_file = $2, source_line = $3, updated_at = now()
+		 WHERE id = $1`,
+		testCaseID, sourceFile, sourceLine)
+	if err != nil {
+		return fmt.Errorf("postgres: update test case source: %w", err)
+	}
+	return nil
+}
+
+// GetProjectNativeUpdatedAt returns the latest updated_at across the project
+// row, its suites, and its test cases. Drives the staleness check in
+// GET /workspace.
+func (s *PostgresStorage) GetProjectNativeUpdatedAt(projectID string) (time.Time, error) {
+	var ts sql.NullTime
+	err := s.db.QueryRow(
+		`SELECT GREATEST(
+		    (SELECT updated_at FROM test_projects WHERE id = $1),
+		    (SELECT COALESCE(MAX(updated_at), 'epoch'::timestamptz) FROM test_suites WHERE project_id = $1),
+		    (SELECT COALESCE(MAX(tc.updated_at), 'epoch'::timestamptz)
+		       FROM test_cases tc
+		       JOIN test_suites ts ON tc.suite_id = ts.id
+		      WHERE ts.project_id = $1)
+		 )`,
+		projectID).Scan(&ts)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("postgres: project native updated_at: %w", err)
+	}
+	if !ts.Valid {
+		return time.Time{}, nil
+	}
+	return ts.Time, nil
 }
 
 // ─── Environments ────────────────────────────────────────────────

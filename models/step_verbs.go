@@ -29,9 +29,11 @@ func NormalizeStepVerb(step *TestStep) string {
 		}
 	}
 	switch strings.ToLower(verb) {
-	case "navigateto", "goto":
+	case "navigateto", "goto", "navigatetourl", "navigate_to", "navigate_to_url",
+		"openurl", "open_url", "visit":
 		return "navigate"
-	case "inputtext", "input_text", "setvalue", "set_value", "sendkeys", "send_keys":
+	case "inputtext", "input_text", "setvalue", "set_value", "sendkeys", "send_keys",
+		"set", "type", "typetext", "type_text", "enter", "entertext", "fillin", "fill_in":
 		return "fill"
 	case "doubleclick":
 		return "double_click"
@@ -41,6 +43,8 @@ func NormalizeStepVerb(step *TestStep) string {
 		return "press_key"
 	case "selectoption", "select_option":
 		return "select"
+	case "gettext", "get_text", "storetext", "store_text", "readtext", "read_text":
+		return "get_text"
 	case "waitfornavigation", "waitforloadstate", "waitfortimeout",
 		"waitforselector", "waitforelement", "waitfor", "wait_for":
 		return "wait"
@@ -48,15 +52,96 @@ func NormalizeStepVerb(step *TestStep) string {
 		"assert_text_present", "verifytext":
 		return "assert_text"
 	case "assertvisible", "verifyelementvisible", "verifyvisible",
-		"assert_element_visible":
+		"assert_element_visible", "verifyelementpresent", "assertelementpresent",
+		"assertpresent", "verifypresent", "assertexists", "verifyexists":
 		return "assert_visible"
 	case "assertnotvisible", "verifynotvisible", "asserthidden",
-		"assert_element_hidden":
+		"assert_element_hidden", "verifyelementnotpresent", "assertelementnotpresent",
+		"assertnotpresent", "verifynotpresent", "assertnotexists", "verifynotexists":
 		return "assert_hidden"
 	case "asserturl", "verifyurl":
 		return "assert_url_contains"
 	case "asserttitle", "verifytitle":
 		return "assert_title"
+	case "checkbox", "tickbox", "tick", "togglecheckbox":
+		return "check"
+	case "contains_text", "containstext", "asserttextcontains", "assert_text_contains":
+		return "assert_contains"
+	case "waitvisible", "wait_visible", "waitforvisible", "waituntilvisible",
+		"waitforelementvisible", "wait_for_element_visible", "waitforelementpresent":
+		return "wait_for_visible"
 	}
 	return verb
+}
+
+// Canonical step verbs recognized by both the runner and the workspace
+// generator. Use these constants when emitting/inspecting steps so the
+// vocabulary stays in lockstep with NormalizeStepVerb above.
+const (
+	StepNavigate       = "navigate"
+	StepClick          = "click"
+	StepDoubleClick    = "double_click"
+	StepRightClick     = "right_click"
+	StepFill           = "fill"
+	StepSelect         = "select"
+	StepCheck          = "check"
+	StepPressKey       = "press_key"
+	StepGetText        = "get_text"
+	StepWait           = "wait"
+	StepWaitForVisible = "wait_for_visible"
+	StepAssertText     = "assert_text"
+	StepAssertContains = "assert_contains"
+	StepAssertVisible  = "assert_visible"
+	StepAssertHidden   = "assert_hidden"
+	StepAssertURL      = "assert_url_contains"
+	StepAssertTitle    = "assert_title"
+	StepScreenshot     = "screenshot"
+)
+
+// Value source values for TestStep.ValueSource. Empty string is treated as
+// "literal" by the runner and the generator.
+const (
+	StepValueSourceLiteral = "literal"
+	StepValueSourceEnv     = "env"
+)
+
+// ValidateStep returns nil if the step is well-formed for persistence and
+// generation, or a descriptive error otherwise. Called from native step
+// create/update handlers (so users can't save broken steps) and from the
+// workspace generator (defense in depth for legacy data).
+func ValidateStep(step *TestStep) error {
+	if step == nil {
+		return nil
+	}
+	switch step.ValueSource {
+	case "", StepValueSourceLiteral:
+		// Value is treated as literal — nothing else to check.
+	case StepValueSourceEnv:
+		if strings.TrimSpace(step.ValueKey) == "" {
+			return &StepValidationError{
+				Reason: "value_source 'env' requires a non-empty value_key",
+				Step:   step,
+			}
+		}
+	default:
+		return &StepValidationError{
+			Reason: "unsupported value_source: " + step.ValueSource,
+			Step:   step,
+		}
+	}
+	return nil
+}
+
+// StepValidationError carries the offending step alongside the human-readable
+// reason so handlers can surface a clear 400 response.
+type StepValidationError struct {
+	Reason string
+	Step   *TestStep
+}
+
+func (e *StepValidationError) Error() string {
+	if e == nil {
+		return ""
+	}
+	return e.Reason
 }

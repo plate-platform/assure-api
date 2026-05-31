@@ -1,6 +1,62 @@
 package drivers
 
-import "github.com/plate-platform/assure-api/models"
+import (
+	"errors"
+	"time"
+
+	"github.com/plate-platform/assure-api/models"
+)
+
+// FinalizeWorkspaceParams carries the metadata recorded on the workspaces row
+// at the end of a successful generation run (Tx 2 of the two-transaction flow
+// in internal/generator/service.go).
+type FinalizeWorkspaceParams struct {
+	Origin            string                 // typically models.WorkspaceOriginGenerated
+	Framework         string                 // e.g. "playwright"
+	Language          string                 // e.g. "typescript"
+	GeneratorID       string                 // e.g. "playwright_ts_v1"
+	GeneratorConfig   map[string]interface{} // generator-specific knobs (serialised as JSONB)
+	WorkspaceChecksum string                 // SHA-256 over sorted (path, sha256(content)) pairs
+	LastGeneratedAt   time.Time
+}
+
+// ClaimRefusalReason is the reason ClaimWorkspaceForGeneration declined to
+// flip a row into status='generating'. The matching error surfaces this so
+// the API layer can map to a precise 4xx + message.
+type ClaimRefusalReason int
+
+const (
+	ClaimRefusalUnknown ClaimRefusalReason = iota
+	ClaimRefusalAlreadyGenerating
+	ClaimRefusalImported
+	ClaimRefusalDetached
+	ClaimRefusalDirty
+)
+
+// ErrWorkspaceClaimRefused is returned by ClaimWorkspaceForGeneration when the
+// existing workspace row is ineligible for a new generation claim. Current
+// carries the row as observed at the refusal point so the handler can echo it
+// back in the 4xx response.
+type ErrWorkspaceClaimRefused struct {
+	Reason  ClaimRefusalReason
+	Message string
+	Current *models.Workspace
+}
+
+func (e *ErrWorkspaceClaimRefused) Error() string {
+	if e == nil {
+		return ""
+	}
+	return e.Message
+}
+
+// ErrWorkspaceCannotDetach is returned by DetachWorkspace when the row is
+// origin='imported' (only generated/detached workspaces can be detached).
+var ErrWorkspaceCannotDetach = errors.New("workspace has origin='imported'; only generated workspaces can be detached")
+
+// ErrWorkspaceNotFound is returned by Detach and Finalize when the row is
+// absent — callers should map this to 404.
+var ErrWorkspaceNotFound = errors.New("workspace not found for project")
 
 // Storage is the persistence boundary for the assure service.
 //
@@ -72,6 +128,42 @@ type Storage interface {
 	DeleteWorkspaceByProjectID(projectID string) error
 	MarkWorkspaceStale(projectID string) error
 	SetWorkspaceDirty(projectID string, dirty bool) error
+
+	// --- Workspace generation (native projects only) ---
+	//
+	// ClaimWorkspaceForGeneration atomically transitions an existing
+	// (or absent) generated workspace into status='generating'. Returns
+	// ErrWorkspaceClaimRefused with the current row when the existing state
+	// is ineligible (already generating, imported, detached, dirty without
+	// force, etc.).
+	ClaimWorkspaceForGeneration(projectID string, force bool) (*models.Workspace, error)
+
+	// FinalizeGeneratedWorkspace records the successful end of a generation
+	// run: flips status to 'ready', stamps generator metadata, and clears
+	// last_error + dirty_state. Must be called from outside the disk-work
+	// scope.
+	FinalizeGeneratedWorkspace(projectID string, p FinalizeWorkspaceParams) (*models.Workspace, error)
+
+	// MarkWorkspaceGenerationFailed records a post-claim failure: sets
+	// status='error' and stores the message in last_error. Pre-claim
+	// validation failures must NOT call this — they return 400 and leave
+	// the row untouched.
+	MarkWorkspaceGenerationFailed(projectID, errMsg string) error
+
+	// DetachWorkspace flips origin from generated to detached. Idempotent:
+	// already-detached rows return the current row unchanged; imported
+	// rows return ErrWorkspaceCannotDetach.
+	DetachWorkspace(projectID string) (*models.Workspace, error)
+
+	// UpdateTestCaseSource records the generated workspace path + line for
+	// a test case, enabling Repo View ↔ Native View navigation later.
+	UpdateTestCaseSource(testCaseID, sourceFile string, sourceLine int) error
+
+	// GetProjectNativeUpdatedAt returns the latest updated_at across the
+	// project itself and its suites + test cases. Used by GET /workspace to
+	// compute is_stale: stale when this exceeds workspace.last_generated_at.
+	// Returns the zero time when the project has no rows yet.
+	GetProjectNativeUpdatedAt(projectID string) (time.Time, error)
 
 	// --- Environments & variables ---
 	ListEnvironments(projectID string) ([]models.Environment, error)

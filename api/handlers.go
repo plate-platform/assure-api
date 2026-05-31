@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/danielgtaylor/huma/v2"
 	"github.com/plate-platform/assure-api/internal/github"
 	"github.com/plate-platform/assure-api/internal/importer"
 	"github.com/plate-platform/assure-api/models"
@@ -676,6 +677,10 @@ func (s *Server) CreateTestCase(ctx context.Context, input *CreateTestCaseInput)
 		Priority:    priority,
 	}
 
+	if err := validateSteps(testCase.Steps); err != nil {
+		return nil, huma.Error400BadRequest(err.Error())
+	}
+
 	fmt.Printf("Creating test case with %d steps\n", len(testCase.Steps))
 	for i, step := range testCase.Steps {
 		fmt.Printf("  Step %d: Action=%s, Selector=%s\n", i, step.Action, step.Selector)
@@ -688,6 +693,17 @@ func (s *Server) CreateTestCase(ctx context.Context, input *CreateTestCaseInput)
 
 	fmt.Printf("Created test case with ID: %s\n", testCase.ID)
 	return &CreateTestCaseOutput{Body: *testCase}, nil
+}
+
+// validateSteps runs models.ValidateStep on each step in the slice and returns
+// a wrapped error including the step index so users can locate the bad entry.
+func validateSteps(steps []models.TestStep) error {
+	for i := range steps {
+		if err := models.ValidateStep(&steps[i]); err != nil {
+			return fmt.Errorf("step %d: %s", i+1, err.Error())
+		}
+	}
+	return nil
 }
 
 type GetTestCaseInput struct {
@@ -749,6 +765,10 @@ func (s *Server) UpdateTestCase(ctx context.Context, input *UpdateTestCaseInput)
 	}
 	if input.Body.VisualValidationEnabled != nil {
 		testCase.VisualValidationEnabled = *input.Body.VisualValidationEnabled
+	}
+
+	if err := validateSteps(testCase.Steps); err != nil {
+		return nil, huma.Error400BadRequest(err.Error())
 	}
 
 	if err := s.services.DB.UpdateTestCase(input.ID, testCase); err != nil {
@@ -1393,11 +1413,14 @@ func (s *Server) ListTestRuns(ctx context.Context, input *ListTestRunsInput) (*L
 				}
 			}
 		}
-		// For repo_mode runs keep lightweight stats (no screenshots/full steps).
-		// For all other runs clear results entirely to keep payload small.
+		// For repo_mode runs keep lightweight stats AND the per-action steps.
+		// Workspace/Playwright steps carry no screenshots (just title/status/
+		// description), so they're small enough to ship in the list — this is
+		// what drives the Recent Test Runs step table. Native runs are cleared
+		// entirely (their steps embed multi-MB base64 screenshots).
 		if runs[i].ExecutionMode == "repo_mode" && runs[i].Results != nil {
 			light := map[string]interface{}{}
-			for _, k := range []string{"passed_tests", "failed_tests", "run_id", "build_tool", "target_class", "exit_code"} {
+			for _, k := range []string{"passed_tests", "failed_tests", "run_id", "build_tool", "target_class", "exit_code", "steps", "total_steps"} {
 				if v, ok := runs[i].Results[k]; ok {
 					light[k] = v
 				}
@@ -1801,7 +1824,8 @@ func (s *Server) ImportFromGitHub(ctx context.Context, input *ImportFromGitHubIn
 			RepoURL:   input.Body.RepoURL,
 			Branch:    cloneBranch,
 			CommitSHA: cloneCommit,
-			Status:    "ready",
+			Status:    models.WorkspaceStatusReady,
+			Origin:    models.WorkspaceOriginImported,
 		}
 		if wsErr := s.services.DB.UpsertWorkspace(ws); wsErr != nil {
 			fmt.Printf("Warning: failed to save workspace record for project %s: %v\n", project.ID, wsErr)

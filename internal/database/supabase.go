@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/plate-platform/assure-api/drivers"
 	"github.com/plate-platform/assure-api/models"
 )
 
@@ -1751,6 +1752,35 @@ func (c *SupabaseClient) SetWorkspaceDirty(projectID string, dirty bool) error {
 	}
 	resp.Body.Close()
 	return nil
+}
+
+// Workspace generation methods are not supported by the legacy Supabase
+// backend — they require Postgres-side WHERE-guarded UPSERT semantics that
+// PostgREST doesn't model cleanly. Return clear "not implemented" errors so
+// callers using Supabase get an actionable message; production deployments
+// should use Postgres storage.
+func (c *SupabaseClient) ClaimWorkspaceForGeneration(projectID string, force bool) (*models.Workspace, error) {
+	return nil, fmt.Errorf("workspace generation requires Postgres storage (Supabase backend not supported)")
+}
+
+func (c *SupabaseClient) FinalizeGeneratedWorkspace(projectID string, p drivers.FinalizeWorkspaceParams) (*models.Workspace, error) {
+	return nil, fmt.Errorf("workspace generation requires Postgres storage (Supabase backend not supported)")
+}
+
+func (c *SupabaseClient) MarkWorkspaceGenerationFailed(projectID, errMsg string) error {
+	return fmt.Errorf("workspace generation requires Postgres storage (Supabase backend not supported)")
+}
+
+func (c *SupabaseClient) DetachWorkspace(projectID string) (*models.Workspace, error) {
+	return nil, fmt.Errorf("workspace generation requires Postgres storage (Supabase backend not supported)")
+}
+
+func (c *SupabaseClient) UpdateTestCaseSource(testCaseID, sourceFile string, sourceLine int) error {
+	return fmt.Errorf("workspace generation requires Postgres storage (Supabase backend not supported)")
+}
+
+func (c *SupabaseClient) GetProjectNativeUpdatedAt(projectID string) (time.Time, error) {
+	return time.Time{}, fmt.Errorf("workspace generation requires Postgres storage (Supabase backend not supported)")
 }
 
 func (c *SupabaseClient) ResolveAgentSuggestion(id string, status models.AgentSuggestionStatus, acceptedBy string) error {
