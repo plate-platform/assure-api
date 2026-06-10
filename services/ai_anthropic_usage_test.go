@@ -33,7 +33,7 @@ func TestAnthropicResponseShape_Standard(t *testing.T) {
 		"id": "msg_01XYZ",
 		"type": "message",
 		"role": "assistant",
-		"model": "claude-3-5-sonnet-20241022",
+		"model": "claude-sonnet-4-6",
 		"content": [{"type": "text", "text": "Hello, world!"}],
 		"stop_reason": "end_turn",
 		"usage": {"input_tokens": 1234, "output_tokens": 567}

@@ -18,6 +18,7 @@ import (
 	"github.com/plate-platform/assure-api/drivers"
 	"github.com/plate-platform/assure-api/internal/costreporter"
 	"github.com/plate-platform/assure-api/models"
+	"github.com/plate-platform/assure-api/security"
 	"github.com/plate-platform/assure-api/services"
 )
 
@@ -202,29 +203,56 @@ func determinePriority(description string) string {
 //
 // ExecuteAutonomous stays here — see server.go for the rationale.
 
-// CapturePageData is a helper to get screenshot and HTML for a URL using a headless browser
+// CapturePageData captures a screenshot + HTML for a URL using a headless
+// browser, unauthenticated. Retained for existing callers; delegates to
+// CapturePageDataWithAuth.
 func (s *Server) CapturePageData(ctx context.Context, url string) ([]byte, string, error) {
+	screenshot, html, _, err := s.CapturePageDataWithAuth(ctx, url, nil, nil)
+	return screenshot, html, err
+}
+
+// CapturePageDataWithAuth optionally runs a project's login sequence in the same
+// browser session before navigating to url, so analyze/generate capture the
+// authenticated app instead of the login screen. cfg==nil or disabled behaves
+// like the old unauthenticated capture. The returned AuthResult lets callers
+// flag login-page-only results. Captured HTML is sanitized before return.
+func (s *Server) CapturePageDataWithAuth(ctx context.Context, url string, cfg *models.ProjectAuthConfig, vars map[string]string) ([]byte, string, models.AuthResult, error) {
 	if s.services.Browserbase == nil {
-		return nil, "", fmt.Errorf("browser service not configured")
+		return nil, "", models.AuthResult{Status: models.AuthStatusNotConfigured}, fmt.Errorf("browser service not configured")
 	}
 
-	// Use a short timeout for visual context capture to avoid blocking too long
-	captureCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	// Auth (login steps) can take up to its configured timeout; give the capture
+	// context that plus headroom for navigation + screenshot.
+	captureSeconds := 30
+	if cfg.IsAuthEnabled() {
+		captureSeconds = cfg.EffectiveTimeoutSeconds() + 30
+	}
+	captureCtx, cancel := context.WithTimeout(ctx, time.Duration(captureSeconds)*time.Second)
 	defer cancel()
 
-	session, err := s.services.Browserbase.CreateSessionWithType(captureCtx, "headless")
+	// Use the configured default browser (local / cloud / headless) rather than
+	// forcing "headless" — the latter requires remote_cdp_url, which is empty in
+	// local/dev setups, so capture silently produced an empty page and the AI
+	// only ever saw the URL (→ generic suggestions). The default resolves to
+	// local Chrome here, which can reach 127.0.0.1 targets and ignores
+	// self-signed certs.
+	session, err := s.services.Browserbase.CreateSessionWithType(captureCtx, "")
 	if err != nil {
-		return nil, "", err
+		return nil, "", models.AuthResult{}, err
 	}
 	defer s.services.Browserbase.StopSession(session.ID)
 
 	if err := s.services.Browserbase.ConnectToSession(captureCtx, session); err != nil {
-		return nil, "", err
+		return nil, "", models.AuthResult{}, err
+	}
+
+	auth := models.AuthResult{Status: models.AuthStatusNotConfigured, CapturedSurface: models.AuthSurfacePublicPage}
+	if cfg.IsAuthEnabled() {
+		auth = s.services.Browserbase.ApplyAuth(captureCtx, session, cfg, vars)
 	}
 
 	var screenshot []byte
 	var html string
-
 	err = chromedp.Run(session.ChromeCtx,
 		chromedp.Navigate(url),
 		chromedp.WaitReady("body"),
@@ -232,7 +260,8 @@ func (s *Server) CapturePageData(ctx context.Context, url string) ([]byte, strin
 		chromedp.InnerHTML("html", &html),
 	)
 
-	return screenshot, html, err
+	html = security.SanitizeCapturedHTMLForAI(html)
+	return screenshot, html, auth, err
 }
 
 type ExecuteAutonomousInput struct {

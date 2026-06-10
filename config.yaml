@@ -11,12 +11,16 @@ auth:
   jwks_url: "https://authentik.konsolit.org/application/o/plate-local/jwks/"
   issuer: "https://authentik.konsolit.org/application/o/plate-local/"
   audience: "LL5SrnhX42gRML23o1DWpn9d09IWUIMKcPZXhtmt"
-  skip_verify: false
+  skip_verify: true  # LOCAL DEV ONLY: tolerate short-lived/expired tokens (5-min Authentik access tokens, no refresh). Token + audience + issuer still required. Set false for prod.
   skip_paths:
     - /api/v1/features
     - /health
   
 database:
+  # Local Postgres takes precedence (services/manager.go:50). Migrations are
+  # applied on boot, including 000002_workspace_origin which the native
+  # workspace generator depends on. Supabase config kept as legacy fallback.
+  postgres_dsn: "postgres://mithunchandramohan@localhost:5432/assure?sslmode=disable"
   supabase_url: "https://yppegjoodcblrewmpxoo.supabase.co"
   supabase_key: "sb_publishable_1gucnNN3PsV4R3M4uulLtQ_3mKUmpb_"
 
@@ -33,7 +37,7 @@ ai:
     model: "gpt-4o"
   anthropic:
     api_key: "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"
-    model: "claude-3-5-sonnet-20241022"
+    model: "claude-sonnet-4-6"
   gemini:
     api_key: "AIzaSyDC9ox26B734z9nYoDdUx1J1bXgGUkfc4c"
-    model: "gemini-2.0-flash"
+    model: "gemini-2.5-pro"

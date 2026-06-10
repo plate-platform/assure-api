@@ -100,11 +100,22 @@ func (s *AIService) SetAIChatGatewayClient(c *aichatclient.Client) {
 // GenerateTestSteps generates test steps from a natural language prompt
 func (s *AIService) GenerateTestSteps(ctx context.Context, prompt string, baseURL string, screenshot []byte) ([]models.TestStep, error) {
 	ctx = withSubmodule(ctx, subTestGeneration)
-	systemPrompt := `You are an expert test automation engineer. Generate test steps from the user's description. Return a JSON array of test steps. SELECTOR RULES:
-Generate multiple selector candidates.
-Priority: [data-testid] > ARIA role > Label text > Exact text > Stable CSS. JSON STRUCTURE: { type, description, selector, selector_candidates: [{type, value, confidence}], value, url }.`
+	// Force a complete steps list. Without this the Gemini path uses its default
+	// autonomous {completed, reasoning, next_actions} schema, so the model emits
+	// a couple of exploratory agent actions (e.g. "capture screenshot to find
+	// the elements") and stops — producing a shallow, non-runnable test.
+	ctx = withGeminiResponseSchema(ctx, stepsGeminiResponseSchema())
+	systemPrompt := `You are an expert test automation engineer. Generate a COMPLETE, deterministic, end-to-end test from the user's description — every concrete step needed to perform the whole flow, in order, ready to execute.
 
-	userPrompt := fmt.Sprintf("Base URL: %s\n\nTest Description: %s", baseURL, prompt)
+Rules:
+- Output the FULL sequence of steps, not a plan or exploration. Do NOT include meta steps like "capture a screenshot to identify the elements" — emit concrete actions instead.
+- Each step "type" is one of: navigate, click, fill, select, press_key, wait_for_visible, assert_text, assert_visible, assert_url_contains.
+- Provide a robust CSS/role/text "selector" for each interacting step; prefer [data-testid] > ARIA role > label/text > stable CSS.
+- "value" holds text to type/select; "url" is for navigate steps.
+- Do NOT include login/authentication steps — assume the session is already authenticated.
+Return ONLY JSON: {"steps": [{ "type": "...", "description": "...", "selector": "...", "value": "...", "url": "..." }, ...]}.`
+
+	userPrompt := fmt.Sprintf("Base URL: %s\n\nGenerate the complete test for: %s", baseURL, prompt)
 
 	var messages []map[string]interface{}
 
@@ -152,16 +163,20 @@ Priority: [data-testid] > ARIA role > Label text > Exact text > Stable CSS. JSON
 // GenerateTestTitle generates a title for a test based on steps
 func (s *AIService) GenerateTestTitle(ctx context.Context, steps []models.TestStep) (string, error) {
 	ctx = withSubmodule(ctx, subTestSummary)
+	// Force the title shape — otherwise the Gemini path returns the default
+	// autonomous {completed, reasoning, next_actions} object and the whole blob
+	// ends up as the "title".
+	ctx = withGeminiResponseSchema(ctx, titleGeminiResponseSchema())
 	var stepDescriptions []string
 	for _, step := range steps {
 		stepDescriptions = append(stepDescriptions, step.Description)
 	}
 
-	prompt := fmt.Sprintf("Generate a concise test title (max 60 chars) for a test with these steps:\n%s",
+	prompt := fmt.Sprintf("Generate a concise test title (max 60 chars) for a test with these steps:\n%s\n\nReturn ONLY JSON of the form {\"title\": \"...\"}.",
 		strings.Join(stepDescriptions, "\n"))
 
 	messages := []map[string]interface{}{
-		{"role": "system", "content": "You are a test automation expert. Generate concise, descriptive test titles."},
+		{"role": "system", "content": "You are a test automation expert. Generate concise, descriptive test titles. Return ONLY JSON of the form {\"title\": \"...\"}."},
 		{"role": "user", "content": prompt},
 	}
 
@@ -170,7 +185,16 @@ func (s *AIService) GenerateTestTitle(ctx context.Context, steps []models.TestSt
 		return "", err
 	}
 
-	return strings.TrimSpace(response), nil
+	// Gemini returns {"title": "..."}; the prompt asks OpenAI/Anthropic for the
+	// same, but tolerate a plain-string reply too.
+	raw := strings.TrimSpace(response)
+	var obj struct {
+		Title string `json:"title"`
+	}
+	if jErr := json.Unmarshal([]byte(extractJSON(raw)), &obj); jErr == nil && strings.TrimSpace(obj.Title) != "" {
+		return strings.TrimSpace(obj.Title), nil
+	}
+	return raw, nil
 }
 
 // VerifyGoalCompletion performs a visual verification asking the AI whether the
@@ -296,7 +320,11 @@ func (s *AIService) GenerateTestSummary(ctx context.Context, stepsLog string, st
 // AnalyzeApp analyzes a webpage and suggests test scenarios
 func (s *AIService) AnalyzeApp(ctx context.Context, url string, screenshot []byte, htmlContent string) ([]string, error) {
 	ctx = withSubmodule(ctx, subImportAnalysis)
-	prompt := fmt.Sprintf("Visit the URL, extract page purpose, and suggest 5 critical test scenarios (e.g., \"Verify Login Flow\", \"Test Checkout\").\n\nURL: %s", url)
+	// Force structured output to the suggestions shape. Without this the Gemini
+	// path applies its default autonomous-decision schema and returns
+	// {completed, reasoning, next_actions} regardless of this prompt.
+	ctx = withGeminiResponseSchema(ctx, suggestionsGeminiResponseSchema())
+	prompt := fmt.Sprintf("Visit the URL, extract page purpose, and suggest 5 critical test scenarios (e.g., \"Verify Login Flow\", \"Test Checkout\").\n\nReturn ONLY JSON of the form {\"suggestions\": [\"scenario 1\", \"scenario 2\"]} — a flat array of short scenario descriptions, no other fields.\n\nURL: %s", url)
 
 	if htmlContent != "" {
 		// Truncate HTML if too long
@@ -311,7 +339,7 @@ func (s *AIService) AnalyzeApp(ctx context.Context, url string, screenshot []byt
 	if len(screenshot) > 0 {
 		b64Screenshot := base64.StdEncoding.EncodeToString(screenshot)
 		messages = []map[string]interface{}{
-			{"role": "system", "content": "You are a QA expert. Analyze web applications and suggest important test scenarios. Return a JSON array of strings."},
+			{"role": "system", "content": "You are a QA expert. Analyze web applications and suggest important test scenarios. Return ONLY JSON of the form {\"suggestions\": [\"scenario 1\", \"scenario 2\"]} — a flat array of short scenario description strings."},
 			{"role": "user", "content": []map[string]interface{}{
 				{"type": "text", "text": prompt},
 				{"type": "image_url", "image_url": map[string]string{
@@ -321,7 +349,7 @@ func (s *AIService) AnalyzeApp(ctx context.Context, url string, screenshot []byt
 		}
 	} else {
 		messages = []map[string]interface{}{
-			{"role": "system", "content": "You are a QA expert. Analyze web applications and suggest important test scenarios. Return a JSON array of strings."},
+			{"role": "system", "content": "You are a QA expert. Analyze web applications and suggest important test scenarios. Return ONLY JSON of the form {\"suggestions\": [\"scenario 1\", \"scenario 2\"]} — a flat array of short scenario description strings."},
 			{"role": "user", "content": prompt},
 		}
 	}
@@ -336,22 +364,57 @@ func (s *AIService) AnalyzeApp(ctx context.Context, url string, screenshot []byt
 	// reply parsed to "" and fell through to a raw newline split that kept the
 	// ```json fence and brackets as bogus "scenarios".
 	var scenarios []string
-	if err := json.Unmarshal([]byte(extractJSONArray(response)), &scenarios); err != nil {
-		// The model didn't return a clean array — salvage it line by line,
-		// dropping code fences, bare brackets, list bullets and empty lines.
-		scenarios = nil
-		for _, line := range strings.Split(response, "\n") {
-			line = strings.TrimSpace(line)
-			if line == "" || strings.HasPrefix(line, "```") {
-				continue
-			}
-			if line = strings.Trim(line, "[],\"' \t-"); line != "" {
-				scenarios = append(scenarios, line)
+	if err := json.Unmarshal([]byte(extractJSONArray(response)), &scenarios); err != nil || len(scenarios) == 0 {
+		// Maybe the model returned an object {"suggestions": [...]} rather than a
+		// bare array — accept that before falling back to salvage.
+		var obj struct {
+			Suggestions []string `json:"suggestions"`
+		}
+		if jErr := json.Unmarshal([]byte(extractJSON(response)), &obj); jErr == nil && len(obj.Suggestions) > 0 {
+			scenarios = obj.Suggestions
+		} else {
+			// Last resort: salvage line by line, but DROP JSON-structure
+			// fragments (braces, `"key": value` lines, bare booleans). Without
+			// this filter a wrong-shaped object reply — e.g. the autonomous
+			// {reasoning, next_actions, completed} schema a login wall elicits —
+			// becomes bogus "scenarios" like `{` or `completed": true`.
+			scenarios = nil
+			for _, line := range strings.Split(response, "\n") {
+				line = strings.TrimSpace(line)
+				if line == "" || strings.HasPrefix(line, "```") {
+					continue
+				}
+				line = strings.Trim(line, "[],\"' \t-")
+				if isLikelyScenario(line) {
+					scenarios = append(scenarios, line)
+				}
 			}
 		}
 	}
 
 	return scenarios, nil
+}
+
+// jsonKeyFragmentRe matches a leftover JSON object key like `reasoning":` or
+// `next_actions": [`. The quote immediately before the colon is the tell that
+// distinguishes a split-object fragment from real prose ("Login: verify ...").
+var jsonKeyFragmentRe = regexp.MustCompile(`^"?[A-Za-z0-9_]+"\s*:`)
+
+// isLikelyScenario rejects lines that are JSON structure rather than a test
+// scenario description, so a wrong-shaped model reply can't create junk tests.
+func isLikelyScenario(s string) bool {
+	s = strings.TrimSpace(s)
+	if len(s) < 8 || strings.ContainsAny(s, "{}") {
+		return false
+	}
+	if jsonKeyFragmentRe.MatchString(s) {
+		return false
+	}
+	switch strings.ToLower(s) {
+	case "true", "false", "null":
+		return false
+	}
+	return true
 }
 
 // Chat handles general AI chat for test assistance
@@ -946,6 +1009,116 @@ func (s *AIService) callGemini(ctx context.Context, messages []map[string]interf
 	return result.Candidates[0].Content.Parts[0].Text, nil
 }
 
+// geminiSchemaCtxKey carries a per-request override for the Gemini structured-
+// output responseSchema. Without an override the default autonomous-decision
+// schema is used — preserving behavior for step generation and autonomous
+// execution, whose output maps onto next_actions.
+type geminiSchemaCtxKey struct{}
+
+// withGeminiResponseSchema returns a ctx that forces the Gemini responseSchema
+// for the next callAI/callGemini on that ctx. Use it for tasks whose output is
+// NOT the autonomous {completed, reasoning, next_actions} shape (e.g. AnalyzeApp,
+// which needs {suggestions: [...]}). Without it, every Gemini call was pinned to
+// the autonomous schema regardless of the prompt — which is why AnalyzeApp got
+// reasoning/next_actions/completed back instead of a suggestions list.
+func withGeminiResponseSchema(ctx context.Context, schema map[string]interface{}) context.Context {
+	return context.WithValue(ctx, geminiSchemaCtxKey{}, schema)
+}
+
+// geminiResponseSchema returns the ctx override if present, else the default
+// autonomous-decision schema.
+func geminiResponseSchema(ctx context.Context) map[string]interface{} {
+	if v, ok := ctx.Value(geminiSchemaCtxKey{}).(map[string]interface{}); ok && v != nil {
+		return v
+	}
+	return autonomousGeminiResponseSchema()
+}
+
+// autonomousGeminiResponseSchema is the default Gemini schema for the autonomous
+// executor / step generator (output is a list of next_actions).
+func autonomousGeminiResponseSchema() map[string]interface{} {
+	return map[string]interface{}{
+		"type": "object",
+		"properties": map[string]interface{}{
+			"completed": map[string]interface{}{"type": "boolean"},
+			"reasoning": map[string]interface{}{"type": "string"},
+			"next_actions": map[string]interface{}{
+				"type": "array",
+				"items": map[string]interface{}{
+					"type": "object",
+					"properties": map[string]interface{}{
+						"action":        map[string]interface{}{"type": "string"},
+						"target":        map[string]interface{}{"type": "string"},
+						"selector":      map[string]interface{}{"type": "string"},
+						"selector_type": map[string]interface{}{"type": "string"},
+						"value":         map[string]interface{}{"type": "string"},
+						"coordinate": map[string]interface{}{
+							"type":  "array",
+							"items": map[string]interface{}{"type": "integer"},
+						},
+						"description": map[string]interface{}{"type": "string"},
+					},
+					"required": []string{"action", "target", "description"},
+				},
+			},
+		},
+		"required": []string{"completed", "reasoning", "next_actions"},
+	}
+}
+
+// suggestionsGeminiResponseSchema constrains Gemini to a flat suggestions list,
+// the shape AnalyzeApp expects.
+func suggestionsGeminiResponseSchema() map[string]interface{} {
+	return map[string]interface{}{
+		"type": "object",
+		"properties": map[string]interface{}{
+			"suggestions": map[string]interface{}{
+				"type":  "array",
+				"items": map[string]interface{}{"type": "string"},
+			},
+		},
+		"required": []string{"suggestions"},
+	}
+}
+
+// titleGeminiResponseSchema constrains Gemini to a single title string.
+func titleGeminiResponseSchema() map[string]interface{} {
+	return map[string]interface{}{
+		"type": "object",
+		"properties": map[string]interface{}{
+			"title": map[string]interface{}{"type": "string"},
+		},
+		"required": []string{"title"},
+	}
+}
+
+// stepsGeminiResponseSchema constrains Gemini to a COMPLETE, flat list of
+// concrete test steps — deliberately omitting the autonomous schema's
+// `completed`/`reasoning` so the model writes the whole deterministic flow
+// instead of taking a couple of exploratory agent actions and stopping.
+func stepsGeminiResponseSchema() map[string]interface{} {
+	return map[string]interface{}{
+		"type": "object",
+		"properties": map[string]interface{}{
+			"steps": map[string]interface{}{
+				"type": "array",
+				"items": map[string]interface{}{
+					"type": "object",
+					"properties": map[string]interface{}{
+						"type":        map[string]interface{}{"type": "string"}, // navigate|click|fill|select|press_key|wait_for_visible|assert_*
+						"description": map[string]interface{}{"type": "string"},
+						"selector":    map[string]interface{}{"type": "string"},
+						"value":       map[string]interface{}{"type": "string"},
+						"url":         map[string]interface{}{"type": "string"},
+					},
+					"required": []string{"type", "description"},
+				},
+			},
+		},
+		"required": []string{"steps"},
+	}
+}
+
 func (s *AIService) callGeminiWithUsage(ctx context.Context, messages []map[string]interface{}, temperature float32) (string, *models.TokenUsage, error) {
 	if s.config.AI.Gemini.APIKey == "" {
 		return "", nil, fmt.Errorf("Gemini API key not configured")
@@ -1018,33 +1191,7 @@ func (s *AIService) callGeminiWithUsage(ctx context.Context, messages []map[stri
 			"temperature":      temperature,
 			"maxOutputTokens":  8192,
 			"responseMimeType": "application/json",
-			"responseSchema": map[string]interface{}{
-				"type": "object",
-				"properties": map[string]interface{}{
-					"completed": map[string]interface{}{"type": "boolean"},
-					"reasoning": map[string]interface{}{"type": "string"},
-					"next_actions": map[string]interface{}{
-						"type": "array",
-						"items": map[string]interface{}{
-							"type": "object",
-							"properties": map[string]interface{}{
-								"action":        map[string]interface{}{"type": "string"},
-								"target":        map[string]interface{}{"type": "string"},
-								"selector":      map[string]interface{}{"type": "string"},
-								"selector_type": map[string]interface{}{"type": "string"},
-								"value":         map[string]interface{}{"type": "string"},
-								"coordinate": map[string]interface{}{
-									"type":  "array",
-									"items": map[string]interface{}{"type": "integer"},
-								},
-								"description": map[string]interface{}{"type": "string"},
-							},
-							"required": []string{"action", "target", "description"},
-						},
-					},
-				},
-				"required": []string{"completed", "reasoning", "next_actions"},
-			},
+			"responseSchema":   geminiResponseSchema(ctx),
 		},
 	}
 
@@ -1165,7 +1312,7 @@ func (s *AIService) callAnthropic(ctx context.Context, messages []map[string]int
 
 	model := s.config.AI.Anthropic.Model
 	if model == "" {
-		model = "claude-3-5-sonnet-20241022"
+		model = "claude-sonnet-4-6"
 	}
 
 	var system string
@@ -1269,7 +1416,7 @@ func (s *AIService) callAnthropicWithUsage(ctx context.Context, messages []map[s
 
 	model := s.config.AI.Anthropic.Model
 	if model == "" {
-		model = "claude-3-5-sonnet-20241022"
+		model = "claude-sonnet-4-6"
 	}
 
 	var system string

@@ -149,7 +149,7 @@ func (b *setBuilder) build(table, idCol string, id string) (string, []any) {
 
 // ─── column lists ────────────────────────────────────────────────
 
-const projectCols = `id, name, description, base_url, framework, language, status, repository_url, created_at, updated_at`
+const projectCols = `id, name, description, base_url, framework, language, status, repository_url, auth_config, created_at, updated_at`
 
 const suiteCols = `id, project_id, name, description, status, created_at, updated_at`
 
@@ -176,10 +176,18 @@ type scanner interface{ Scan(dest ...any) error }
 
 func scanProject(sc scanner) (*models.TestProject, error) {
 	var p models.TestProject
+	var authConfig []byte
 	err := sc.Scan(&p.ID, &p.Name, &p.Description, &p.BaseURL, &p.Framework,
-		&p.Language, &p.Status, &p.RepositoryURL, &p.CreatedAt, &p.UpdatedAt)
+		&p.Language, &p.Status, &p.RepositoryURL, &authConfig, &p.CreatedAt, &p.UpdatedAt)
 	if err != nil {
 		return nil, err
+	}
+	if len(authConfig) > 0 && string(authConfig) != "null" {
+		var cfg models.ProjectAuthConfig
+		if err := json.Unmarshal(authConfig, &cfg); err != nil {
+			return nil, fmt.Errorf("postgres: decode auth_config: %w", err)
+		}
+		p.AuthConfig = &cfg
 	}
 	return &p, nil
 }
@@ -407,10 +415,10 @@ func (s *PostgresStorage) CreateTestProject(project *models.TestProject) error {
 		status = "active"
 	}
 	row := s.db.QueryRow(
-		`INSERT INTO test_projects (name, description, base_url, framework, language, status, repository_url)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING `+projectCols,
+		`INSERT INTO test_projects (name, description, base_url, framework, language, status, repository_url, auth_config)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING `+projectCols,
 		project.Name, project.Description, project.BaseURL, project.Framework,
-		project.Language, status, project.RepositoryURL)
+		project.Language, status, project.RepositoryURL, jsonbNullable(project.AuthConfig))
 	created, err := scanProject(row)
 	if err != nil {
 		return fmt.Errorf("postgres: create test project: %w", err)
@@ -427,6 +435,7 @@ func (s *PostgresStorage) UpdateTestProject(id string, project *models.TestProje
 	b.setIf(project.Framework != "", "framework", project.Framework)
 	b.setIf(project.Language != "", "language", project.Language)
 	b.setIf(project.Status != "", "status", project.Status)
+	b.setIf(project.AuthConfig != nil, "auth_config", jsonbNullable(project.AuthConfig))
 	q, args := b.build("test_projects", "id", id)
 	if _, err := s.db.Exec(q, args...); err != nil {
 		return fmt.Errorf("postgres: update test project: %w", err)

@@ -217,7 +217,7 @@ func DefaultConfig() *Config {
 			},
 			Anthropic: AnthropicConfig{
 				APIKey: os.Getenv("ANTHROPIC_API_KEY"),
-				Model:  "claude-3-5-sonnet-20241022",
+				Model:  "claude-sonnet-4-6",
 			},
 			Gemini: GeminiConfig{
 				APIKey: os.Getenv("GEMINI_API_KEY"),

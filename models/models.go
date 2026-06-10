@@ -12,7 +12,10 @@ type TestProject struct {
 	Language      string     `json:"language,omitempty"`      // typescript, javascript, python
 	Status        string     `json:"status,omitempty"`        // active, archived
 	RepositoryURL string     `json:"repository_url,omitempty"` // original GitHub repo URL
-	CreatedAt     *time.Time `json:"created_at,omitempty"`
+	// AuthConfig optionally describes how to authenticate to the target app
+	// before analyze/generate capture. nil or Type=="none" means disabled.
+	AuthConfig *ProjectAuthConfig `json:"auth_config,omitempty"`
+	CreatedAt  *time.Time         `json:"created_at,omitempty"`
 	UpdatedAt     *time.Time `json:"updated_at,omitempty"`
 	SuiteCount    int        `json:"suite_count"`
 	PassedRuns    int        `json:"passed_runs"`

@@ -381,6 +381,15 @@ func (s *Server) setupRoutes() {
 		Tags:        []string{"Test Projects"},
 	}, s.HandleDeleteProjectTestRuns)
 
+	huma.Register(s.api, huma.Operation{
+		OperationID: "validate-project-auth-config",
+		Method:      "POST",
+		Path:        "/api/v1/test-projects/{id}/auth-config/validate",
+		Summary:     "Test Login",
+		Description: "Run the project's login sequence in a fresh browser session and report whether authentication reached the protected app. Does not call AI or create test cases.",
+		Tags:        []string{"Test Projects"},
+	}, s.ValidateProjectAuthConfigEndpoint)
+
 	// === Import ===
 	huma.Register(s.api, huma.Operation{
 		OperationID: "import-playwright-script",

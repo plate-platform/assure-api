@@ -54,21 +54,36 @@ func (s *Server) ListTestProjects(ctx context.Context, input *struct{}) (*ListTe
 
 type CreateTestProjectInput struct {
 	Body struct {
-		Name        string `json:"name" required:"true" doc:"Project name"`
-		Description string `json:"description,omitempty" doc:"Project description"`
-		BaseURL     string `json:"base_url" required:"true" doc:"Base URL for testing"`
-		Framework   string `json:"framework,omitempty" doc:"Test framework (playwright, cypress)"`
-		Language    string `json:"language,omitempty" doc:"Programming language"`
+		Name        string                    `json:"name" required:"true" doc:"Project name"`
+		Description string                    `json:"description,omitempty" doc:"Project description"`
+		BaseURL     string                    `json:"base_url" required:"true" doc:"Base URL for testing"`
+		Framework   string                    `json:"framework,omitempty" doc:"Test framework (playwright, cypress)"`
+		Language    string                    `json:"language,omitempty" doc:"Programming language"`
+		AuthConfig  *models.ProjectAuthConfig `json:"auth_config,omitempty" doc:"Optional target-app pre-auth for analyze/generate"`
 	}
 }
 
 type CreateTestProjectOutput struct {
-	Body models.TestProject
+	Body struct {
+		models.TestProject
+		AuthWarnings []string `json:"auth_warnings,omitempty" doc:"Advisory warnings about the saved auth_config"`
+	}
 }
 
 func (s *Server) CreateTestProject(ctx context.Context, input *CreateTestProjectInput) (*CreateTestProjectOutput, error) {
 	if s.services.DB == nil {
 		return nil, fmt.Errorf("database not configured")
+	}
+
+	var authWarnings []string
+	if input.Body.AuthConfig != nil {
+		// Variables may not exist yet at create time, so credential references
+		// are not verified here (a warning is emitted instead of an error).
+		res := models.ValidateProjectAuthConfig(input.Body.AuthConfig, nil)
+		if !res.Valid {
+			return nil, huma.Error422UnprocessableEntity("invalid auth_config: " + strings.Join(res.Errors, "; "))
+		}
+		authWarnings = res.Warnings
 	}
 
 	project := &models.TestProject{
@@ -78,13 +93,17 @@ func (s *Server) CreateTestProject(ctx context.Context, input *CreateTestProject
 		Framework:   input.Body.Framework,
 		Language:    input.Body.Language,
 		Status:      "active",
+		AuthConfig:  input.Body.AuthConfig,
 	}
 
 	if err := s.services.DB.CreateTestProject(project); err != nil {
 		return nil, err
 	}
 
-	return &CreateTestProjectOutput{Body: *project}, nil
+	out := &CreateTestProjectOutput{}
+	out.Body.TestProject = *project
+	out.Body.AuthWarnings = authWarnings
+	return out, nil
 }
 
 type GetTestProjectInput struct {
@@ -111,24 +130,37 @@ func (s *Server) GetTestProject(ctx context.Context, input *GetTestProjectInput)
 type UpdateTestProjectInput struct {
 	ID   string `path:"id" doc:"Test project ID"`
 	Body struct {
-		Name        string `json:"name,omitempty"`
-		Description string `json:"description,omitempty"`
-		BaseURL     string `json:"base_url,omitempty"`
-		Framework   string `json:"framework,omitempty"`
-		Language    string `json:"language,omitempty"`
-		Status      string `json:"status,omitempty"`
+		Name        string                    `json:"name,omitempty"`
+		Description string                    `json:"description,omitempty"`
+		BaseURL     string                    `json:"base_url,omitempty"`
+		Framework   string                    `json:"framework,omitempty"`
+		Language    string                    `json:"language,omitempty"`
+		Status      string                    `json:"status,omitempty"`
+		AuthConfig  *models.ProjectAuthConfig `json:"auth_config,omitempty" doc:"Optional target-app pre-auth for analyze/generate"`
 	}
 }
 
 type UpdateTestProjectOutput struct {
 	Body struct {
-		Success bool `json:"success"`
+		Success      bool     `json:"success"`
+		AuthWarnings []string `json:"auth_warnings,omitempty" doc:"Advisory warnings about the saved auth_config"`
 	}
 }
 
 func (s *Server) UpdateTestProject(ctx context.Context, input *UpdateTestProjectInput) (*UpdateTestProjectOutput, error) {
 	if s.services.DB == nil {
 		return nil, fmt.Errorf("database not configured")
+	}
+
+	var authWarnings []string
+	if input.Body.AuthConfig != nil {
+		// Project exists → verify credential variable references for real.
+		vars, _ := s.services.DB.GetVariablesMap(input.ID, "")
+		res := models.ValidateProjectAuthConfig(input.Body.AuthConfig, vars)
+		if !res.Valid {
+			return nil, huma.Error422UnprocessableEntity("invalid auth_config: " + strings.Join(res.Errors, "; "))
+		}
+		authWarnings = res.Warnings
 	}
 
 	project := &models.TestProject{
@@ -138,6 +170,7 @@ func (s *Server) UpdateTestProject(ctx context.Context, input *UpdateTestProject
 		Framework:   input.Body.Framework,
 		Language:    input.Body.Language,
 		Status:      input.Body.Status,
+		AuthConfig:  input.Body.AuthConfig,
 	}
 
 	if err := s.services.DB.UpdateTestProject(input.ID, project); err != nil {
@@ -146,6 +179,7 @@ func (s *Server) UpdateTestProject(ctx context.Context, input *UpdateTestProject
 
 	output := &UpdateTestProjectOutput{}
 	output.Body.Success = true
+	output.Body.AuthWarnings = authWarnings
 	return output, nil
 }
 
