@@ -2644,6 +2644,7 @@ func (s *BrowserbaseService) ExecuteAutonomously(ctx context.Context, url string
 	// Goal augmentation: when visual verification disagrees with AI completion,
 	// feed the failure reason into the next AI decision so it can take corrective action.
 	goalOverride := ""
+	groundNoMatchStreak := 0 // Tier-2 Layer-1: consecutive unanchored/no_match targets (enforce mode)
 
 	// ── 2. NAVIGATE TO URL ─────────────────────────────────────────────────
 	if !strings.HasPrefix(strings.ToLower(url), "http://") && !strings.HasPrefix(strings.ToLower(url), "https://") {
@@ -2996,6 +2997,56 @@ func (s *BrowserbaseService) ExecuteAutonomously(ctx context.Context, url string
 						cy := int(node.Rect.Y + node.Rect.Height/2)
 						nextStep.Coordinate = []int{cx, cy}
 					}
+				}
+			}
+		}
+
+		// ── Tier 2 · Layer 1 grounding (shadow by default) ─────────────────
+		// Element-actions must resolve to an element that actually exists in the
+		// snapshot. In shadow mode we only LOG the verdict; in enforce mode an
+		// unanchored target is rewritten to a re-observe instead of executing a
+		// fabricated selector (the FC4/FC5 "element not found" class).
+		if gm := groundingMode(); gm != groundOff {
+			if strings.EqualFold(nextStep.Action, "no_match") {
+				// Only ACT on no_match in enforce mode. Shadow never requests it
+				// (prompt unchanged), so a stray no_match falls through to legacy
+				// handling — keeping shadow provably behavior-neutral.
+				if gm == groundEnforce {
+					groundNoMatchStreak++
+					fmt.Printf("[ground] planner no_match: target=%q (streak %d)\n", truncStr(nextStep.Target, 50), groundNoMatchStreak)
+					if groundNoMatchStreak >= 3 {
+						testRun.Status = "failed"
+						testRun.ErrorMessage = fmt.Sprintf("grounding: planner returned no_match %d× — no resolvable element for the goal (last target %q)", groundNoMatchStreak, truncStr(nextStep.Target, 60))
+						break
+					}
+					goalOverride = fmt.Sprintf("%s\n\nNote: you reported no_match for %q. Re-examine the VISIBLE INTERACTABLE ELEMENTS and pick a different concrete target by its Comet id, or take a preparatory step (scroll/navigate) to reveal it.", goal, nextStep.Target)
+					continue
+				}
+				fmt.Printf("[ground:shadow] planner emitted no_match (target=%q) — passing through to legacy handling\n", truncStr(nextStep.Target, 50))
+			} else {
+				validIDs := make(map[string]bool, len(cometMap))
+				for id := range cometMap {
+					validIDs[id] = true
+				}
+				if grounded, gstatus := s.classifyGrounding(session, nextStep, validIDs); !grounded {
+					if gm == groundEnforce {
+						groundNoMatchStreak++
+						fmt.Printf("[ground] step %d %s target=%q selector=%q → UNANCHORED (%s) — re-observing\n",
+							stepNum, nextStep.Action, truncStr(nextStep.Target, 40), truncStr(nextStep.Selector, 60), gstatus)
+						if groundNoMatchStreak >= 3 {
+							testRun.Status = "failed"
+							testRun.ErrorMessage = fmt.Sprintf("grounding: %d× consecutive unanchored targets — planner cannot resolve a real element (last %q via %q, %s)", groundNoMatchStreak, truncStr(nextStep.Description, 60), truncStr(nextStep.Selector, 50), gstatus)
+							fmt.Printf("⛔ %s\n", testRun.ErrorMessage)
+							break
+						}
+						goalOverride = fmt.Sprintf("%s\n\nIMPORTANT: your last action targeted %q via selector %q, but NO such element exists on the page. Do NOT invent selectors — choose a target from the VISIBLE INTERACTABLE ELEMENTS by its Comet id. If nothing matches, take a different step toward the goal.", goal, nextStep.Description, nextStep.Selector)
+						continue
+					}
+					// shadow: log what enforce WOULD do; behavior unchanged.
+					fmt.Printf("[ground:shadow] step %d %s target=%q selector=%q → would no_match (%s)\n",
+						stepNum, nextStep.Action, truncStr(nextStep.Target, 40), truncStr(nextStep.Selector, 60), gstatus)
+				} else if gm == groundEnforce && isElementAction(nextStep.Action) {
+					groundNoMatchStreak = 0 // a real element-action resolved — reset the stall counter
 				}
 			}
 		}

@@ -1962,6 +1962,16 @@ When you need to select a date in ANY calendar or date picker:
 			pageURL, prompt)
 	}
 
+	// Tier-2 Layer-1 grounding (enforce mode only): forbid invented selectors and
+	// require Comet-id targeting, with no_match as the escape hatch. In shadow/off
+	// mode the prompt is unchanged so the planner's natural invent-rate is measured.
+	if groundingMode() == groundEnforce {
+		prompt = "**GROUNDING RULE (MANDATORY — overrides any selector instruction below):** " +
+			"Target elements ONLY by their Comet id from the VISIBLE INTERACTABLE ELEMENTS list, i.e. selector \"[data-comet-id='N']\". " +
+			"Do NOT invent or guess CSS/XPath selectors. If NO listed element matches your intended target, return an action with " +
+			"\"action\":\"no_match\" plus \"target\" and \"reason\" describing what you wanted — never fabricate a selector.\n\n" + prompt
+	}
+
 	systemPrompt := `You are an autonomous browser automation agent with "Comet Architecture".
 Your task is to analyze the Comet Tree and decide the next action.
 
