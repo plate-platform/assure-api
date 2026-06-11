@@ -362,6 +362,12 @@ type ExportTestSuiteOutput struct {
 		Code      string `json:"code"`
 		Framework string `json:"framework"`
 		Language  string `json:"language"`
+		// Issue 2b — populated only for login-gated projects: a standalone
+		// Playwright auth fixture so the exported tests (which carry no inline
+		// login) run authenticated via storageState.
+		AuthSetup        string `json:"auth_setup,omitempty"`        // auth.setup.ts
+		PlaywrightConfig string `json:"playwright_config,omitempty"` // playwright.config.ts
+		AuthNote         string `json:"auth_note,omitempty"`
 	}
 }
 
@@ -386,6 +392,21 @@ func (s *Server) ExportTestSuite(ctx context.Context, input *ExportTestSuiteInpu
 	output.Body.Code = code
 	output.Body.Framework = "playwright"
 	output.Body.Language = input.Language
+
+	// Issue 2b: for a login-gated project, emit a Playwright auth fixture so the
+	// exported tests authenticate via storageState instead of inline login. The
+	// test bodies stay clean (login is handled by the runner at execution time and
+	// by this fixture on export).
+	if suite.ProjectID != "" {
+		if project, perr := s.services.DB.GetTestProject(suite.ProjectID); perr == nil && project.AuthConfig.IsAuthEnabled() {
+			authSetup, pwConfig := s.services.Exporter.PlaywrightAuthFixture(project.AuthConfig)
+			output.Body.AuthSetup = authSetup
+			output.Body.PlaywrightConfig = pwConfig
+			output.Body.AuthNote = "Login-gated project: save auth.setup.ts and playwright.config.ts alongside the test file. " +
+				"The config runs auth.setup.ts first (setup dependency) and applies the saved session to the tests. " +
+				"Provide credentials via the environment variables referenced in auth.setup.ts."
+		}
+	}
 	return output, nil
 }
 
@@ -476,6 +497,9 @@ func (s *Server) RunTestSuite(ctx context.Context, input *RunTestSuiteInput) (*R
 		runBase = context.WithValue(runBase, services.InterStepDelayKey{}, *input.Body.InterStepDelayMs)
 	}
 	runCtx, runCancel := context.WithCancel(runBase)
+	// Auto-login for login-gated projects (Issue 2a) — applied per case by the
+	// browser runner before each test's steps.
+	runCtx = s.withProjectAuth(runCtx, suite.ProjectID)
 	s.runMu.Lock()
 	s.runningTests[testRunID] = runCancel
 	s.runMu.Unlock()
@@ -870,6 +894,21 @@ type ExecuteTestCaseOutput struct {
 	}
 }
 
+// withProjectAuth wraps ctx so the runner logs in (auth_config) before executing
+// a login-gated project's tests. No-op when the project has no enabled
+// auth_config; on any lookup error the run proceeds unauthenticated.
+func (s *Server) withProjectAuth(ctx context.Context, projectID string) context.Context {
+	if projectID == "" || s.services.DB == nil {
+		return ctx
+	}
+	project, err := s.services.DB.GetTestProject(projectID)
+	if err != nil || project == nil || !project.AuthConfig.IsAuthEnabled() {
+		return ctx
+	}
+	authVars, _ := s.services.DB.GetVariablesMap(projectID, "")
+	return services.WithRunAuth(ctx, project.AuthConfig, authVars)
+}
+
 func (s *Server) ExecuteTestCase(ctx context.Context, input *ExecuteTestCaseInput) (*ExecuteTestCaseOutput, error) {
 	fmt.Printf("ExecuteTestCase called: test_case_id=%s\n", input.ID)
 	if s.services.DB == nil {
@@ -925,6 +964,9 @@ func (s *Server) ExecuteTestCase(ctx context.Context, input *ExecuteTestCaseInpu
 		runBase = context.WithValue(runBase, services.InterStepDelayKey{}, *input.Body.InterStepDelayMs)
 	}
 	runCtx, runCancel := context.WithCancel(runBase)
+	// Auto-login for login-gated projects (Issue 2a) — the browser runner logs
+	// in on the execution session before the test's steps.
+	runCtx = s.withProjectAuth(runCtx, projectID)
 	s.runMu.Lock()
 	s.runningTests[testRunID] = runCancel
 	s.runMu.Unlock()
@@ -1053,6 +1095,7 @@ func (s *Server) ExecuteTestCase(ctx context.Context, input *ExecuteTestCaseInpu
 		status := "passed"
 		var durationMs int64 = 0
 		var sessionID, streamURL string
+		var runErrMsg string // execution error (e.g. auto-login failure) surfaced on the run
 
 		// Route API test cases to the headless API runner — no browser needed
 		if services.IsAPITestCase(testCase) || testCase.TestType == "api" {
@@ -1062,6 +1105,7 @@ func (s *Server) ExecuteTestCase(ctx context.Context, input *ExecuteTestCaseInpu
 				fmt.Printf("API test case execution failed: %v\n", apiErr)
 				failedSteps = totalSteps
 				status = "failed"
+				runErrMsg = apiErr.Error()
 			} else if apiResult != nil {
 				passedSteps = apiResult.PassedSteps
 				failedSteps = apiResult.FailedSteps
@@ -1098,6 +1142,7 @@ func (s *Server) ExecuteTestCase(ctx context.Context, input *ExecuteTestCaseInpu
 				fmt.Printf("Test case execution failed: %v\n", err)
 				failedSteps = totalSteps
 				status = "failed"
+				runErrMsg = err.Error()
 			} else if result != nil {
 				passedSteps = result.PassedSteps
 				failedSteps = result.FailedSteps
@@ -1121,6 +1166,9 @@ func (s *Server) ExecuteTestCase(ctx context.Context, input *ExecuteTestCaseInpu
 		testRun.DurationMs = int(durationMs)
 		testRun.SessionID = sessionID
 		testRun.SessionReplay = streamURL
+		if runErrMsg != "" {
+			testRun.ErrorMessage = runErrMsg
+		}
 		if err := s.services.DB.UpdateTestRun(testRunID, testRun); err != nil {
 			fmt.Printf("Failed to update final test run status: %v\n", err)
 		}
@@ -1228,6 +1276,10 @@ func (s *Server) ReplayTestSteps(ctx context.Context, input *ReplayTestStepsInpu
 			}
 		}
 	}
+
+	// Auto-login for login-gated projects (Issue 2a) — the browser replay logs
+	// in once when it creates the session (no-op for API tests / no auth_config).
+	ctx = s.withProjectAuth(ctx, projectID)
 
 	// For API test cases, check the FULL test case (not just the subset)
 	// so that individual assert_api steps are correctly routed to the API runner.

@@ -71,6 +71,12 @@ func (s *BrowserbaseService) ApplyAuth(ctx context.Context, session *BrowserSess
 		return res
 	}
 
+	// Let the post-submit navigation/redirect settle before classifying. The
+	// success heuristic (and even PostLoginURLPattern) otherwise races the
+	// redirect and false-negatives with "login_page_still_visible" even when the
+	// login actually succeeded.
+	time.Sleep(2 * time.Second)
+
 	// Steps executed — classify the resulting surface.
 	strongConfigured := cfg.SuccessSelector != "" || cfg.PostLoginURLPattern != ""
 	passStrong := true
@@ -237,6 +243,63 @@ func (s *BrowserbaseService) currentURL(session *BrowserSession) string {
 	var u string
 	_ = chromedp.Run(ctx, chromedp.Location(&u))
 	return u
+}
+
+// ─── Runner auto-login (Issue 2a) ────────────────────────────────────────────
+//
+// For a login-gated project, the test runner logs in on the execution session
+// before running the test's steps — so generated/recorded tests stay clean (no
+// login in the body) yet run authenticated. The auth_config + resolved variables
+// ride on the run context; the browser execution methods call applyRunAuth right
+// after the session connects.
+
+type runAuthCtxKey struct{}
+
+type runAuth struct {
+	cfg  *models.ProjectAuthConfig
+	vars map[string]string
+}
+
+// WithRunAuth attaches a project's auth_config + resolved variables to ctx so the
+// runner authenticates the execution session before the test steps. No-op (ctx
+// returned unchanged) when auth is not enabled.
+func WithRunAuth(ctx context.Context, cfg *models.ProjectAuthConfig, vars map[string]string) context.Context {
+	if !cfg.IsAuthEnabled() {
+		return ctx
+	}
+	return context.WithValue(ctx, runAuthCtxKey{}, runAuth{cfg: cfg, vars: vars})
+}
+
+// applyRunAuth runs the configured login on `session` when the ctx carries
+// run-auth, returning a descriptive error if login fails so the caller can fail
+// the run cleanly. No-op when no auth is configured. Credentials are never
+// logged (ApplyAuth/ExecuteAuthStepsOnSession only log safe fields).
+func (s *BrowserbaseService) applyRunAuth(ctx context.Context, session *BrowserSession) error {
+	ra, ok := ctx.Value(runAuthCtxKey{}).(runAuth)
+	if !ok || !ra.cfg.IsAuthEnabled() {
+		return nil
+	}
+	fmt.Printf("[run-auth] authenticating session %s before test steps\n", session.ID)
+	res := s.ApplyAuth(ctx, session, ra.cfg, ra.vars)
+	if res.Status != models.AuthStatusFailed {
+		return nil
+	}
+	// The login STEPS ran, but success detection reports a failure. Distinguish a
+	// definitive failure (login could not run, hit a wall, or a configured strong
+	// signal explicitly missed) from the racy heuristic "login page still
+	// visible". With no SuccessSelector / PostLoginURLPattern configured,
+	// detection relies on a DOM heuristic that races the post-submit redirect and
+	// false-negatives even when login actually worked. Abort on definitive
+	// failures; for the racy heuristic, warn and PROCEED — the session cookie is
+	// set, the run navigates to the app, and the loop's own vision (or a
+	// downstream auth wall) surfaces a genuine failure. This mirrors how
+	// analyze/generate capture-anyway instead of aborting.
+	if res.FailureCode == models.AuthFailLoginPageStillVisible {
+		fmt.Printf("[run-auth] ⚠️ login not confirmed by heuristic (%s) — proceeding anyway; "+
+			"set a SuccessSelector or PostLoginURLPattern on the project for deterministic detection\n", res.FailureCode)
+		return nil
+	}
+	return fmt.Errorf("auto-login failed (%s): %s", res.FailureCode, res.Reason)
 }
 
 func (s *BrowserbaseService) selectorVisible(session *BrowserSession, sel string) bool {

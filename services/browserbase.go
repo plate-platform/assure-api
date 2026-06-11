@@ -530,6 +530,51 @@ func (s *BrowserbaseService) waitInterStepDelay(ctx context.Context, stepIndex i
 // cookie consent dialogs, image lightboxes, product photo galleries, modals,
 // and any fixed/absolute overlays covering the viewport.
 const JS_DISMISS_OVERLAYS = `(function(){
+	// 0. PROTECT app dialogs / active editors (Tier 1 fix).
+	// Overlay dismissal is a recovery heuristic for nuisance banners (cookie,
+	// newsletter, image lightbox). It must NEVER close an overlay the agent is
+	// actively using — a composer, login/edit modal, or a field being typed into.
+	// Bail out early if any such app surface is present; nuisance banners that
+	// coexist are handled later by the planner's own popup logic.
+	// A consent/cookie/marketing overlay is a nuisance, NOT an app surface — it
+	// must stay dismissible even if it uses role="dialog" or carries an input
+	// (newsletter email field). Identify by id/class signals or accept/reject-style
+	// buttons so the protect-guard below doesn't shield it.
+	function __isNuisance(el){
+		if(!el) return false;
+		var idc = ((el.id||'') + ' ' + (typeof el.className==='string'?el.className:'')).toLowerCase();
+		if (/onetrust|cookiebot|truste|cookie|consent|gdpr|ccpa|newsletter|subscribe|signup|promo|interstitial/.test(idc)) return true;
+		var nb = el.querySelectorAll('button, a, [role="button"]');
+		for (var __b = 0; __b < nb.length; __b++){
+			var __t = (nb[__b].textContent||'').trim().toLowerCase();
+			if (/^(accept|accept all|reject|reject all|deny|allow all|got it|no thanks|i agree|agree)$/.test(__t)) return true;
+		}
+		return false;
+	}
+	var __ae = document.activeElement;
+	if (__ae && (__ae.isContentEditable || /^(input|textarea|select)$/i.test(__ae.tagName || ''))) {
+		return 'protected: active input';
+	}
+	var __dlg = document.querySelector('[role="dialog"], [aria-modal="true"], dialog[open]');
+	if (__dlg && !__isNuisance(__dlg)) { var __dr = __dlg.getBoundingClientRect(); if (__dr.width > 0 && __dr.height > 0) return 'protected: app dialog'; }
+	// Large fixed/absolute high-z overlay that holds real input fields → app form
+	// modal (e.g. the post composer). Protect it too — these often lack a
+	// role="dialog" but are clearly interactive surfaces. Consent/newsletter
+	// overlays are excepted above so they stay dismissible.
+	var __ov = document.querySelectorAll('div, section, aside, form, dialog');
+	for (var __i = 0; __i < __ov.length; __i++) {
+		var __el = __ov[__i]; var __cs = window.getComputedStyle(__el);
+		if (__cs.position !== 'fixed' && __cs.position !== 'absolute') continue;
+		if ((parseInt(__cs.zIndex) || 0) < 10) continue;
+		var __rr = __el.getBoundingClientRect();
+		if (__rr.width <= 0 || __rr.height <= 0) continue;
+		if ((__rr.width * __rr.height) / (window.innerWidth * window.innerHeight) < 0.12) continue;
+		if (__isNuisance(__el)) continue;
+		if (__el.querySelector('textarea, [contenteditable="true"], input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"])')) {
+			return 'protected: form overlay';
+		}
+	}
+
 	// 1. Cookie/notification popups — match common dismiss button text
 	var btns = document.querySelectorAll('button, a, div[role="button"], span[role="button"]');
 	for (var j = 0; j < btns.length; j++) {
@@ -628,6 +673,158 @@ func (s *BrowserbaseService) dismissOverlays(chromeCtx context.Context) string {
 		time.Sleep(500 * time.Millisecond)
 	}
 	return result
+}
+
+// JS_OBSERVE_OVERLAYS returns a small JSON snapshot of page state used for
+// deterministic, state-based step verification (Tier 1). It reports the number
+// of visible app-dialog-like overlays (semantic dialogs, or large high-z
+// containers holding real input fields — e.g. a post composer) and whether
+// focus currently sits in an editable element. Comparing before/after an action
+// gives unambiguous success signals ("a modal appeared", "an input got focus")
+// without relying on screenshot diffing.
+const JS_OBSERVE_OVERLAYS = `(function(){
+	try {
+		var vw = window.innerWidth, vh = window.innerHeight;
+		function vis(el){ var r = el.getBoundingClientRect(); var cs = window.getComputedStyle(el); return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none'; }
+		var seen = 0;
+		var sem = document.querySelectorAll('[role="dialog"], [aria-modal="true"], dialog[open]');
+		for (var i = 0; i < sem.length; i++) { if (vis(sem[i])) seen++; }
+		if (seen === 0) {
+			var blocks = document.querySelectorAll('div, section, aside, form');
+			for (var j = 0; j < blocks.length; j++) {
+				var el = blocks[j]; var cs = window.getComputedStyle(el);
+				if (cs.position !== 'fixed' && cs.position !== 'absolute') continue;
+				if ((parseInt(cs.zIndex) || 0) < 10) continue;
+				if (!vis(el)) continue;
+				var r = el.getBoundingClientRect();
+				if ((r.width * r.height) / (vw * vh) < 0.12) continue;
+				if (el.querySelector('textarea, [contenteditable="true"], input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"])')) { seen++; break; }
+			}
+		}
+		var ae = document.activeElement;
+		var editable = !!(ae && (ae.isContentEditable || /^(input|textarea|select)$/i.test(ae.tagName || '')) && ae.type !== 'hidden');
+		return JSON.stringify({ dialogs: seen, editableFocus: editable, title: document.title || '', url: location.href });
+	} catch (e) { return '{"dialogs":0,"editableFocus":false,"title":"","url":""}'; }
+})()`
+
+// overlayObs is a snapshot of overlay/focus state for state-based verification.
+type overlayObs struct {
+	Dialogs       int    `json:"dialogs"`
+	EditableFocus bool   `json:"editableFocus"`
+	Title         string `json:"title"`
+	URL           string `json:"url"`
+}
+
+// observeOverlays evaluates JS_OBSERVE_OVERLAYS against the live session and
+// returns the parsed snapshot. Best-effort: returns a zero value on any error.
+func (s *BrowserbaseService) observeOverlays(session *BrowserSession) overlayObs {
+	var obs overlayObs
+	if session == nil || session.ChromeCtx == nil {
+		return obs
+	}
+	ctx, cancel := context.WithTimeout(session.ChromeCtx, 3*time.Second)
+	defer cancel()
+	var raw string
+	if err := chromedp.Run(ctx, chromedp.Evaluate(JS_OBSERVE_OVERLAYS, &raw)); err != nil {
+		return obs
+	}
+	_ = json.Unmarshal([]byte(raw), &obs)
+	return obs
+}
+
+// normalizeStateURL trims a trailing slash and fragment so two URLs that point
+// at the same page (e.g. "/x" vs "/x/" vs "/x#") compare equal in the no-op /
+// navigation guards.
+func normalizeStateURL(u string) string {
+	if i := strings.IndexByte(u, '#'); i >= 0 {
+		u = u[:i]
+	}
+	u = strings.TrimSuffix(u, "/")
+	return strings.TrimSpace(u)
+}
+
+// revealAndTypeComposer handles the collapsed-composer pattern (X / LinkedIn /
+// Reddit style): the visible "type target" is actually a TRIGGER — a placeholder
+// row or button that opens the real editor only when clicked. The autonomous
+// planner frequently tries to type into it directly and fails with "element not
+// found". This clicks the trigger whose visible text/placeholder is the longest
+// substring of the step's target, waits for the editor to open (the modal-protect
+// guard keeps it open), then types into the revealed textarea / contenteditable.
+// Best-effort: returns an error if no trigger or editor is found.
+// clickByTextMatch clicks the visible element whose text / placeholder /
+// aria-label is the longest substring of targetText. It is the fallback when an
+// action's selector or coordinates cannot resolve the target — common for
+// composer triggers and any element absent from the Comet Tree with no stable
+// selector. Returns true if it clicked something.
+func (s *BrowserbaseService) clickByTextMatch(ctx context.Context, session *BrowserSession, targetText string) bool {
+	if session == nil || session.ChromeCtx == nil || strings.TrimSpace(targetText) == "" {
+		return false
+	}
+	clickJS := fmt.Sprintf(`(function(){
+		function norm(s){return (s||'').toLowerCase().replace(/[^a-z0-9 ]/g,' ').replace(/\s+/g,' ').trim();}
+		function vis(el){var r=el.getBoundingClientRect();var cs=getComputedStyle(el);return r.width>40&&r.height>=10&&cs.visibility!=='hidden'&&cs.display!=='none';}
+		var target = norm(%q);
+		if(!target) return '';
+		var cands = document.querySelectorAll('textarea,[contenteditable],input,div[role="button"],button,div,span,p,a');
+		var best=null, bestLen=0;
+		for (var i=0;i<cands.length;i++){
+			var el=cands[i]; if(!vis(el)) continue;
+			var txt = el.getAttribute('placeholder') || el.getAttribute('aria-label') || el.textContent || '';
+			var sN = norm(txt);
+			if (sN.length>=5 && target.indexOf(sN)>=0 && sN.length>bestLen){ best=el; bestLen=sN.length; }
+		}
+		if(!best) return '';
+		best.click();
+		return 'clicked';
+	})()`, targetText)
+	var clicked string
+	if err := chromedp.Run(ctx, chromedp.Evaluate(clickJS, &clicked)); err != nil {
+		return false
+	}
+	return clicked != ""
+}
+
+func (s *BrowserbaseService) revealAndTypeComposer(ctx context.Context, session *BrowserSession, targetText, value string) error {
+	if session == nil || session.ChromeCtx == nil {
+		return fmt.Errorf("no session")
+	}
+	// 1) Click the trigger whose visible text/placeholder best matches the target.
+	if !s.clickByTextMatch(ctx, session, targetText) {
+		return fmt.Errorf("no composer trigger matching %q", targetText)
+	}
+	time.Sleep(1200 * time.Millisecond) // let the editor open / animate in
+
+	// 2) Type into the revealed editor: the largest visible textarea / contenteditable.
+	typeJS := fmt.Sprintf(`(function(){
+		function vis(el){var r=el.getBoundingClientRect();var cs=getComputedStyle(el);return r.width>0&&r.height>0&&cs.visibility!=='hidden'&&cs.display!=='none';}
+		var eds = Array.prototype.slice.call(document.querySelectorAll('textarea,[contenteditable="true"]')).filter(vis);
+		if(eds.length===0) return '';
+		eds.sort(function(a,b){var ra=a.getBoundingClientRect(),rb=b.getBoundingClientRect();return (rb.width*rb.height)-(ra.width*ra.height);});
+		var el = eds[0]; el.focus();
+		var val = %q;
+		if (el.tagName==='TEXTAREA' || el.tagName==='INPUT'){
+			var proto = el.tagName==='TEXTAREA'?window.HTMLTextAreaElement.prototype:window.HTMLInputElement.prototype;
+			var setter = Object.getOwnPropertyDescriptor(proto,'value').set;
+			setter.call(el,val);
+			el.dispatchEvent(new Event('input',{bubbles:true}));
+			el.dispatchEvent(new Event('change',{bubbles:true}));
+			return 'typed';
+		}
+		el.textContent='';
+		if (document.execCommand) document.execCommand('insertText', false, val);
+		if(!el.textContent){ el.textContent = val; }
+		el.dispatchEvent(new Event('input',{bubbles:true}));
+		return 'typed';
+	})()`, value)
+	var typed string
+	if err := chromedp.Run(ctx, chromedp.Evaluate(typeJS, &typed)); err != nil {
+		return err
+	}
+	if typed == "" {
+		return fmt.Errorf("composer editor not revealed after clicking trigger")
+	}
+	fmt.Printf("  ✍️ Collapsed-composer recovery: revealed editor and typed %q\n", value)
+	return nil
 }
 
 // CreateSession creates a new browser session (local or cloud)
@@ -2415,6 +2612,12 @@ func (s *BrowserbaseService) ExecuteAutonomously(ctx context.Context, url string
 		return nil, nil, fmt.Errorf("failed to connect to browser: %w", err)
 	}
 
+	// Auto-login (Issue 2a) for autopilot/autonomous runs — authenticate the
+	// session before the autonomous loop, same as the deterministic runner.
+	if err := s.applyRunAuth(ctx, session); err != nil {
+		return nil, nil, err
+	}
+
 	// ── Initialize test run state ──────────────────────────────────────────
 	startedAt := time.Now()
 	testRun := &models.TestRun{
@@ -2806,6 +3009,7 @@ func (s *BrowserbaseService) ExecuteAutonomously(ctx context.Context, url string
 		var urlBeforeAction string
 		chromedp.Run(session.ChromeCtx, chromedp.Location(&urlBeforeAction))
 		beforeScreenshot := screenshot
+		overlaysBefore := s.observeOverlays(session)
 
 		// Execute the action with a 180s timeout
 		stepCtx, stepCancel := context.WithTimeout(session.ChromeCtx, 180*time.Second)
@@ -2948,6 +3152,20 @@ func (s *BrowserbaseService) ExecuteAutonomously(ctx context.Context, url string
 			}
 
 			executionErr = s.executeRobustType(stepCtx, useSelector, valueToType)
+			if executionErr != nil {
+				// Collapsed-composer recovery: the target may be a trigger (placeholder
+				// row / button) that opens the real editor only on click — typing into
+				// it directly fails with "element not found". Reveal it and type.
+				target := nextStep.Target
+				if strings.TrimSpace(target) == "" {
+					target = nextStep.Description
+				}
+				if rerr := s.revealAndTypeComposer(stepCtx, session, target, valueToType); rerr == nil {
+					executionErr = nil
+				} else {
+					fmt.Printf("  ⚠️ composer reveal failed: %v\n", rerr)
+				}
+			}
 			if executionErr == nil && submitAfterType {
 				chromedp.Run(stepCtx, chromedp.KeyEvent("\r"))
 				time.Sleep(2 * time.Second)
@@ -3055,7 +3273,50 @@ func (s *BrowserbaseService) ExecuteAutonomously(ctx context.Context, url string
 			needsVerification := actionLower == "click" || actionLower == "type" || actionLower == "fill" ||
 				actionLower == "navigate" || (actionLower == "press_key" && strings.Contains(strings.ToLower(nextStep.Value), "enter"))
 
-			if needsVerification && s.aiService != nil && len(beforeScreenshot) > 0 && len(afterScreenshot) > 0 {
+			// ── Tier 1: deterministic state-based verification (precedes pixel diff) ──
+			// A new app modal/dialog appearing, the URL changing, or focus moving
+			// into an input are unambiguous success signals. Accept them directly and
+			// skip the screenshot-diff verifier (which is overfit to e-commerce/flight
+			// flows and false-fails generic apps) plus its destructive overlay-dismiss
+			// recovery. This is what keeps a just-opened composer/modal from being torn
+			// down on the very step that opened it.
+			overlaysAfter := s.observeOverlays(session)
+			stateURLChanged := normalizeStateURL(urlAfterAction) != normalizeStateURL(urlBeforeAction)
+			// A dialog appearing OR closing is a real effect: opening a composer
+			// (appear) and submitting/closing it via Post/Save/Cancel (close) both
+			// change the count. Either direction means the action did something.
+			dialogStateChanged := overlaysAfter.Dialogs != overlaysBefore.Dialogs
+			focusEnteredInput := overlaysAfter.EditableFocus && !overlaysBefore.EditableFocus
+			// Text entered while a dialog is open (a multi-field modal) has no
+			// before/after frame delta on the 2nd+ field — treat "typed with a dialog
+			// present and no execution error" as success (review issue 3/5).
+			typedIntoModal := (actionLower == "type" || actionLower == "fill") && overlaysAfter.Dialogs >= 1
+			// Commerce-completion clicks are ambiguous when a modal appears (an
+			// upsell/cross-sell interstitial is NOT "added to bag") — let the tuned
+			// visual verifier judge those rather than the dialog signal alone (review
+			// issue 1/4).
+			descLower := strings.ToLower(nextStep.Description + " " + nextStep.Target)
+			isCommerceIntent := strings.Contains(descLower, "add to bag") || strings.Contains(descLower, "add to cart") ||
+				strings.Contains(descLower, "buy now") || strings.Contains(descLower, "checkout") ||
+				strings.Contains(descLower, "place order") || strings.Contains(descLower, "select size") ||
+				strings.Contains(descLower, "add to wishlist") || strings.Contains(descLower, "find flights") ||
+				strings.Contains(descLower, "proceed to")
+			passState := stateURLChanged || focusEnteredInput || typedIntoModal || (dialogStateChanged && !isCommerceIntent)
+
+			if needsVerification && passState {
+				signal := "URL changed"
+				switch {
+				case typedIntoModal:
+					signal = "text entered in open dialog"
+				case dialogStateChanged && overlaysAfter.Dialogs > overlaysBefore.Dialogs:
+					signal = "modal/dialog appeared"
+				case dialogStateChanged:
+					signal = "modal/dialog closed"
+				case focusEnteredInput:
+					signal = "input focused"
+				}
+				fmt.Printf("  ✅ State verification passed (%s) — skipping visual diff + recovery\n", signal)
+			} else if needsVerification && s.aiService != nil && len(beforeScreenshot) > 0 && len(afterScreenshot) > 0 {
 				verifyCtx, verifyCancel := context.WithTimeout(ctx, 45*time.Second)
 				success, reason, verifyErr := s.aiService.VerifyStepCompletion(
 					verifyCtx, nextStep.Description, nextStep.Action,
@@ -4702,6 +4963,13 @@ func (s *BrowserbaseService) ExecuteStepsOnSession(ctx context.Context, steps []
 			s.StopSession(session.ID)
 			return nil, fmt.Errorf("chromedp.Run validation failed: %w", err)
 		}
+
+		// Auto-login (Issue 2a) on a freshly-created session — a reused session
+		// (sessionID != "") is already authenticated from its first run.
+		if err := s.applyRunAuth(ctx, session); err != nil {
+			s.StopSession(session.ID)
+			return nil, err
+		}
 	}
 
 	// If NOT keeping session, clean up on exit
@@ -4806,6 +5074,12 @@ func (s *BrowserbaseService) ExecuteTestCase(ctx context.Context, testCase *mode
 		return nil, fmt.Errorf("chromedp.Run validation failed - context may not have executor: %w", err)
 	}
 	fmt.Printf("✓ ChromeCtx validated - executor present\n")
+
+	// Auto-login (Issue 2a): if the project is login-gated, authenticate this
+	// session before running the test's steps. Login failure fails the run.
+	if err := s.applyRunAuth(ctx, session); err != nil {
+		return nil, err
+	}
 
 	startedAt := time.Now()
 

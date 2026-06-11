@@ -478,6 +478,9 @@ func (s *Server) ExecuteAutonomous(ctx context.Context, input *ExecuteAutonomous
 			ProjectID: projectID,
 			RunID:     capturedTestRunID,
 		})
+		// Auto-login for login-gated projects (Issue 2a) — autopilot/autonomous
+		// runs authenticate before the loop, same as deterministic test runs.
+		bgCtx = s.withProjectAuth(bgCtx, projectID)
 
 		testRun, steps, err := s.services.Browserbase.ExecuteAutonomously(bgCtx, urlToExecute, goal, maxSteps, browserType, onStepComplete)
 		if err != nil {

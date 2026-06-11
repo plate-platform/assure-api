@@ -1951,6 +1951,17 @@ When you need to select a date in ANY calendar or date picker:
 - ONLY scroll if you have already waited AND the screenshot shows content below the fold.
 - NEVER scroll more than 2 times in a row without trying a different action type.`, time.Now().Format("2006-01-02"), goal, stepsHistory.String(), treeElementCount, cometTreeJSON, treeElementCount, openTabsJSON, kbContent)
 
+	// Tier 1 (no-op navigation guard): surface the current URL to the planner and
+	// forbid re-navigating to the page it is already on. This is the root of the
+	// "click Dashboard while already on Dashboard" flap — the agent kept emitting a
+	// navigation step that can never change anything. Prepended so it sits in the
+	// planner's high-priority leading context.
+	if pageURL != "" {
+		prompt = fmt.Sprintf("**CURRENT PAGE URL:** %s\n"+
+			"**NAVIGATION RULE:** Do NOT emit a `navigate` action whose target URL equals the CURRENT PAGE URL above, and do NOT re-click the navigation link for the exact page you are already on when it would change nothing. Clicking a navigation link IS fine when it changes the view — even if the URL stays the same (common in single-page apps). When already on the target page, proceed to the next action that advances the goal.\n\n%s",
+			pageURL, prompt)
+	}
+
 	systemPrompt := `You are an autonomous browser automation agent with "Comet Architecture".
 Your task is to analyze the Comet Tree and decide the next action.
 
