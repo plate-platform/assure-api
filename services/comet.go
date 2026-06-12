@@ -1,5 +1,41 @@
 package services
 
+import (
+	"os"
+	"strings"
+)
+
+// treeV2Enabled reports whether the V2 comet-tree extraction is on
+// (ASSURE_TREE_V2: dialog context + occlusion dropping + clickable
+// noise-filter relaxation + contenteditable marking). Default ON — verified
+// against the create-post modal flow (shadow + enforce) and a non-modal
+// regression flow; set ASSURE_TREE_V2=off to fall back to the legacy
+// extractor.
+func treeV2Enabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("ASSURE_TREE_V2"))) {
+	case "0", "off", "false", "disabled":
+		return false
+	}
+	return true
+}
+
+// jsExtractTree and jsInjectMarkers return the extraction scripts with the
+// V2 toggle substituted in. The script consts default to V1 behavior
+// (TREE_V2 = false) so direct uses stay bit-identical to legacy.
+func jsExtractTree() string {
+	if treeV2Enabled() {
+		return strings.Replace(JS_EXTRACT_TREE, "var TREE_V2 = false;", "var TREE_V2 = true;", 1)
+	}
+	return JS_EXTRACT_TREE
+}
+
+func jsInjectMarkers() string {
+	if treeV2Enabled() {
+		return strings.Replace(JS_INJECT_MARKERS, "var TREE_V2 = false;", "var TREE_V2 = true;", 1)
+	}
+	return JS_INJECT_MARKERS
+}
+
 // JS_COMET_INIT is injected via Page.AddScriptToEvaluateOnNewDocument.
 // It sets up a MutationObserver that stamps data-comet-id on EVERY element
 // at creation time — before the page renders. No scroll needed to discover elements.
@@ -75,6 +111,9 @@ const JS_INJECT_MARKERS = `
 	// Sync counter with MutationObserver (or start fresh if init script didn't fire)
 	if (typeof window.__cometCounter === 'undefined') window.__cometCounter = 0;
 
+	// Substituted to true by jsInjectMarkers() when ASSURE_TREE_V2 is on.
+	var TREE_V2 = false;
+
 	// Force same-tab navigation
 	document.querySelectorAll('a[target="_blank"]').forEach(function(el) { el.setAttribute('target', '_self'); });
 
@@ -103,6 +142,15 @@ const JS_INJECT_MARKERS = `
 	var formElements = document.querySelectorAll('input, textarea, select');
 	for (var i = 0; i < formElements.length && markedCount < MAX_ELEMENTS; i++) {
 		markElement(formElements[i]);
+	}
+
+	// PASS 1.2 (V2): contenteditable editors — input-like surfaces the
+	// MutationObserver can miss and that no other pass matches when empty.
+	if (TREE_V2) {
+		var editableElements = document.querySelectorAll('[contenteditable=""], [contenteditable="true"]');
+		for (var i = 0; i < editableElements.length && markedCount < MAX_ELEMENTS; i++) {
+			markElement(editableElements[i]);
+		}
 	}
 
 	// PASS 1.5: Class-based high-priority buttons (pdp-button, btn, add-to-bag, add-to-cart, etc.)
@@ -452,6 +500,60 @@ const JS_EXTRACT_TREE = `
 		return true;
 	}
 
+	// V2 (ASSURE_TREE_V2) dialog-context + occlusion machinery. TREE_V2 is
+	// substituted to true by jsExtractTree() when the flag is on; with it
+	// false this script behaves exactly like the legacy extractor.
+	var TREE_V2 = false;
+
+	// Open-dialog detection mirrors JS_OBSERVE_OVERLAYS: semantic dialogs
+	// first, else one composer-style overlay (large fixed/absolute high-z
+	// container holding a real input).
+	var openDialogs = [];
+	if (TREE_V2) {
+		document.querySelectorAll('[role="dialog"], [aria-modal="true"], dialog[open]').forEach(function(d) {
+			var dr = d.getBoundingClientRect();
+			if (dr.width > 0 && dr.height > 0 && isCSSVisible(d)) openDialogs.push(d);
+		});
+		if (openDialogs.length === 0) {
+			var blocks = document.querySelectorAll('div, section, aside, form');
+			for (var bi = 0; bi < blocks.length; bi++) {
+				var bel = blocks[bi]; var bcs = window.getComputedStyle(bel);
+				if (bcs.position !== 'fixed' && bcs.position !== 'absolute') continue;
+				if ((parseInt(bcs.zIndex) || 0) < 10) continue;
+				if (!isCSSVisible(bel)) continue;
+				var brr = bel.getBoundingClientRect();
+				if ((brr.width * brr.height) / (window.innerWidth * window.innerHeight) < 0.12) continue;
+				if (bel.querySelector('textarea, [contenteditable=""], [contenteditable="true"], input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"])')) { openDialogs.push(bel); break; }
+			}
+		}
+	}
+	function inOpenDialog(el) {
+		// Walk up through shadow boundaries so shadow content hosted inside a
+		// dialog still counts as in-dialog.
+		for (var e = el; e; ) {
+			for (var di = 0; di < openDialogs.length; di++) { if (openDialogs[di].contains(e)) return true; }
+			var root = e.getRootNode ? e.getRootNode() : null;
+			e = root && root.host ? root.host : null;
+		}
+		return false;
+	}
+	// Center-point occlusion. Offscreen centers return false — unknown is NOT
+	// occluded; below-fold elements must stay in the tree.
+	function isOccluded(el, rect) {
+		var cx = rect.x + rect.width / 2, cy = rect.y + rect.height / 2;
+		if (cx < 0 || cy < 0 || cx >= window.innerWidth || cy >= window.innerHeight) return false;
+		var t = document.elementFromPoint(cx, cy);
+		if (!t) return false;
+		// Walk el up through shadow boundaries so shadow content is not
+		// reported as occluded by its own host.
+		for (var e = el; e; ) {
+			if (e === t || t.contains(e) || e.contains(t)) return false;
+			var root = e.getRootNode ? e.getRootNode() : null;
+			e = root && root.host ? root.host : null;
+		}
+		return true;
+	}
+
 	function collectMarked(root) {
 		// 1. Collect from this root
 		const elements = root.querySelectorAll('[data-comet-id]');
@@ -466,22 +568,60 @@ const JS_EXTRACT_TREE = `
 			text = text.replace(/\s+/g, ' ').trim().slice(0, 100); // Limit length
 
 			// Get useful attributes
-			const role = el.getAttribute('role') || el.tagName.toLowerCase();
+			const tagLower = el.tagName.toLowerCase();
+			let role = el.getAttribute('role') || tagLower;
 			const ariaLabel = el.getAttribute('aria-label') || "";
 			const name = el.getAttribute('name') || "";
-			const placeholder = el.getAttribute('placeholder') || "";
+			let placeholder = el.getAttribute('placeholder') || "";
 			const inputType = el.getAttribute('type') || "";
-			
+
+			// V2: contenteditable editors are input-like — give them a textbox
+			// role + a synthesized placeholder so the planner can type into
+			// them by comet id.
+			const ceAttr = el.getAttribute('contenteditable');
+			const isEditable = TREE_V2 && (ceAttr === '' || ceAttr === 'true');
+			if (isEditable) {
+				if (!el.getAttribute('role')) role = 'textbox';
+				if (!placeholder) placeholder = el.getAttribute('data-placeholder') || el.getAttribute('aria-placeholder') || '';
+			}
+
 			// Filter noise (empty non-inputs) — include elements with placeholder
-			if (!text && !ariaLabel && !name && !placeholder && role !== 'input' && role !== 'select') return;
+			if (!text && !ariaLabel && !name && !placeholder && role !== 'input' && role !== 'select') {
+				if (!TREE_V2) return;
+				// V2: keep genuinely clickable/editable controls (icon-only
+				// buttons, contenteditable editors) and synthesize a label hint.
+				const clickableCtl = isEditable || role === 'textbox' || role === 'button' || role === 'link' ||
+					tagLower === 'button' || tagLower === 'a' || tagLower === 'textarea' || el.hasAttribute('onclick');
+				if (!clickableCtl) return;
+				text = (el.getAttribute('title') || '').trim();
+				if (!text) {
+					const altImg = el.querySelector('img[alt]');
+					if (altImg) text = (altImg.getAttribute('alt') || '').trim();
+				}
+				if (!text && typeof el.className === 'string' && el.className) {
+					// Last resort: leading class tokens as a label hint (e.g. "post-edit-btn")
+					text = el.className.trim().split(/\s+/).slice(0, 2).join(' ');
+				}
+				text = text.slice(0, 60);
+			}
+
+			const rect = el.getBoundingClientRect();
+
+			// V2: with a modal/dialog open, drop nodes occluded behind its
+			// backdrop entirely (they are not clickable) and tag everything
+			// else with dialog context so duplicate labels disambiguate.
+			let nodeInDialog = false;
+			if (TREE_V2 && openDialogs.length > 0) {
+				nodeInDialog = inOpenDialog(el);
+				if (!nodeInDialog && isOccluded(el, rect)) return;
+			}
 
 			// Generate robust selector UP FRONT
 			const robustSelector = getRobustSelector(el);
-			const rect = el.getBoundingClientRect();
 
-			tree.push({
+			const node = {
 				id: id,
-				tag: el.tagName.toLowerCase(),
+				tag: tagLower,
 				role: role,
 				text: text,
 				label: ariaLabel || name,
@@ -494,7 +634,11 @@ const JS_EXTRACT_TREE = `
 					width: rect.width,
 					height: rect.height
 				}
-			});
+			};
+			if (TREE_V2 && openDialogs.length > 0) {
+				node.inDialog = nodeInDialog;
+			}
+			tree.push(node);
 		});
 
 		// 2. Recurse into Shadow Roots to find their marked elements
@@ -508,6 +652,85 @@ const JS_EXTRACT_TREE = `
 
 	collectMarked(document);
 	return JSON.stringify(tree);
+})()
+`
+
+// JS_TREE_DEBUG_GROUND_TRUTH is a diagnostic snapshot (ASSURE_TREE_DEBUG=1).
+// Independently of JS_EXTRACT_TREE it records every interactable-looking
+// element with the ground-truth signals the extraction pass is audited
+// against: comet-id present?, CSS-visible?, inside an open dialog?, occluded
+// at its center point?. Comparing it offline with the extracted tree
+// classifies each control as missing / undisambiguated / occluded.
+const JS_TREE_DEBUG_GROUND_TRUTH = `
+(function() {
+	function vis(el) {
+		if (el.checkVisibility) return el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
+		var r = el.getBoundingClientRect();
+		return r.width > 0 && r.height > 0;
+	}
+	// Open-dialog detection mirrors JS_OBSERVE_OVERLAYS: semantic dialogs
+	// first, else one composer-style overlay (large fixed/absolute high-z
+	// container holding a real input).
+	var dialogs = [];
+	document.querySelectorAll('[role="dialog"], [aria-modal="true"], dialog[open]').forEach(function(d) {
+		if (vis(d)) dialogs.push(d);
+	});
+	if (dialogs.length === 0) {
+		var blocks = document.querySelectorAll('div, section, aside, form');
+		for (var i = 0; i < blocks.length; i++) {
+			var b = blocks[i]; var cs = window.getComputedStyle(b);
+			if (cs.position !== 'fixed' && cs.position !== 'absolute') continue;
+			if ((parseInt(cs.zIndex) || 0) < 10) continue;
+			if (!vis(b)) continue;
+			var br = b.getBoundingClientRect();
+			if ((br.width * br.height) / (window.innerWidth * window.innerHeight) < 0.12) continue;
+			if (b.querySelector('textarea, [contenteditable=""], [contenteditable="true"], input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"])')) { dialogs.push(b); break; }
+		}
+	}
+	function inDialog(el) {
+		for (var i = 0; i < dialogs.length; i++) { if (dialogs[i].contains(el)) return true; }
+		return false;
+	}
+	function occluded(el) {
+		var r = el.getBoundingClientRect();
+		var cx = r.x + r.width / 2, cy = r.y + r.height / 2;
+		if (cx < 0 || cy < 0 || cx >= window.innerWidth || cy >= window.innerHeight) return 'offscreen';
+		var t = document.elementFromPoint(cx, cy);
+		if (!t) return true;
+		return !(el === t || el.contains(t) || t.contains(el));
+	}
+	var seen = [], items = [];
+	function collect(el) {
+		if (seen.indexOf(el) !== -1) return;
+		seen.push(el);
+		var r = el.getBoundingClientRect();
+		if (r.width <= 0 || r.height <= 0) return;
+		var text = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 60);
+		items.push({
+			tag: el.tagName.toLowerCase(),
+			role: el.getAttribute('role') || '',
+			classes: (typeof el.className === 'string' ? el.className : '').slice(0, 80),
+			cometId: el.getAttribute('data-comet-id'),
+			text: text,
+			ariaLabel: el.getAttribute('aria-label') || '',
+			placeholder: el.getAttribute('placeholder') || '',
+			contenteditable: el.getAttribute('contenteditable'),
+			cssVisible: vis(el),
+			inDialog: inDialog(el),
+			occluded: occluded(el),
+			rect: { x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height) }
+		});
+	}
+	document.querySelectorAll('button, a, input, textarea, select, [role="button"], [role="link"], [role="textbox"], [contenteditable=""], [contenteditable="true"], [onclick]').forEach(collect);
+	var maybeClickable = document.querySelectorAll('div, span, section, main, p, label');
+	for (var i = 0; i < maybeClickable.length && items.length < 400; i++) {
+		if (window.getComputedStyle(maybeClickable[i]).cursor === 'pointer') collect(maybeClickable[i]);
+	}
+	return JSON.stringify({
+		url: location.href,
+		dialogCount: dialogs.length,
+		items: items.slice(0, 400)
+	});
 })()
 `
 

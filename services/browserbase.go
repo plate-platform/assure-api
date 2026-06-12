@@ -21,6 +21,7 @@ import (
 	"math/rand"
 	"net/http"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -32,9 +33,9 @@ import (
 	"github.com/chromedp/cdproto/page"
 	"github.com/chromedp/cdproto/target"
 	"github.com/chromedp/chromedp"
-	"github.com/plate-platform/assure-api/internal/agents"
 	"github.com/plate-platform/assure-api/config"
 	"github.com/plate-platform/assure-api/drivers"
+	"github.com/plate-platform/assure-api/internal/agents"
 	"github.com/plate-platform/assure-api/models"
 )
 
@@ -57,8 +58,8 @@ type FrameworkRuntimeAdapter interface {
 
 // BrowserbaseService handles cloud browser automation
 type BrowserbaseService struct {
-	config         *config.Config
-	db             drivers.Storage
+	config *config.Config
+	db     drivers.Storage
 	// aiService — Plan 03 final phase. Switched from *AIService to
 	// drivers.AIProvider so the autonomous loop dispatches through the
 	// registry abstraction. The OSS Manager wraps the legacy *AIService in
@@ -732,6 +733,29 @@ func (s *BrowserbaseService) observeOverlays(session *BrowserSession) overlayObs
 	return obs
 }
 
+// dumpTreeDebug writes the extracted comet tree plus an independent DOM
+// ground-truth snapshot (JS_TREE_DEBUG_GROUND_TRUTH) to one JSON file per
+// step. Diagnostic only — enabled via ASSURE_TREE_DEBUG=1; best-effort.
+func (s *BrowserbaseService) dumpTreeDebug(chromeCtx context.Context, dir string, iter int, step int, cometTreeJSON string) {
+	var groundTruth string
+	gtCtx, cancel := context.WithTimeout(chromeCtx, 10*time.Second)
+	_ = chromedp.Run(gtCtx, chromedp.Evaluate(JS_TREE_DEBUG_GROUND_TRUTH, &groundTruth))
+	cancel()
+	if cometTreeJSON == "" {
+		cometTreeJSON = "[]"
+	}
+	if groundTruth == "" {
+		groundTruth = "{}"
+	}
+	path := filepath.Join(dir, fmt.Sprintf("iter-%02d-step-%02d.json", iter, step))
+	payload := fmt.Sprintf("{\"iter\":%d,\"step\":%d,\"tree\":%s,\"ground_truth\":%s}", iter, step, cometTreeJSON, groundTruth)
+	if err := os.WriteFile(path, []byte(payload), 0o644); err != nil {
+		fmt.Printf("⚠️ tree-debug: write %s failed: %v\n", path, err)
+		return
+	}
+	fmt.Printf("🌳 tree-debug: wrote %s\n", path)
+}
+
 // normalizeStateURL trims a trailing slash and fragment so two URLs that point
 // at the same page (e.g. "/x" vs "/x/" vs "/x#") compare equal in the no-op /
 // navigation guards.
@@ -897,6 +921,16 @@ func (s *BrowserbaseService) createHeadlessSession(ctx context.Context) (*Browse
 		fmt.Printf("⚠️  Comet init script (headless) warning: %v\n", err)
 	}
 
+	// Settle instrumentation (Layer 2): in-flight request counter + mutation
+	// tracking for the settle gate. Idempotent; also lazily installed per
+	// capture for pages loaded before this registration.
+	if err := chromedp.Run(chromeCtx, chromedp.ActionFunc(func(ctx context.Context) error {
+		_, err := page.AddScriptToEvaluateOnNewDocument(JS_SETTLE_INIT).Do(ctx)
+		return err
+	})); err != nil {
+		fmt.Printf("⚠️  Settle init script (headless) warning: %v\n", err)
+	}
+
 	session := &BrowserSession{
 		ID:          sessionID,
 		Status:      "active",
@@ -1059,6 +1093,16 @@ func (s *BrowserbaseService) createLocalSession(ctx context.Context) (*BrowserSe
 		fmt.Printf("⚠️  Comet init script injection warning: %v\n", err)
 	} else {
 		fmt.Println("✓ Comet MutationObserver injected (persistent across navigations)")
+	}
+
+	// Settle instrumentation (Layer 2): in-flight request counter + mutation
+	// tracking for the settle gate. Idempotent; also lazily installed per
+	// capture for pages loaded before this registration.
+	if err := chromedp.Run(chromeCtx, chromedp.ActionFunc(func(ctx context.Context) error {
+		_, err := page.AddScriptToEvaluateOnNewDocument(JS_SETTLE_INIT).Do(ctx)
+		return err
+	})); err != nil {
+		fmt.Printf("⚠️  Settle init script injection warning: %v\n", err)
 	}
 
 	// Intercept new tab/window creation via CDP and redirect to the same tab.
@@ -2646,6 +2690,20 @@ func (s *BrowserbaseService) ExecuteAutonomously(ctx context.Context, url string
 	goalOverride := ""
 	groundNoMatchStreak := 0 // Tier-2 Layer-1: consecutive unanchored/no_match targets (enforce mode)
 
+	// Layer 3 — progress guard (FC2/FC12): folds no-op flaps + no_match/heal
+	// livelocks into one stall bucket and stops with a precise reason instead
+	// of burning silently to maxSteps. Gated by ASSURE_PROGRESS_GUARD.
+	pgMode := progressGuardMode()
+	guard := newProgressGuard()
+	// recordGuardStop records the progress_stalled flag + reason on the run.
+	// Callers break the loop themselves (break can't cross a closure).
+	recordGuardStop := func(reason string) {
+		testRun.Flags = append(testRun.Flags, models.RunFlag{Kind: "progress_stalled", Reason: reason, StepNumber: len(executedSteps) + 1})
+		testRun.Status = "failed"
+		testRun.ErrorMessage = "progress stalled: " + reason
+		fmt.Printf("⛔ [progress-guard] %s — stopping\n", reason)
+	}
+
 	// ── 2. NAVIGATE TO URL ─────────────────────────────────────────────────
 	if !strings.HasPrefix(strings.ToLower(url), "http://") && !strings.HasPrefix(strings.ToLower(url), "https://") {
 		url = "https://" + url
@@ -2751,6 +2809,27 @@ func (s *BrowserbaseService) ExecuteAutonomously(ctx context.Context, url string
 		ID       string
 		Selector string
 		Rect     Rect
+		// Element identity from the snapshot — consumed by Layer-4 freezing.
+		Tag         string
+		Role        string
+		Text        string
+		Label       string
+		Placeholder string
+		InputType   string
+	}
+
+	// Tree-extraction diagnostics (ASSURE_TREE_DEBUG=1): dump the extracted
+	// comet tree plus an independent DOM ground-truth snapshot per step so
+	// extraction gaps can be audited offline.
+	treeDebugDir := ""
+	treeDebugIter := 0
+	if os.Getenv("ASSURE_TREE_DEBUG") == "1" {
+		// Suffix avoids dir collisions between runs started in the same second.
+		d := filepath.Join(os.TempDir(), "assure-tree-debug", fmt.Sprintf("%s-%04d", time.Now().Format("20060102-150405"), rand.Intn(10000)))
+		if err := os.MkdirAll(d, 0o755); err == nil {
+			treeDebugDir = d
+			fmt.Printf("🌳 tree-debug: dumping per-step trees to %s\n", d)
+		}
 	}
 
 	for len(executedSteps) < maxSteps {
@@ -2775,24 +2854,31 @@ func (s *BrowserbaseService) ExecuteAutonomously(ctx context.Context, url string
 		s.dismissOverlays(session.ChromeCtx)
 
 		// ── 3a. OBSERVE — screenshot + DOM tree ────────────────────────────
-		// Wait for page readiness
-		var readyState string
-		readyCtx, readyCancel := context.WithTimeout(session.ChromeCtx, 5*time.Second)
-		chromedp.Run(readyCtx, chromedp.Evaluate(`document.readyState`, &readyState))
-		readyCancel()
-		if readyState != "complete" {
-			loadCtx, loadCancel := context.WithTimeout(session.ChromeCtx, 10*time.Second)
-			chromedp.Run(loadCtx, chromedp.WaitReady("body"))
-			loadCancel()
-			time.Sleep(2 * time.Second)
+		// Wait for page readiness. With Layer-2 state verification active this
+		// is the settle gate, loop-wide (FC3): readyState + in-flight requests
+		// + DOM quiet outside live regions, capped. Legacy bare readyState
+		// poll otherwise.
+		if stateVerifyMode() != svOff {
+			s.captureObservedState(session, "observe")
+		} else {
+			var readyState string
+			readyCtx, readyCancel := context.WithTimeout(session.ChromeCtx, 5*time.Second)
+			chromedp.Run(readyCtx, chromedp.Evaluate(`document.readyState`, &readyState))
+			readyCancel()
+			if readyState != "complete" {
+				loadCtx, loadCancel := context.WithTimeout(session.ChromeCtx, 10*time.Second)
+				chromedp.Run(loadCtx, chromedp.WaitReady("body"))
+				loadCancel()
+				time.Sleep(2 * time.Second)
+			}
 		}
 
 		// Inject Comet markers and extract accessibility tree
 		var cometTreeJSON string
 		captureCtx, captureCancel := context.WithTimeout(session.ChromeCtx, 15*time.Second)
 		chromedp.Run(captureCtx,
-			chromedp.Evaluate(JS_INJECT_MARKERS, nil),
-			chromedp.Evaluate(JS_EXTRACT_TREE, &cometTreeJSON),
+			chromedp.Evaluate(jsInjectMarkers(), nil),
+			chromedp.Evaluate(jsExtractTree(), &cometTreeJSON),
 			chromedp.CaptureScreenshot(&screenshot),
 		)
 		captureCancel()
@@ -2803,11 +2889,16 @@ func (s *BrowserbaseService) ExecuteAutonomously(ctx context.Context, url string
 			time.Sleep(3 * time.Second)
 			retryCtx, retryCancel := context.WithTimeout(session.ChromeCtx, 10*time.Second)
 			chromedp.Run(retryCtx,
-				chromedp.Evaluate(JS_INJECT_MARKERS, nil),
-				chromedp.Evaluate(JS_EXTRACT_TREE, &cometTreeJSON),
+				chromedp.Evaluate(jsInjectMarkers(), nil),
+				chromedp.Evaluate(jsExtractTree(), &cometTreeJSON),
 				chromedp.CaptureScreenshot(&screenshot),
 			)
 			retryCancel()
+		}
+
+		if treeDebugDir != "" {
+			treeDebugIter++
+			s.dumpTreeDebug(session.ChromeCtx, treeDebugDir, treeDebugIter, stepNum, cometTreeJSON)
 		}
 
 		// Get current page URL
@@ -2843,7 +2934,14 @@ func (s *BrowserbaseService) ExecuteAutonomously(ctx context.Context, url string
 					rect.Height, _ = r["Height"].(float64)
 				}
 				if id != "" {
-					cometMap[id] = CometNode{ID: id, Selector: sel, Rect: rect}
+					tag, _ := entry["tag"].(string)
+					role, _ := entry["role"].(string)
+					text, _ := entry["text"].(string)
+					label, _ := entry["label"].(string)
+					ph, _ := entry["placeholder"].(string)
+					ityp, _ := entry["type"].(string)
+					cometMap[id] = CometNode{ID: id, Selector: sel, Rect: rect,
+						Tag: tag, Role: role, Text: text, Label: label, Placeholder: ph, InputType: ityp}
 				}
 			}
 		}
@@ -3001,53 +3099,70 @@ func (s *BrowserbaseService) ExecuteAutonomously(ctx context.Context, url string
 			}
 		}
 
-		// ── Tier 2 · Layer 1 grounding (shadow by default) ─────────────────
+		// --- Layer 1: planner no_match escape (ALL modes) ---
+		// no_match means the planner found no listed element matching its
+		// intended target (Layer-1 prompt). Honor it as a re-observe + re-prompt
+		// in every mode rather than executing a guess or erroring, and fold it
+		// into the stall counters so a no-resolvable-target livelock stops with a
+		// precise reason instead of churning to maxSteps.
+		if strings.EqualFold(nextStep.Action, "no_match") {
+			groundNoMatchStreak++
+			fmt.Printf("[ground] planner no_match: target=%q reason=%q (streak %d)\n", truncStr(nextStep.Target, 50), truncStr(nextStep.Reasoning, 60), groundNoMatchStreak)
+			if groundNoMatchStreak >= 3 {
+				testRun.Status = "failed"
+				testRun.ErrorMessage = fmt.Sprintf("planner returned no_match %dx - no resolvable element for the goal (last target %q)", groundNoMatchStreak, truncStr(nextStep.Target, 60))
+				break
+			}
+			goalOverride = fmt.Sprintf("%s\n\nNote: you reported no_match for %q. Re-examine the VISIBLE INTERACTABLE ELEMENTS and pick a different concrete target by its Comet id, or take a preparatory step (scroll/navigate) to reveal it.", goal, nextStep.Target)
+			if pgMode != pgOff {
+				if stalled, reason := guard.bump("planner no_match"); stalled {
+					if pgMode == pgOn {
+						recordGuardStop(reason)
+						break
+					}
+					fmt.Printf("[progress-guard:shadow] would stop: %s\n", reason)
+				}
+			}
+			continue
+		}
+
+		// --- Tier 2 - Layer 1 grounding (shadow by default) ---
 		// Element-actions must resolve to an element that actually exists in the
 		// snapshot. In shadow mode we only LOG the verdict; in enforce mode an
 		// unanchored target is rewritten to a re-observe instead of executing a
 		// fabricated selector (the FC4/FC5 "element not found" class).
 		if gm := groundingMode(); gm != groundOff {
-			if strings.EqualFold(nextStep.Action, "no_match") {
-				// Only ACT on no_match in enforce mode. Shadow never requests it
-				// (prompt unchanged), so a stray no_match falls through to legacy
-				// handling — keeping shadow provably behavior-neutral.
+			validIDs := make(map[string]bool, len(cometMap))
+			for id := range cometMap {
+				validIDs[id] = true
+			}
+			if grounded, gstatus := s.classifyGrounding(session, nextStep, validIDs); !grounded {
 				if gm == groundEnforce {
 					groundNoMatchStreak++
-					fmt.Printf("[ground] planner no_match: target=%q (streak %d)\n", truncStr(nextStep.Target, 50), groundNoMatchStreak)
+					fmt.Printf("[ground] step %d %s target=%q selector=%q -> UNANCHORED (%s) - re-observing\n",
+						stepNum, nextStep.Action, truncStr(nextStep.Target, 40), truncStr(nextStep.Selector, 60), gstatus)
 					if groundNoMatchStreak >= 3 {
 						testRun.Status = "failed"
-						testRun.ErrorMessage = fmt.Sprintf("grounding: planner returned no_match %d× — no resolvable element for the goal (last target %q)", groundNoMatchStreak, truncStr(nextStep.Target, 60))
+						testRun.ErrorMessage = fmt.Sprintf("grounding: %dx consecutive unanchored targets - planner cannot resolve a real element (last %q via %q, %s)", groundNoMatchStreak, truncStr(nextStep.Description, 60), truncStr(nextStep.Selector, 50), gstatus)
+						fmt.Printf("[ground] STOP: %s\n", testRun.ErrorMessage)
 						break
 					}
-					goalOverride = fmt.Sprintf("%s\n\nNote: you reported no_match for %q. Re-examine the VISIBLE INTERACTABLE ELEMENTS and pick a different concrete target by its Comet id, or take a preparatory step (scroll/navigate) to reveal it.", goal, nextStep.Target)
+					goalOverride = fmt.Sprintf("%s\n\nIMPORTANT: your last action targeted %q via selector %q, but NO such element exists on the page. Do NOT invent selectors - choose a target from the VISIBLE INTERACTABLE ELEMENTS by its Comet id. If nothing matches, take a different step toward the goal.", goal, nextStep.Description, nextStep.Selector)
+					if pgMode != pgOff {
+						if stalled, reason := guard.bump("unanchored target"); stalled {
+							if pgMode == pgOn {
+								recordGuardStop(reason)
+								break
+							}
+							fmt.Printf("[progress-guard:shadow] would stop: %s\n", reason)
+						}
+					}
 					continue
 				}
-				fmt.Printf("[ground:shadow] planner emitted no_match (target=%q) — passing through to legacy handling\n", truncStr(nextStep.Target, 50))
-			} else {
-				validIDs := make(map[string]bool, len(cometMap))
-				for id := range cometMap {
-					validIDs[id] = true
-				}
-				if grounded, gstatus := s.classifyGrounding(session, nextStep, validIDs); !grounded {
-					if gm == groundEnforce {
-						groundNoMatchStreak++
-						fmt.Printf("[ground] step %d %s target=%q selector=%q → UNANCHORED (%s) — re-observing\n",
-							stepNum, nextStep.Action, truncStr(nextStep.Target, 40), truncStr(nextStep.Selector, 60), gstatus)
-						if groundNoMatchStreak >= 3 {
-							testRun.Status = "failed"
-							testRun.ErrorMessage = fmt.Sprintf("grounding: %d× consecutive unanchored targets — planner cannot resolve a real element (last %q via %q, %s)", groundNoMatchStreak, truncStr(nextStep.Description, 60), truncStr(nextStep.Selector, 50), gstatus)
-							fmt.Printf("⛔ %s\n", testRun.ErrorMessage)
-							break
-						}
-						goalOverride = fmt.Sprintf("%s\n\nIMPORTANT: your last action targeted %q via selector %q, but NO such element exists on the page. Do NOT invent selectors — choose a target from the VISIBLE INTERACTABLE ELEMENTS by its Comet id. If nothing matches, take a different step toward the goal.", goal, nextStep.Description, nextStep.Selector)
-						continue
-					}
-					// shadow: log what enforce WOULD do; behavior unchanged.
-					fmt.Printf("[ground:shadow] step %d %s target=%q selector=%q → would no_match (%s)\n",
-						stepNum, nextStep.Action, truncStr(nextStep.Target, 40), truncStr(nextStep.Selector, 60), gstatus)
-				} else if gm == groundEnforce && isElementAction(nextStep.Action) {
-					groundNoMatchStreak = 0 // a real element-action resolved — reset the stall counter
-				}
+				fmt.Printf("[ground:shadow] step %d %s target=%q selector=%q -> would no_match (%s)\n",
+					stepNum, nextStep.Action, truncStr(nextStep.Target, 40), truncStr(nextStep.Selector, 60), gstatus)
+			} else if gm == groundEnforce && isElementAction(nextStep.Action) {
+				groundNoMatchStreak = 0 // a real element-action resolved - reset the stall counter
 			}
 		}
 
@@ -3056,11 +3171,40 @@ func (s *BrowserbaseService) ExecuteAutonomously(ctx context.Context, url string
 			nextStep.SelectorType = "xpath"
 		}
 
-		// Capture before-state for verification
+		// Capture before-state for verification. With Layer-2 state
+		// verification active, the settle-gated typed snapshot replaces the
+		// bare overlay observation (legacy overlayObs is derived from it so
+		// the Tier-1 block behaves identically in shadow mode).
 		var urlBeforeAction string
 		chromedp.Run(session.ChromeCtx, chromedp.Location(&urlBeforeAction))
 		beforeScreenshot := screenshot
-		overlaysBefore := s.observeOverlays(session)
+		svMode := stateVerifyMode()
+		var beforeState ObservedState
+		var overlaysBefore overlayObs
+		if svMode != svOff {
+			beforeState = s.captureObservedState(session, "pre-action")
+			overlaysBefore = beforeState.legacyOverlayObs()
+		} else {
+			overlaysBefore = s.observeOverlays(session)
+		}
+
+		// Layer 2: classify the expected effect for this step. A planner-
+		// declared value (future Layer-1 ground stage) wins; classification
+		// only fills the gap.
+		if nextStep.ExpectedEffect == "" {
+			nextStep.ExpectedEffect = string(classifyEffect(nextStep.Action, nextStep.Description, nextStep.Target, nextStep.Value))
+		}
+		// Layer 3: infer the action intent (scopes recovery; lets the progress
+		// guard exclude observe-only steps). Persisted for replay.
+		if nextStep.Intent == nil {
+			nextStep.Intent = inferIntent(ExpectedEffect(nextStep.ExpectedEffect))
+		}
+		// guardPostSig holds the post-action state signature for the progress
+		// guard; "" means unavailable (e.g. the step failed before observe).
+		guardPostSig := ""
+		// freezeFingerprint is the Layer-4 post-state oracle for this step,
+		// captured in the verify block on success.
+		var freezeFingerprint *models.StepFingerprint
 
 		// Execute the action with a 180s timeout
 		stepCtx, stepCancel := context.WithTimeout(session.ChromeCtx, 180*time.Second)
@@ -3313,9 +3457,11 @@ func (s *BrowserbaseService) ExecuteAutonomously(ctx context.Context, url string
 			}
 
 			screenCtx, screenCancel := context.WithTimeout(session.ChromeCtx, 10*time.Second)
+			var scrollY int
 			chromedp.Run(screenCtx,
 				chromedp.CaptureScreenshot(&afterScreenshot),
 				chromedp.Location(&urlAfterAction),
+				chromedp.Evaluate(`Math.round(window.scrollY)`, &scrollY),
 			)
 			screenCancel()
 			nextStep.Screenshot = afterScreenshot
@@ -3331,7 +3477,24 @@ func (s *BrowserbaseService) ExecuteAutonomously(ctx context.Context, url string
 			// flows and false-fails generic apps) plus its destructive overlay-dismiss
 			// recovery. This is what keeps a just-opened composer/modal from being torn
 			// down on the very step that opened it.
-			overlaysAfter := s.observeOverlays(session)
+			var afterState ObservedState
+			var overlaysAfter overlayObs
+			if svMode != svOff {
+				afterState = s.captureObservedState(session, "post-action")
+				overlaysAfter = afterState.legacyOverlayObs()
+			} else {
+				overlaysAfter = s.observeOverlays(session)
+			}
+			// Layer 3: capture the post-action signature for the progress guard
+			// (route + dialog count + editable focus — the stable, no-op-flap
+			// discriminators).
+			guardPostSig = stateSignature(normalizeStateURL(urlAfterAction), overlaysAfter.Dialogs, overlaysAfter.EditableFocus, scrollY)
+			// Layer 4: capture the post-state oracle for freezing on success.
+			if svMode != svOff {
+				freezeFingerprint = fingerprintFromObserved(afterState)
+			} else {
+				freezeFingerprint = fingerprintFromLegacy(overlaysAfter, urlAfterAction)
+			}
 			stateURLChanged := normalizeStateURL(urlAfterAction) != normalizeStateURL(urlBeforeAction)
 			// A dialog appearing OR closing is a real effect: opening a composer
 			// (appear) and submitting/closing it via Post/Save/Cancel (close) both
@@ -3354,7 +3517,48 @@ func (s *BrowserbaseService) ExecuteAutonomously(ctx context.Context, url string
 				strings.Contains(descLower, "proceed to")
 			passState := stateURLChanged || focusEnteredInput || typedIntoModal || (dialogStateChanged && !isCommerceIntent)
 
-			if needsVerification && passState {
+			// ── Layer 2: typed state-delta verdict (docs/autopilot-guardrails-
+			// architecture.md, Appendix D canonical table). Shadow logs the
+			// verdict next to the legacy outcome; on makes it authoritative:
+			// Pass skips pixels, Fail fails the step WITHOUT consulting pixels
+			// (pixels may never overturn a deterministic state fail), and
+			// Ambiguous falls through to the pixel tiebreak below.
+			var l2Verdict StateVerdict
+			l2Computed := false
+			if svMode != svOff && needsVerification {
+				delta := ComputeStateDelta(beforeState, afterState)
+				navTarget := ""
+				if actionLower == "navigate" {
+					navTarget = nextStep.Value
+					if navTarget == "" {
+						navTarget = nextStep.URL
+					}
+				}
+				l2Verdict = VerifyByState(delta, ExpectedEffect(nextStep.ExpectedEffect), beforeState, afterState, navTarget)
+				l2Computed = true
+				if svMode == svShadow {
+					fmt.Printf("  [stateverify:shadow] step %d effect=%s verdict=%s signal=%q reason=%q legacyStatePass=%v\n",
+						stepNum, nextStep.ExpectedEffect, l2Verdict.Outcome, l2Verdict.Signal, l2Verdict.Reason, passState)
+				}
+			}
+
+			stateAuthority := svMode == svOn && l2Computed
+			skipPixels := false
+			if stateAuthority {
+				switch l2Verdict.Outcome {
+				case VerdictPass:
+					fmt.Printf("  ✅ State verification passed (%s) — deterministic, skipping visual diff + recovery\n", l2Verdict.Signal)
+					skipPixels = true
+				case VerdictFail:
+					fmt.Printf("  ❌ State verification FAILED (%s) — deterministic, pixels not consulted\n", l2Verdict.Reason)
+					executionErr = fmt.Errorf("state verification failed: %s", l2Verdict.Reason)
+					skipPixels = true
+				default:
+					// Ambiguous → pixel tiebreak below (pixels may upgrade
+					// Ambiguous to Pass/Fail; legacy passState is bypassed —
+					// it is a weaker subset of the verdict just computed).
+				}
+			} else if needsVerification && passState {
 				signal := "URL changed"
 				switch {
 				case typedIntoModal:
@@ -3367,7 +3571,10 @@ func (s *BrowserbaseService) ExecuteAutonomously(ctx context.Context, url string
 					signal = "input focused"
 				}
 				fmt.Printf("  ✅ State verification passed (%s) — skipping visual diff + recovery\n", signal)
-			} else if needsVerification && s.aiService != nil && len(beforeScreenshot) > 0 && len(afterScreenshot) > 0 {
+				skipPixels = true
+			}
+
+			if needsVerification && !skipPixels && executionErr == nil && s.aiService != nil && len(beforeScreenshot) > 0 && len(afterScreenshot) > 0 {
 				verifyCtx, verifyCancel := context.WithTimeout(ctx, 45*time.Second)
 				success, reason, verifyErr := s.aiService.VerifyStepCompletion(
 					verifyCtx, nextStep.Description, nextStep.Action,
@@ -3460,8 +3667,8 @@ func (s *BrowserbaseService) ExecuteAutonomously(ctx context.Context, url string
 				var healTreeJSON string
 				healCtx, healCancel := context.WithTimeout(session.ChromeCtx, 10*time.Second)
 				chromedp.Run(healCtx,
-					chromedp.Evaluate(JS_INJECT_MARKERS, nil),
-					chromedp.Evaluate(JS_EXTRACT_TREE, &healTreeJSON),
+					chromedp.Evaluate(jsInjectMarkers(), nil),
+					chromedp.Evaluate(jsExtractTree(), &healTreeJSON),
 					chromedp.CaptureScreenshot(&healScreenshot),
 				)
 				healCancel()
@@ -3638,6 +3845,13 @@ func (s *BrowserbaseService) ExecuteAutonomously(ctx context.Context, url string
 		} else {
 			if !silentStep {
 				failedConsecutiveSteps = 0
+				// A step that executed successfully means the planner resolved a
+				// real target — reset the no_match/unanchored streak in ALL
+				// grounding modes (the universal no_match handler increments it
+				// regardless of mode, so the reset must be mode-independent too,
+				// else cumulative — not consecutive — no_match would falsely
+				// trip the streak-3 stop in shadow/off).
+				groundNoMatchStreak = 0
 				// Only reset prematureCompletionCount on real user actions (click, type, navigate, etc.)
 				// Guard-injected scroll/wait/done steps should NOT reset the counter, otherwise it never reaches 3.
 				actionLower := strings.ToLower(nextStep.Action)
@@ -3648,6 +3862,72 @@ func (s *BrowserbaseService) ExecuteAutonomously(ctx context.Context, url string
 			}
 			nextStep.Status = "passed"
 			stepResult["status"] = "passed"
+
+			// ── Layer 4: freeze-on-success (discovery authoring) ───────────
+			// The executor confirmed the action and verification confirmed the
+			// effect — stamp the handle that provably worked + the post-state
+			// oracle. Write-only; ReplayAutonomous is the reader.
+			if freezeEnabled() && !silentStep {
+				if isElementAction(nextStep.Action) {
+					var el frozenElementFields
+					// The comet id lives in Selector before promotion or in
+					// AlternativeSelectors after it — check both.
+					for _, sel := range append([]string{nextStep.Selector}, nextStep.AlternativeSelectors...) {
+						if m := groundCometIDRe.FindStringSubmatch(sel); len(m) >= 2 {
+							if node, ok := cometMap[m[1]]; ok {
+								el = frozenElementFields{CometID: node.ID, TagName: node.Tag, Role: node.Role,
+									Text: node.Text, AriaLabel: node.Label, Placeholder: node.Placeholder, InputType: node.InputType}
+							}
+							break
+						}
+					}
+					nextStep.ResolvedHandle = buildFrozenHandle(nextStep, el)
+					if nextStep.ResolvedHandle == nil {
+						// Diagnosable, not silent: an element step without a durable
+						// anchor blocks LLM-free replay of this scenario.
+						fmt.Printf("  [freeze] step %d has no durable anchor (selector=%q) - scenario will not be replayable\n", stepNum, truncStr(nextStep.Selector, 50))
+					}
+				}
+				nextStep.PostState = freezeFingerprint
+			}
+		}
+
+		// ── Layer 3: progress guard ────────────────────────────────────────
+		// Fold this iteration into the stall bucket. Observe-only intents
+		// (scroll/wait/hover/inspect) don't count; type/fill/select always
+		// count as progress (multi-field forms have no surface delta but are
+		// progressing). N consecutive no-progress iterations → stop with a
+		// precise reason instead of silently burning to maxSteps.
+		if pgMode != pgOff && !silentStep {
+			// scroll IS counted (it carries a scroll-position signal in the
+			// signature, so a stuck "keep scrolling for X" flap stalls while a
+			// content-revealing scroll reads as progress). Only truly
+			// signal-free intents are excluded.
+			eligible := true
+			isFill := false
+			switch strings.ToLower(nextStep.Action) {
+			case "wait", "hover", "screenshot", "done":
+				eligible = false
+			case "press", "press_key":
+				// Only Enter/Return is a meaningful submit; Tab/Escape/arrows
+				// are intra-page focus moves with no surface delta — exclude
+				// so they don't accrue false stall.
+				v := strings.ToLower(nextStep.Value)
+				eligible = strings.Contains(v, "enter") || strings.Contains(v, "return")
+			case "type", "fill", "select":
+				isFill = true
+			}
+			if stalled, reason := guard.recordStep(guardPostSig, eligible, executionErr != nil, isFill); stalled {
+				if pgMode == pgOn {
+					recordGuardStop(reason)
+					if !silentStep {
+						executedSteps = append(executedSteps, *nextStep)
+						stepResults = append(stepResults, stepResult)
+					}
+					break
+				}
+				fmt.Printf("[progress-guard:shadow] would stop: %s\n", reason)
+			}
 		}
 
 		// Only record and notify for non-silent steps.
@@ -3686,6 +3966,12 @@ doneLoop:
 		"failed_steps": failedSteps,
 		"total_steps":  len(executedSteps),
 		"mode":         "autonomous",
+	}
+	// Surface Layer-3 proceed-and-flag conditions in the persisted Results
+	// JSON (TestRun.Flags has no DB column; the Results map is the existing
+	// JSON-persisted channel — no migration).
+	if len(testRun.Flags) > 0 {
+		testRun.Results["flags"] = testRun.Flags
 	}
 
 	// Determine final status if still running

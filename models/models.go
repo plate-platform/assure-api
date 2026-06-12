@@ -151,7 +151,62 @@ type TestStep struct {
 	ClickResults         []ClickResult          `json:"click_results,omitempty"`         // Results from robust click attempts
 	Coordinate           []int                  `json:"coordinate,omitempty"`            // [x, y] for coordinate-based actions
 	Metadata             map[string]interface{} `json:"metadata,omitempty"`
+	ExpectedEffect       string                 `json:"expected_effect,omitempty"`       // Layer 2 verification-predicate class (declared or inferred); frozen for replay
+	Intent               *ActionIntent          `json:"intent,omitempty"`                // Layer 3 recovery scoping (declared or inferred); frozen for replay
+	ResolvedHandle       *ElementHandle         `json:"resolved_handle,omitempty"`       // Layer 4 — the handle that PROVABLY worked at discovery
+	PostState            *StepFingerprint       `json:"post_state,omitempty"`            // Layer 4 — deterministic replay oracle
 	Screenshot           []byte                 `json:"-"` // Post-action screenshot (not serialized to JSON)
+}
+
+// ElementHandle (Layer 4) is the persisted record of the element a successful
+// discovery step actually resolved. ResolvedSelector is by construction a
+// selector that worked at least once — never an invented string. Lean by
+// design: no ranked candidate lists, no bounding box (the existing
+// AlternativeSelectors/Coordinate on the step remain the fallback chain).
+type ElementHandle struct {
+	CometID          string    `json:"comet_id,omitempty"` // snapshot-scoped; informational only (ids do not survive sessions)
+	TagName          string    `json:"tag_name,omitempty"`
+	Role             string    `json:"role,omitempty"`
+	Text             string    `json:"text,omitempty"`
+	AriaLabel        string    `json:"aria_label,omitempty"`
+	Placeholder      string    `json:"placeholder,omitempty"`
+	InputType        string    `json:"input_type,omitempty"`
+	ResolvedSelector string    `json:"resolved_selector"`            // the selector that won at execution
+	ResolvedStrategy string    `json:"resolved_strategy,omitempty"`  // selector|click-strategy name|coordinate
+	Coordinate       []int     `json:"coordinate,omitempty"`         // last-resort fallback
+	CapturedAt       time.Time `json:"captured_at"`
+}
+
+// StepFingerprint (Layer 4) distills the post-action ObservedState to the
+// cheap, stable signals worth asserting on replay. Deliberately lean (design
+// review): no whole-tree hashes, no screenshot pHash, no absolute collection
+// counts (FC10 — feeds grow between replays; deltas are asserted live by
+// VerifyByState instead).
+type StepFingerprint struct {
+	URL           string `json:"url,omitempty"`   // normalized route; soft-asserted (dynamic ids drift)
+	Title         string `json:"title,omitempty"` // informational
+	DialogCount   int    `json:"dialog_count"`    // hard-asserted on replay
+	EditableFocus bool   `json:"editable_focus"`  // soft-asserted (blur timing varies)
+}
+
+// ActionIntent (Layer 3) is the declared/inferred expected surface effect of a
+// step. It scopes non-destructive recovery (never close a surface the current
+// step opened) and lets the progress guard exclude observe-only steps from the
+// stall count. Persisted on TestStep so replay reuses it.
+type ActionIntent struct {
+	Kind               string `json:"kind"`                          // open_surface|close_surface|navigate|fill_field|submit|inspect
+	ExpectSurfaceDelta int    `json:"expect_surface_delta,omitempty"` // +1 opens a modal, -1 closes one, 0 none
+	ObserveOnly        bool   `json:"observe_only,omitempty"`        // scroll/wait/hover/inspect — excluded from progress-stall counting
+}
+
+// RunFlag (Layer 3) is the proceed-and-flag channel: a non-fatal condition
+// recorded on the run instead of hard-aborting (e.g. progress_stalled,
+// auth_unconfirmed). The run continues or stops with a precise reason rather
+// than burning silently to the step limit.
+type RunFlag struct {
+	Kind       string `json:"kind"`                   // progress_stalled | auth_unconfirmed | ...
+	Reason     string `json:"reason,omitempty"`
+	StepNumber int    `json:"step_number,omitempty"`
 }
 
 // SelectorCandidate represents a possible selector for an element with confidence score
@@ -217,6 +272,7 @@ type TestRun struct {
 	StepsExecuted []TestStep             `json:"steps_executed,omitempty"`
 	Results       map[string]interface{} `json:"results,omitempty"`
 	Changes       []TestStepChange       `json:"changes,omitempty"` // Auto-fix changes
+	Flags         []RunFlag              `json:"flags,omitempty"`   // Layer 3 proceed-and-flag conditions (progress_stalled, auth_unconfirmed, ...)
 	StartedAt     *time.Time             `json:"started_at,omitempty"`
 	CompletedAt   *time.Time             `json:"completed_at,omitempty"`
 	CreatedAt     *time.Time             `json:"created_at,omitempty"`
@@ -263,9 +319,10 @@ type AgentAction struct {
 	Description      string `json:"description,omitempty"` // User-friendly description
 	Selector         string `json:"selector,omitempty"`    // Technical selector (e.g., data-comet-id)
 	Screenshot       []byte `json:"screenshot,omitempty"`
-	Coordinate       []int  `json:"coordinate,omitempty"` // [x, y] for coordinate-based actions
-	Success          bool   `json:"success"`
-	Error            string `json:"error,omitempty"`
+	Coordinate       []int    `json:"coordinate,omitempty"` // [x, y] for coordinate-based actions
+	Success          bool     `json:"success"`
+	Error            string   `json:"error,omitempty"`
+	Flag             *RunFlag `json:"flag,omitempty"` // Layer 3 proceed-and-flag condition raised on this step
 }
 
 // ClickStrategy represents the 4-tier fallback strategy for click actions

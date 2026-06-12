@@ -202,6 +202,12 @@ func (s *AIService) GenerateTestTitle(ctx context.Context, steps []models.TestSt
 // This is the last line of defence against false-positive completions.
 func (s *AIService) VerifyGoalCompletion(ctx context.Context, goal string, executedSteps []models.TestStep, screenshot []byte) (bool, string, error) {
 	ctx = withSubmodule(ctx, subSelfHealing)
+	// Gemini structured output defaults to the autonomous {completed,
+	// reasoning, next_actions} schema, which silently drops the confidence/
+	// evidence/reason fields this verifier parses — confidence then reads as
+	// 0 and the 0.7 gate vetoes every genuine completion. Pin the schema the
+	// prompt actually asks for.
+	ctx = withGeminiResponseSchema(ctx, goalVerificationGeminiResponseSchema())
 	if len(screenshot) == 0 {
 		return false, "no screenshot available for goal verification", nil
 	}
@@ -1119,6 +1125,35 @@ func stepsGeminiResponseSchema() map[string]interface{} {
 	}
 }
 
+// goalVerificationGeminiResponseSchema matches VerifyGoalCompletion's prompt
+// contract: {completed, confidence, evidence, reason}.
+func goalVerificationGeminiResponseSchema() map[string]interface{} {
+	return map[string]interface{}{
+		"type": "object",
+		"properties": map[string]interface{}{
+			"completed":  map[string]interface{}{"type": "boolean"},
+			"confidence": map[string]interface{}{"type": "number"},
+			"evidence":   map[string]interface{}{"type": "string"},
+			"reason":     map[string]interface{}{"type": "string"},
+		},
+		"required": []string{"completed", "confidence", "evidence", "reason"},
+	}
+}
+
+// stepVerificationGeminiResponseSchema matches VerifyStepCompletion's prompt
+// contract: {success, reason, failure_type}.
+func stepVerificationGeminiResponseSchema() map[string]interface{} {
+	return map[string]interface{}{
+		"type": "object",
+		"properties": map[string]interface{}{
+			"success":      map[string]interface{}{"type": "boolean"},
+			"reason":       map[string]interface{}{"type": "string"},
+			"failure_type": map[string]interface{}{"type": "string"},
+		},
+		"required": []string{"success", "reason"},
+	}
+}
+
 func (s *AIService) callGeminiWithUsage(ctx context.Context, messages []map[string]interface{}, temperature float32) (string, *models.TokenUsage, error) {
 	if s.config.AI.Gemini.APIKey == "" {
 		return "", nil, fmt.Errorf("Gemini API key not configured")
@@ -1630,6 +1665,20 @@ Return JSON with:
 	return validSteps, nil
 }
 
+// splitInDialogNodes partitions cleaned comet-tree nodes into those tagged
+// inDialog:true (inside the currently-open modal/dialog, per the V2
+// extractor) and everything else, preserving order within each group.
+func splitInDialogNodes(nodes []map[string]interface{}) (inDlg, rest []map[string]interface{}) {
+	for _, node := range nodes {
+		if b, ok := node["inDialog"].(bool); ok && b {
+			inDlg = append(inDlg, node)
+		} else {
+			rest = append(rest, node)
+		}
+	}
+	return inDlg, rest
+}
+
 // DecideNextActionWithCometTree uses the Comet architecture for smarter element selection
 func (s *AIService) DecideNextActionWithCometTree(ctx context.Context, goal string, screenshot []byte, executedSteps []models.TestStep, cometTreeJSON string, openTabsJSON string, currentURL ...string) ([]models.TestStep, bool, *models.TokenUsage, error) {
 	ctx = withSubmodule(ctx, subAutonomousTesting)
@@ -1639,11 +1688,22 @@ func (s *AIService) DecideNextActionWithCometTree(ctx context.Context, goal stri
 		pageURL = currentURL[0]
 	}
 	// Clean Comet tree to remove technical selectors (LLM doesn't need them) and reduce token usage
+	dialogHint := ""
 	var treeNodes []map[string]interface{}
 	if err := json.Unmarshal([]byte(cometTreeJSON), &treeNodes); err == nil {
 		for _, node := range treeNodes {
 			delete(node, "selector") // Remove the robust selector from AI context
 			delete(node, "rect")     // Remove coordinates from AI context
+		}
+
+		// V2 tree extraction tags nodes inside an open modal/dialog with
+		// inDialog. Set those aside BEFORE the >200-node prioritizer so it can
+		// never prune them, then re-attach them at the front so they lead the
+		// planner's view and survive the char-budget truncation below.
+		inDlg, rest := splitInDialogNodes(treeNodes)
+		if len(inDlg) > 0 {
+			treeNodes = rest
+			dialogHint = "\n// ⚠️ A MODAL/DIALOG IS OPEN. Elements with \"inDialog\":true are inside it — interact with THOSE to progress (or close the modal first).\n// Clickables hidden behind the modal backdrop were removed from this tree; if a button you expect is absent, use the modal's own equivalent (e.g. ITS submit button)."
 		}
 
 		// Prioritize elements when tree is large to reduce noise
@@ -1717,6 +1777,10 @@ func (s *AIService) DecideNextActionWithCometTree(ctx context.Context, goal stri
 			treeNodes = prioritized
 		}
 
+		if len(inDlg) > 0 {
+			treeNodes = append(inDlg, treeNodes...)
+		}
+
 		if cleanBytes, err := json.Marshal(treeNodes); err == nil {
 			cometTreeJSON = string(cleanBytes)
 		}
@@ -1787,7 +1851,7 @@ Unlike standard agents, you do NOT parse raw HTML. You receive a **Comet Tree**:
 
 **VISIBLE INTERACTABLE ELEMENTS (Comet Tree — %d elements detected):**
 %s
-// Each element has: id, tag, role, text, label, placeholder, type
+// Each element has: id, tag, role, text, label, placeholder, type%s
 // ⚠️ CRITICAL: This tree has %d elements — it is NOT empty. DO NOT claim the tree is empty.
 // If you see elements above, the tree IS populated. Read them carefully.
 // Look for buttons with short text (S, M, L, XL, 6, 7, 8) = SIZE selectors.
@@ -1803,9 +1867,10 @@ Unlike standard agents, you do NOT parse raw HTML. You receive a **Comet Tree**:
 
 **INSTRUCTIONS:**
 1. **Analyze**: Identify the current page type (Product, List, Login) and apply relevant patterns from the Knowledge Base.
-2. **Select**: Use the **Comet ID** for reliable interaction. 
-   - **CRITICAL**: If the target element found visually does NOT have a Comet ID in the tree (e.g. truncated), you **MUST** generate a robust CSS or XPath selector (e.g. 'button.add-to-bag', '//div[text()='ADD TO BAG']').
-   - **NEVER** return an empty string "" for selector if the action is click, type, or select.
+2. **Select**: Target elements by their **Comet ID** — selector "[data-comet-id='N']" where N is from the VISIBLE INTERACTABLE ELEMENTS list. This is the only reliable, grounded anchor.
+   - **Do NOT fabricate CSS/XPath selectors for elements you cannot see in the tree.** A guessed selector that resolves to nothing is the #1 cause of failed runs.
+   - If the element you want genuinely has NO Comet ID (e.g. the tree was truncated) but you can SEE it in the screenshot, you may provide a robust CSS/XPath selector as a last resort (e.g. 'button.add-to-bag').
+   - If NO listed element matches your intended target at all, return an action with "action":"no_match" plus "target" and "reason" — do NOT invent a selector to fill the gap. A no_match triggers a fresh observation; it is recoverable, a fabricated selector is not.
 3. **Execute**: Submit actions that align with the user goal.
 4. **Verify**: Ensure your action had the intended effect.
 
@@ -1949,7 +2014,7 @@ When you need to select a date in ANY calendar or date picker:
   - Provide a CSS or XPath selector for the element you see (e.g., 'input[type="search"]', '.search-bar', '#searchBox').
   - Use "selector_candidates" to provide multiple selector options.
 - ONLY scroll if you have already waited AND the screenshot shows content below the fold.
-- NEVER scroll more than 2 times in a row without trying a different action type.`, time.Now().Format("2006-01-02"), goal, stepsHistory.String(), treeElementCount, cometTreeJSON, treeElementCount, openTabsJSON, kbContent)
+- NEVER scroll more than 2 times in a row without trying a different action type.`, time.Now().Format("2006-01-02"), goal, stepsHistory.String(), treeElementCount, cometTreeJSON, dialogHint, treeElementCount, openTabsJSON, kbContent)
 
 	// Tier 1 (no-op navigation guard): surface the current URL to the planner and
 	// forbid re-navigating to the page it is already on. This is the root of the
@@ -2687,6 +2752,10 @@ NEVER: Use XPath as primary strategy (use as last selectorCandidates fallback on
 // VerifyStepCompletion verifies if the last action was successful using before/after visual comparison
 func (s *AIService) VerifyStepCompletion(ctx context.Context, stepDescription string, action string, beforeURL string, afterURL string, beforeScreenshot []byte, afterScreenshot []byte) (bool, string, error) {
 	ctx = withSubmodule(ctx, subSelfHealing)
+	// Same schema pinning as VerifyGoalCompletion: without an override the
+	// Gemini response carries no success/reason/failure_type fields, so
+	// success always parses false and every visual step verification fails.
+	ctx = withGeminiResponseSchema(ctx, stepVerificationGeminiResponseSchema())
 	if len(afterScreenshot) == 0 {
 		return false, "could not capture screenshot for verification (visual validation is strictly required)", nil
 	}

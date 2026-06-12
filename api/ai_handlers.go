@@ -270,6 +270,7 @@ type ExecuteAutonomousInput struct {
 		Goal        string `json:"goal" required:"true" doc:"Goal to achieve"`
 		ProjectID   string `json:"project_id,omitempty" doc:"Project ID to get URL from and save results"`
 		TestCaseID  string `json:"test_case_id,omitempty" doc:"Test case ID to update with generated steps"`
+		ScenarioID  string `json:"scenario_id,omitempty" doc:"Layer 4: replay this scenario's frozen steps deterministically (no LLM) when they carry resolved handles"`
 		MaxSteps    int    `json:"max_steps,omitempty" doc:"Maximum number of steps (default 20)"`
 		BrowserType string `json:"browser_type,omitempty" doc:"Browser type: 'local' for Chromium, 'cloud' for Browserbase"`
 	}
@@ -289,9 +290,147 @@ type ExecuteAutonomousOutput struct {
 	}
 }
 
+// executeReplay runs a frozen scenario through ReplayAutonomous (Layer 4 —
+// deterministic, no LLM) in the same fire-and-poll shape as discovery: it
+// creates the test run, returns immediately, and the background goroutine
+// persists the final run plus any silently-healed handles back onto the
+// scenario. PostState oracles are never overwritten here (Appendix D).
+func (s *Server) executeReplay(ctx context.Context, scenario *models.TestScenario, browserType string) (*ExecuteAutonomousOutput, error) {
+	var testRunID string
+	if s.services.DB != nil {
+		now := time.Now()
+		initialRun := &models.TestRun{
+			Status:        "running",
+			Environment:   "autonomous",
+			ExecutionMode: "replay",
+			ProjectID:     scenario.ProjectID,
+			ScenarioID:    scenario.ID,
+			StartedAt:     &now,
+			Results: map[string]interface{}{
+				"goal":  scenario.Description,
+				"mode":  "replay",
+				"steps": []map[string]interface{}{},
+			},
+			TokenUsage: &models.TokenUsage{},
+		}
+		if err := s.services.DB.CreateTestRun(initialRun); err != nil {
+			fmt.Printf("Warning: failed to create initial replay run: %v\n", err)
+		} else {
+			testRunID = initialRun.ID
+			fmt.Printf("Created replay test run %s in 'running' state\n", testRunID)
+		}
+	}
+
+	capturedTestRunID := testRunID
+	scenarioCopy := *scenario
+	// Deep-copy the steps: the goroutine's replay heals handles in place, and
+	// the HTTP response below serializes the original scenario concurrently —
+	// they must not share a backing array.
+	scenarioCopy.GeneratedSteps = append([]models.TestStep(nil), scenarioCopy.GeneratedSteps...)
+	scenarioCopy.TestSteps = append([]models.TestStep(nil), scenarioCopy.TestSteps...)
+	go func() {
+		bgCtx, cancelFn := context.WithCancel(context.Background())
+		defer cancelFn()
+		if capturedTestRunID != "" {
+			s.runMu.Lock()
+			s.runningTests[capturedTestRunID] = cancelFn
+			s.runMu.Unlock()
+			defer func() {
+				s.runMu.Lock()
+				delete(s.runningTests, capturedTestRunID)
+				s.runMu.Unlock()
+			}()
+		}
+		// Same auto-login context as discovery runs (Issue 2a).
+		bgCtx = s.withProjectAuth(bgCtx, scenarioCopy.ProjectID)
+
+		testRun, healedSteps, healedAny, err := s.services.Browserbase.ReplayAutonomous(bgCtx, &scenarioCopy, browserType, nil)
+		if err != nil {
+			fmt.Printf("Replay execution error: %v\n", err)
+			if capturedTestRunID != "" && s.services.DB != nil {
+				now := time.Now()
+				_ = s.services.DB.UpdateTestRun(capturedTestRunID, &models.TestRun{
+					Status: "failed", ErrorMessage: err.Error(), CompletedAt: &now,
+				})
+			}
+			return
+		}
+		if capturedTestRunID != "" {
+			testRun.ID = capturedTestRunID
+		}
+		now := time.Now()
+		testRun.CompletedAt = &now
+		if s.services.DB != nil {
+			if capturedTestRunID != "" {
+				if uErr := s.services.DB.UpdateTestRun(capturedTestRunID, testRun); uErr != nil {
+					fmt.Printf("Warning: failed to persist replay run: %v\n", uErr)
+				} else {
+					fmt.Printf("Updated replay run %s with final results (Status: %s)\n", capturedTestRunID, testRun.Status)
+				}
+			}
+			// Persist silently-healed handles (selector re-freeze only).
+			// Re-fetch the scenario and patch ONLY the steps onto the full
+			// object: UpdateTestScenario writes zero-valued fields verbatim, so
+			// a steps-only partial struct would silently reset flags like
+			// self_healing_enabled.
+			if healedAny {
+				fresh, gErr := s.services.DB.GetTestScenario(scenarioCopy.ID)
+				if gErr != nil || fresh == nil {
+					fmt.Printf("Warning: failed to reload scenario for re-freeze persist: %v\n", gErr)
+				} else {
+					fresh.GeneratedSteps = healedSteps
+					fresh.TestSteps = healedSteps
+					if uErr := s.services.DB.UpdateTestScenario(fresh.ID, fresh); uErr != nil {
+						fmt.Printf("Warning: failed to persist re-frozen handles: %v\n", uErr)
+					} else {
+						fmt.Printf("Persisted re-frozen handles for scenario %s\n", fresh.ID)
+					}
+				}
+			}
+		}
+	}()
+
+	output := &ExecuteAutonomousOutput{}
+	output.Body.TestRun = models.TestRun{
+		ID:            testRunID,
+		Status:        "running",
+		Environment:   "autonomous",
+		ExecutionMode: "replay",
+		ScenarioID:    scenario.ID,
+		Results:       map[string]interface{}{"goal": scenario.Description, "mode": "replay"},
+	}
+	output.Body.Scenario = scenario
+	return output, nil
+}
+
 func (s *Server) ExecuteAutonomous(ctx context.Context, input *ExecuteAutonomousInput) (*ExecuteAutonomousOutput, error) {
 	if s.services.Browserbase == nil {
 		return nil, fmt.Errorf("browser service not configured")
+	}
+
+	// ── Layer 4 routing: frozen scenario → deterministic replay (no LLM) ──
+	// A scenario whose steps carry ResolvedHandle replays through
+	// ReplayAutonomous; one without frozen steps falls back to discovery
+	// below (its description becomes the goal when none was provided).
+	if input.Body.ScenarioID != "" && s.services.DB != nil {
+		scenario, err := s.services.DB.GetTestScenario(input.Body.ScenarioID)
+		if err != nil || scenario == nil {
+			return nil, fmt.Errorf("scenario not found: %w", err)
+		}
+		frozen := scenario.GeneratedSteps
+		if len(frozen) == 0 {
+			frozen = scenario.TestSteps
+		}
+		if services.HasFrozenSteps(frozen) {
+			return s.executeReplay(ctx, scenario, input.Body.BrowserType)
+		}
+		fmt.Printf("Scenario %s has no frozen steps — falling back to autonomous discovery\n", scenario.ID)
+		if input.Body.Goal == "" {
+			input.Body.Goal = scenario.Description
+		}
+		if input.Body.ProjectID == "" {
+			input.Body.ProjectID = scenario.ProjectID
+		}
 	}
 
 	// Get URL from input or from project
