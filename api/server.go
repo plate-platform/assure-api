@@ -1207,6 +1207,15 @@ func (s *Server) setupRoutes() {
 	}, s.ListAgentRunReviews)
 
 	huma.Register(s.api, huma.Operation{
+		OperationID: "get-group-drift",
+		Method:      "GET",
+		Path:        "/api/v1/agent-qa/groups/{id}/drift",
+		Summary:     "Compare Group Against Baseline",
+		Description: "Drift report vs the test case's approved baseline. Pass-rate deltas are significance-gated (95% two-proportion band) so in-noise reruns never alarm; new critical failures are flagged with zero tolerance.",
+		Tags:        []string{"Agent QA"},
+	}, s.GetGroupDrift)
+
+	huma.Register(s.api, huma.Operation{
 		OperationID: "mark-group-baseline",
 		Method:      "POST",
 		Path:        "/api/v1/agent-qa/groups/{id}/baseline",

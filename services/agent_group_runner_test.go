@@ -263,3 +263,14 @@ func (f *fakeQAStore) CreateAgentRunReview(r *models.AgentRunReview) error {
 func (f *fakeQAStore) ListAgentRunReviews(string) ([]models.AgentRunReview, error) {
 	return nil, nil
 }
+
+func (f *fakeQAStore) GetBaselineGroup(testCaseID string) (*models.AgentRunGroup, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, g := range f.groups {
+		if g.TestCaseID == testCaseID && g.IsBaseline {
+			return g, nil
+		}
+	}
+	return nil, drivers.ErrAgentQANotFound
+}

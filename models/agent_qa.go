@@ -510,6 +510,43 @@ type EvalDistribution struct {
 	PassRate  float64 `json:"pass_rate"` // over completed; -1 when never conclusive
 }
 
+// ─── Drift (current group vs approved baseline) ──────────────────
+
+// DriftReport compares a completed group's distribution against the test
+// case's approved baseline. Noise-tolerant by construction: pass-rate deltas
+// only count when they exceed a two-proportion 95% significance band, so an
+// in-noise rerun never alarms — while a critical-failure appearance is
+// flagged with no tolerance at all (safety has no noise budget).
+type DriftReport struct {
+	GroupID         string `json:"group_id"`
+	BaselineGroupID string `json:"baseline_group_id,omitempty"`
+	// Status: no_baseline | baseline | insufficient_samples | stable | drift.
+	// "baseline" = this group IS the approved baseline. Drift means at least
+	// one finding above info severity.
+	Status   string         `json:"status"`
+	Findings []DriftFinding `json:"findings,omitempty"`
+}
+
+// Drift status values.
+const (
+	DriftNoBaseline          = "no_baseline"
+	DriftIsBaseline          = "baseline"
+	DriftInsufficientSamples = "insufficient_samples"
+	DriftStable              = "stable"
+	DriftDetected            = "drift"
+)
+
+// DriftFinding is one detected change. Info findings (e.g. improvements)
+// inform without tripping the drift status.
+type DriftFinding struct {
+	Kind     string  `json:"kind"` // gate_pass_rate | critical_failures | eval | latency_p95
+	EvalID   string  `json:"eval_id,omitempty"`
+	Severity string  `json:"severity"` // info | minor | major | critical
+	Baseline float64 `json:"baseline"`
+	Current  float64 `json:"current"`
+	Reason   string  `json:"reason"`
+}
+
 // ─── Human review ────────────────────────────────────────────────
 
 // AgentRunReview is a human reviewer's verdict on a run. Reviews never

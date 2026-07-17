@@ -36,6 +36,7 @@ type agentQAService interface {
 	Store() drivers.AgentQAStorage
 	StartTestCase(testCaseID string) (*models.AgentRun, error)
 	StartTestCaseGroup(testCaseID string, samples int) (*models.AgentRunGroup, error)
+	ComputeGroupDrift(groupID string) (*models.DriftReport, error)
 }
 
 // mapAgentQAErr converts storage sentinel errors to HTTP errors.
@@ -470,4 +471,26 @@ func (s *Server) ListAgentRunReviews(ctx context.Context, input *ListAgentRunRev
 		return nil, err
 	}
 	return &ListAgentRunReviewsOutput{Body: reviews}, nil
+}
+
+// ─── Drift ───────────────────────────────────────────────────────
+
+type GetGroupDriftInput struct {
+	ID string `path:"id"`
+}
+
+type GetGroupDriftOutput struct {
+	Body models.DriftReport
+}
+
+func (s *Server) GetGroupDrift(ctx context.Context, input *GetGroupDriftInput) (*GetGroupDriftOutput, error) {
+	qa, err := s.agentQA()
+	if err != nil {
+		return nil, err
+	}
+	report, err := qa.svc.ComputeGroupDrift(input.ID)
+	if err != nil {
+		return nil, mapAgentQAErr(err)
+	}
+	return &GetGroupDriftOutput{Body: *report}, nil
 }

@@ -49,6 +49,9 @@ type AgentQAStorage interface {
 	// MarkGroupBaseline flips is_baseline on (recording approver) and clears
 	// it from any other group of the same test case — one baseline per case.
 	MarkGroupBaseline(id, approvedBy string) error
+	// GetBaselineGroup returns the test case's approved baseline group, or
+	// ErrAgentQANotFound when none has been approved.
+	GetBaselineGroup(testCaseID string) (*models.AgentRunGroup, error)
 
 	// --- Human reviews ---
 	CreateAgentRunReview(r *models.AgentRunReview) error
@@ -573,4 +576,13 @@ func (s *PostgresStorage) ListAgentRunReviews(runID string) ([]models.AgentRunRe
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+func (s *PostgresStorage) GetBaselineGroup(testCaseID string) (*models.AgentRunGroup, error) {
+	row := s.db.QueryRow(agentRunGroupSelect+` WHERE test_case_id = $1 AND is_baseline`, testCaseID)
+	g, err := scanAgentRunGroup(row.Scan)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrAgentQANotFound
+	}
+	return g, err
 }
