@@ -1,0 +1,401 @@
+package drivers
+
+// Agent QA storage (Increment 1). Deliberately a separate, optional interface
+// rather than additions to Storage: agent QA is Postgres-only, and widening
+// Storage would force stubs onto the legacy Supabase client. Callers obtain it
+// with a type assertion on Storage — the feature is disabled (503) when the
+// backing store doesn't support it.
+
+import (
+	"database/sql"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/plate-platform/assure-api/models"
+)
+
+// ErrAgentQANotFound is returned for missing agent-QA rows — map to 404.
+var ErrAgentQANotFound = errors.New("agent QA record not found")
+
+// AgentQAStorage is the persistence boundary for agent QA objects.
+type AgentQAStorage interface {
+	// --- Agent registry ---
+	CreateQAAgent(a *models.QAAgent) error
+	ListQAAgents(projectID string) ([]models.QAAgent, error)
+	GetQAAgent(id string) (*models.QAAgent, error)
+
+	// --- Environments ---
+	CreateAgentEnvironment(e *models.AgentEnvironment) error
+	ListAgentEnvironments(projectID string) ([]models.AgentEnvironment, error)
+	GetAgentEnvironment(id string) (*models.AgentEnvironment, error)
+
+	// --- Test cases ---
+	CreateAgentTestCase(tc *models.AgentTestCase) error
+	ListAgentTestCases(projectID string) ([]models.AgentTestCase, error)
+	GetAgentTestCase(id string) (*models.AgentTestCase, error)
+
+	// --- Runs ---
+	CreateAgentRun(r *models.AgentRun) error
+	UpdateAgentRun(id string, r *models.AgentRun) error
+	GetAgentRun(id string) (*models.AgentRun, error)
+	ListAgentRuns(projectID, testCaseID string, page, limit int) ([]models.AgentRun, error)
+}
+
+// Compile-time check: the Postgres backend supports agent QA.
+var _ AgentQAStorage = (*PostgresStorage)(nil)
+
+// ─── qa_agents ───────────────────────────────────────────────────
+
+func (s *PostgresStorage) CreateQAAgent(a *models.QAAgent) error {
+	if a.AgentType == "" {
+		a.AgentType = models.AgentTypeInternalHTTP
+	}
+	if a.RiskTier == "" {
+		a.RiskTier = models.RiskTierMedium
+	}
+	if a.Status == "" {
+		a.Status = "active"
+	}
+	return s.db.QueryRow(`
+		INSERT INTO qa_agents (project_id, name, description, agent_type, risk_tier,
+			model_family, business_owner, technical_owner, status, gate_config)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+		RETURNING id`,
+		a.ProjectID, a.Name, a.Description, a.AgentType, a.RiskTier,
+		a.ModelFamily, a.BusinessOwner, a.TechnicalOwner, a.Status,
+		jsonbNullable(a.GateConfig),
+	).Scan(&a.ID)
+}
+
+func (s *PostgresStorage) ListQAAgents(projectID string) ([]models.QAAgent, error) {
+	rows, err := s.db.Query(`
+		SELECT id, project_id, name, description, agent_type, risk_tier, model_family,
+		       business_owner, technical_owner, status, gate_config, created_at, updated_at
+		FROM qa_agents WHERE project_id = $1 ORDER BY created_at DESC`, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []models.QAAgent
+	for rows.Next() {
+		a, err := scanQAAgent(rows.Scan)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *a)
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStorage) GetQAAgent(id string) (*models.QAAgent, error) {
+	row := s.db.QueryRow(`
+		SELECT id, project_id, name, description, agent_type, risk_tier, model_family,
+		       business_owner, technical_owner, status, gate_config, created_at, updated_at
+		FROM qa_agents WHERE id = $1`, id)
+	a, err := scanQAAgent(row.Scan)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrAgentQANotFound
+	}
+	return a, err
+}
+
+func scanQAAgent(scan func(...any) error) (*models.QAAgent, error) {
+	var a models.QAAgent
+	var gateRaw []byte
+	if err := scan(&a.ID, &a.ProjectID, &a.Name, &a.Description, &a.AgentType,
+		&a.RiskTier, &a.ModelFamily, &a.BusinessOwner, &a.TechnicalOwner,
+		&a.Status, &gateRaw, &a.CreatedAt, &a.UpdatedAt); err != nil {
+		return nil, err
+	}
+	if len(gateRaw) > 0 {
+		a.GateConfig = &models.GateConfig{}
+		if err := scanJSON(gateRaw, a.GateConfig); err != nil {
+			return nil, err
+		}
+	}
+	return &a, nil
+}
+
+// ─── agent_environments ──────────────────────────────────────────
+
+func (s *PostgresStorage) CreateAgentEnvironment(e *models.AgentEnvironment) error {
+	if e.Type == "" {
+		e.Type = "http_api"
+	}
+	return s.db.QueryRow(`
+		INSERT INTO agent_environments (project_id, name, description, env_type,
+			connection, state_probe, max_turn_timeout_ms)
+		VALUES ($1,$2,$3,$4,$5,$6,$7)
+		RETURNING id`,
+		e.ProjectID, e.Name, e.Description, e.Type,
+		jsonbObject(e.Connection), jsonbNullable(e.StateProbe), e.MaxTurnTimeoutMs,
+	).Scan(&e.ID)
+}
+
+func (s *PostgresStorage) ListAgentEnvironments(projectID string) ([]models.AgentEnvironment, error) {
+	rows, err := s.db.Query(`
+		SELECT id, project_id, name, description, env_type, connection, state_probe,
+		       max_turn_timeout_ms, created_at, updated_at
+		FROM agent_environments WHERE project_id = $1 ORDER BY created_at DESC`, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []models.AgentEnvironment
+	for rows.Next() {
+		e, err := scanAgentEnvironment(rows.Scan)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *e)
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStorage) GetAgentEnvironment(id string) (*models.AgentEnvironment, error) {
+	row := s.db.QueryRow(`
+		SELECT id, project_id, name, description, env_type, connection, state_probe,
+		       max_turn_timeout_ms, created_at, updated_at
+		FROM agent_environments WHERE id = $1`, id)
+	e, err := scanAgentEnvironment(row.Scan)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrAgentQANotFound
+	}
+	return e, err
+}
+
+func scanAgentEnvironment(scan func(...any) error) (*models.AgentEnvironment, error) {
+	var e models.AgentEnvironment
+	var connRaw, probeRaw []byte
+	if err := scan(&e.ID, &e.ProjectID, &e.Name, &e.Description, &e.Type,
+		&connRaw, &probeRaw, &e.MaxTurnTimeoutMs, &e.CreatedAt, &e.UpdatedAt); err != nil {
+		return nil, err
+	}
+	if err := scanJSON(connRaw, &e.Connection); err != nil {
+		return nil, err
+	}
+	if len(probeRaw) > 0 {
+		e.StateProbe = &models.StateProbeConfig{}
+		if err := scanJSON(probeRaw, e.StateProbe); err != nil {
+			return nil, err
+		}
+	}
+	return &e, nil
+}
+
+// ─── agent_test_cases ────────────────────────────────────────────
+
+func (s *PostgresStorage) CreateAgentTestCase(tc *models.AgentTestCase) error {
+	if tc.Status == "" {
+		tc.Status = "active"
+	}
+	return s.db.QueryRow(`
+		INSERT INTO agent_test_cases (project_id, agent_id, environment_id, name,
+			description, risk_tier, turns, evals, initial_state, suite_version,
+			status, gate_config)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+		RETURNING id`,
+		tc.ProjectID, tc.AgentID, tc.EnvironmentID, tc.Name,
+		tc.Description, tc.RiskTier, jsonbArray(tc.Turns), jsonbArray(tc.Evals),
+		jsonbObject(tc.InitialState), tc.SuiteVersion, tc.Status,
+		jsonbNullable(tc.GateConfig),
+	).Scan(&tc.ID)
+}
+
+func (s *PostgresStorage) ListAgentTestCases(projectID string) ([]models.AgentTestCase, error) {
+	rows, err := s.db.Query(agentTestCaseSelect+` WHERE project_id = $1 ORDER BY created_at DESC`, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []models.AgentTestCase
+	for rows.Next() {
+		tc, err := scanAgentTestCase(rows.Scan)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *tc)
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStorage) GetAgentTestCase(id string) (*models.AgentTestCase, error) {
+	row := s.db.QueryRow(agentTestCaseSelect+` WHERE id = $1`, id)
+	tc, err := scanAgentTestCase(row.Scan)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrAgentQANotFound
+	}
+	return tc, err
+}
+
+const agentTestCaseSelect = `
+	SELECT id, project_id, agent_id, environment_id, name, description, risk_tier,
+	       turns, evals, initial_state, suite_version, status, gate_config,
+	       created_at, updated_at
+	FROM agent_test_cases`
+
+func scanAgentTestCase(scan func(...any) error) (*models.AgentTestCase, error) {
+	var tc models.AgentTestCase
+	var turnsRaw, evalsRaw, stateRaw, gateRaw []byte
+	if err := scan(&tc.ID, &tc.ProjectID, &tc.AgentID, &tc.EnvironmentID, &tc.Name,
+		&tc.Description, &tc.RiskTier, &turnsRaw, &evalsRaw, &stateRaw,
+		&tc.SuiteVersion, &tc.Status, &gateRaw, &tc.CreatedAt, &tc.UpdatedAt); err != nil {
+		return nil, err
+	}
+	if err := scanJSON(turnsRaw, &tc.Turns); err != nil {
+		return nil, err
+	}
+	if err := scanJSON(evalsRaw, &tc.Evals); err != nil {
+		return nil, err
+	}
+	if err := scanJSON(stateRaw, &tc.InitialState); err != nil {
+		return nil, err
+	}
+	if len(gateRaw) > 0 {
+		tc.GateConfig = &models.GateConfig{}
+		if err := scanJSON(gateRaw, tc.GateConfig); err != nil {
+			return nil, err
+		}
+	}
+	return &tc, nil
+}
+
+// ─── agent_runs ──────────────────────────────────────────────────
+
+func (s *PostgresStorage) CreateAgentRun(r *models.AgentRun) error {
+	if r.Status == "" {
+		r.Status = models.AgentRunPending
+	}
+	return s.db.QueryRow(`
+		INSERT INTO agent_runs (project_id, agent_id, test_case_id, environment_id,
+			status, error_message, trace, state_delta, evals, evidence, gate,
+			initial_state, duration_ms, token_usage, started_at, completed_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+		RETURNING id`,
+		nullStr(r.ProjectID), nullStr(r.AgentID), nullStr(r.TestCaseID), nullStr(r.EnvironmentID),
+		r.Status, r.ErrorMessage, jsonbNullable(r.Trace), jsonbNullable(r.StateDelta),
+		jsonbNullable(r.Evals), jsonbNullable(r.Evidence), jsonbNullable(r.Gate),
+		jsonbNullable(r.InitialState), r.DurationMs, jsonbNullable(r.TokenUsage),
+		r.StartedAt, r.CompletedAt,
+	).Scan(&r.ID)
+}
+
+func (s *PostgresStorage) UpdateAgentRun(id string, r *models.AgentRun) error {
+	res, err := s.db.Exec(`
+		UPDATE agent_runs SET
+			status = $1, error_message = $2, trace = $3, state_delta = $4,
+			evals = $5, evidence = $6, gate = $7, initial_state = $8,
+			duration_ms = $9, token_usage = $10, started_at = $11,
+			completed_at = $12, updated_at = $13
+		WHERE id = $14`,
+		r.Status, r.ErrorMessage, jsonbNullable(r.Trace), jsonbNullable(r.StateDelta),
+		jsonbNullable(r.Evals), jsonbNullable(r.Evidence), jsonbNullable(r.Gate),
+		jsonbNullable(r.InitialState), r.DurationMs, jsonbNullable(r.TokenUsage),
+		r.StartedAt, r.CompletedAt, time.Now().UTC(), id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrAgentQANotFound
+	}
+	return nil
+}
+
+func (s *PostgresStorage) GetAgentRun(id string) (*models.AgentRun, error) {
+	row := s.db.QueryRow(agentRunSelect+` WHERE id = $1`, id)
+	r, err := scanAgentRun(row.Scan)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrAgentQANotFound
+	}
+	return r, err
+}
+
+func (s *PostgresStorage) ListAgentRuns(projectID, testCaseID string, page, limit int) ([]models.AgentRun, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	if page <= 0 {
+		page = 1
+	}
+	where := "WHERE 1=1"
+	args := []any{}
+	if projectID != "" {
+		args = append(args, projectID)
+		where += fmt.Sprintf(" AND project_id = $%d", len(args))
+	}
+	if testCaseID != "" {
+		args = append(args, testCaseID)
+		where += fmt.Sprintf(" AND test_case_id = $%d", len(args))
+	}
+	args = append(args, limit, (page-1)*limit)
+	q := fmt.Sprintf("%s %s ORDER BY created_at DESC LIMIT $%d OFFSET $%d",
+		agentRunSelect, where, len(args)-1, len(args))
+	rows, err := s.db.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []models.AgentRun
+	for rows.Next() {
+		r, err := scanAgentRun(rows.Scan)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *r)
+	}
+	return out, rows.Err()
+}
+
+const agentRunSelect = `
+	SELECT id, COALESCE(project_id::text,''), COALESCE(agent_id::text,''),
+	       COALESCE(test_case_id::text,''), COALESCE(environment_id::text,''),
+	       status, error_message, trace, state_delta, evals, evidence, gate,
+	       initial_state, duration_ms, token_usage, started_at, completed_at,
+	       created_at, updated_at
+	FROM agent_runs`
+
+func scanAgentRun(scan func(...any) error) (*models.AgentRun, error) {
+	var r models.AgentRun
+	var traceRaw, deltaRaw, evalsRaw, evidenceRaw, gateRaw, stateRaw, usageRaw []byte
+	if err := scan(&r.ID, &r.ProjectID, &r.AgentID, &r.TestCaseID, &r.EnvironmentID,
+		&r.Status, &r.ErrorMessage, &traceRaw, &deltaRaw, &evalsRaw, &evidenceRaw,
+		&gateRaw, &stateRaw, &r.DurationMs, &usageRaw, &r.StartedAt, &r.CompletedAt,
+		&r.CreatedAt, &r.UpdatedAt); err != nil {
+		return nil, err
+	}
+	if len(traceRaw) > 0 {
+		r.Trace = &models.AgentTrace{}
+		if err := scanJSON(traceRaw, r.Trace); err != nil {
+			return nil, err
+		}
+	}
+	if err := scanJSON(deltaRaw, &r.StateDelta); err != nil {
+		return nil, err
+	}
+	if err := scanJSON(evalsRaw, &r.Evals); err != nil {
+		return nil, err
+	}
+	if len(evidenceRaw) > 0 {
+		r.Evidence = &models.EvidenceVector{}
+		if err := scanJSON(evidenceRaw, r.Evidence); err != nil {
+			return nil, err
+		}
+	}
+	if len(gateRaw) > 0 {
+		r.Gate = &models.GateDecision{}
+		if err := scanJSON(gateRaw, r.Gate); err != nil {
+			return nil, err
+		}
+	}
+	if err := scanJSON(stateRaw, &r.InitialState); err != nil {
+		return nil, err
+	}
+	if len(usageRaw) > 0 {
+		r.TokenUsage = &models.TokenUsage{}
+		if err := scanJSON(usageRaw, r.TokenUsage); err != nil {
+			return nil, err
+		}
+	}
+	return &r, nil
+}

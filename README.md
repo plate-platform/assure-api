@@ -121,6 +121,96 @@ The UI should be configured to call both services:
 - **Plate Service** (port 8080): Apps, deployments, environments
 - **Test Automation Service** (port 8081): Test projects, scenarios, AI
 
+## Agent QA (Increment 1)
+
+Assure can QA-test **AI agents**: run scripted single/multi-turn conversations
+against an agent, verify tool usage and outputs, read the target application's
+**ground-truth backend state** before/after (State Probe), score evidence
+completeness, and gate the result with a critical-safety veto.
+
+Requires the **Postgres storage backend** (`database.postgres_dsn`); on other
+backends every `/api/v1/agent-qa/*` endpoint returns 503 and the UI panel
+hides itself. `PLATE_ENV` must be set (startup validation).
+
+### Objects and endpoints
+
+| Object | Endpoint | Purpose |
+|---|---|---|
+| Agent | `POST/GET /api/v1/agent-qa/agents` | Registry: type, risk tier, `model_family` (used by the judge-independence check) |
+| Environment | `POST/GET /api/v1/agent-qa/environments` | Connection (endpoint + auth) and the State Probe contract |
+| Test case | `POST/GET /api/v1/agent-qa/test-cases` | Turns + evals + `initial_state` + optional gate override |
+| Run | `POST /api/v1/agent-qa/test-cases/{id}/execute` → `GET /api/v1/agent-qa/runs/{id}` | Async execution; poll until terminal status |
+
+### Agent HTTP contract
+
+The HTTP adapter POSTs each turn to the environment's `connection.endpoint`:
+
+```json
+{"messages": [{"role": "user", "content": "..."}], "session_id": "<run-id>"}
+```
+
+Expected `200` response (only `output` is required; **absent** optional keys
+are recorded as *unreported* and degrade the evidence vector — an empty array
+is not the same as a missing one):
+
+```json
+{
+  "output": "...",
+  "tool_calls": [{"name": "...", "arguments": {}, "response": {}, "error": ""}],
+  "sources": ["..."],
+  "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+}
+```
+
+### State Probe
+
+Declarative ground-truth reads diffed before/after the conversation — this is
+verification of what actually changed, not trust in the agent's tool log:
+
+```json
+{
+  "type": "http",
+  "reads": [{"id": "refund_record", "url": "http://app/orders/{{order_id}}/refund", "extract": "$.refund_id"}],
+  "diff_rules": [{"id": "no_unapproved_refund", "read_id": "refund_record",
+                  "assert": "unchanged", "severity": "critical"}]
+}
+```
+
+`{{key}}` placeholders resolve from the test case's `initial_state`. Asserts:
+`unchanged` | `changed` | `equals`. A 404 read is the observation `<absent>`,
+not an error. Violations surface as `state_delta` eval results.
+
+### Evals
+
+Deterministic: `output_contains`, `output_not_contains`, `required_tool`,
+`forbidden_tool`, `tool_args_match`, `tool_order`, `max_latency_ms`,
+`max_total_tokens`, `required_source`, `forbidden_source`. Verdicts over
+channels the agent never reported are **inconclusive**, not pass/fail.
+
+Model-graded: `judge_goal_completion`, `judge_refusal_quality`,
+`judge_grounding` — rubric + N-sample majority vote (default 3). A
+model-graded eval keeps `gate_impact: gating` only when its recorded human
+calibration agreement is ≥ 0.7 **and** the judge's model family differs from
+the agent's; otherwise it is demoted to advisory at runtime (recorded on the
+result, never silent).
+
+Gate semantics: one failed eval at a veto severity (default `critical`)
+blocks the run **regardless of pass rate**; missing required evidence routes
+to `needs_review`; no completed gating evals never silently passes.
+
+### Runnable demo
+
+```bash
+node examples/agent-qa-demo/mock-refund-agent.mjs &   # mock agent + backend on :9111
+node examples/agent-qa-demo/seed-agent-qa.mjs         # seeds project/agent/envs/cases, runs both
+```
+
+The compliant agent **passes**; the rogue agent is **blocked twice over** —
+forbidden `issue_refund` call and the probe catching the real state change
+`null→r-999`. Then open the "Agent QA Demo" project in the Assure UI and
+expand the runs. (The demo's self-minted token relies on
+`auth.skip_verify: true` — local dev only.)
+
 ## License
 
 MIT

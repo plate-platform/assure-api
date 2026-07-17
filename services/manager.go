@@ -44,6 +44,10 @@ type Manager struct {
 	// it instead of hitting providers directly. Constructed by NewManager
 	// from AI_CHAT_API_URL + AI_CHAT_API_S2S_TOKEN env vars.
 	AIChatGateway *aichatclient.Client
+	// AgentQA runs QA test cases against AI agents (Agent QA Increment 1).
+	// Requires the Postgres storage backend; AgentQA.Enabled() is false on
+	// Supabase or when DB is nil, and the API layer returns 503.
+	AgentQA *AgentQAService
 }
 
 // SetCostReporter attaches the reporter to Manager and propagates it into
@@ -192,6 +196,13 @@ func NewManager(cfg *config.Config) *Manager {
 	// Phase 7 — construct the ai-chat-api gateway client. No-op if the env
 	// vars aren't set; callAIWithUsage falls back to direct provider calls.
 	m.initAIChatGateway()
+
+	// Agent QA runner — enabled only when DB supports AgentQAStorage
+	// (Postgres). AI may be nil: deterministic evals still run; model-graded
+	// evals report an error result.
+	if m.DB != nil {
+		m.AgentQA = NewAgentQAService(m.DB, m.AI)
+	}
 
 	return m
 }

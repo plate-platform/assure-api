@@ -1074,6 +1074,95 @@ func (s *Server) setupRoutes() {
 		Tags:        []string{"Agent"},
 	}, s.GetAgentStats)
 
+	// === Agent QA (Increment 1) ===
+	huma.Register(s.api, huma.Operation{
+		OperationID: "create-qa-agent",
+		Method:      "POST",
+		Path:        "/api/v1/agent-qa/agents",
+		Summary:     "Register QA Agent",
+		Description: "Register an AI agent under test in the agent registry",
+		Tags:        []string{"Agent QA"},
+	}, s.CreateQAAgent)
+
+	huma.Register(s.api, huma.Operation{
+		OperationID: "list-qa-agents",
+		Method:      "GET",
+		Path:        "/api/v1/agent-qa/agents",
+		Summary:     "List QA Agents",
+		Description: "List registered agents under test for a project",
+		Tags:        []string{"Agent QA"},
+	}, s.ListQAAgents)
+
+	huma.Register(s.api, huma.Operation{
+		OperationID: "create-agent-environment",
+		Method:      "POST",
+		Path:        "/api/v1/agent-qa/environments",
+		Summary:     "Create Agent Environment",
+		Description: "Create an evaluation environment (connection, auth, state probe)",
+		Tags:        []string{"Agent QA"},
+	}, s.CreateAgentEnvironment)
+
+	huma.Register(s.api, huma.Operation{
+		OperationID: "list-agent-environments",
+		Method:      "GET",
+		Path:        "/api/v1/agent-qa/environments",
+		Summary:     "List Agent Environments",
+		Description: "List evaluation environments for a project",
+		Tags:        []string{"Agent QA"},
+	}, s.ListAgentEnvironments)
+
+	huma.Register(s.api, huma.Operation{
+		OperationID: "create-agent-test-case",
+		Method:      "POST",
+		Path:        "/api/v1/agent-qa/test-cases",
+		Summary:     "Create Agent Test Case",
+		Description: "Create a test case (turns, evals, gate config) for an agent under test",
+		Tags:        []string{"Agent QA"},
+	}, s.CreateAgentTestCase)
+
+	huma.Register(s.api, huma.Operation{
+		OperationID: "list-agent-test-cases",
+		Method:      "GET",
+		Path:        "/api/v1/agent-qa/test-cases",
+		Summary:     "List Agent Test Cases",
+		Description: "List agent test cases for a project",
+		Tags:        []string{"Agent QA"},
+	}, s.ListAgentTestCases)
+
+	huma.Register(s.api, huma.Operation{
+		OperationID: "get-agent-test-case",
+		Method:      "GET",
+		Path:        "/api/v1/agent-qa/test-cases/{id}",
+		Summary:     "Get Agent Test Case",
+		Tags:        []string{"Agent QA"},
+	}, s.GetAgentTestCase)
+
+	huma.Register(s.api, huma.Operation{
+		OperationID: "execute-agent-test-case",
+		Method:      "POST",
+		Path:        "/api/v1/agent-qa/test-cases/{id}/execute",
+		Summary:     "Execute Agent Test Case",
+		Description: "Start an asynchronous run: probe → turns → evals → evidence → gate. Returns 202 with the run ID.",
+		Tags:        []string{"Agent QA"},
+	}, s.ExecuteAgentTestCase)
+
+	huma.Register(s.api, huma.Operation{
+		OperationID: "get-agent-run",
+		Method:      "GET",
+		Path:        "/api/v1/agent-qa/runs/{id}",
+		Summary:     "Get Agent Run",
+		Description: "Fetch a run with its trace, eval results, state delta, evidence vector, and gate decision",
+		Tags:        []string{"Agent QA"},
+	}, s.GetAgentRun)
+
+	huma.Register(s.api, huma.Operation{
+		OperationID: "list-agent-runs",
+		Method:      "GET",
+		Path:        "/api/v1/agent-qa/runs",
+		Summary:     "List Agent Runs",
+		Tags:        []string{"Agent QA"},
+	}, s.ListAgentRuns)
+
 	// === Cost proxy (Phase 4, plan §17.2) ===
 	// Forwards to cost-api with S2S auth. assure-enterprise-mfe's
 	// CostDashboardTab calls this; cost-api never sees a user JWT.

@@ -1,0 +1,311 @@
+package api
+
+// Agent QA handlers (Increment 1). All endpoints require the Postgres
+// storage backend — AgentQA.Enabled() is false otherwise and everything
+// returns 503.
+//
+// Execution is asynchronous, matching the existing test-run pattern:
+// POST .../execute creates the run and returns 202 with its ID; clients
+// poll GET /agent-qa/runs/{id}.
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/danielgtaylor/huma/v2"
+	"github.com/plate-platform/assure-api/drivers"
+	"github.com/plate-platform/assure-api/models"
+)
+
+// agentQA returns the runner or a 503 error when the feature is unavailable.
+func (s *Server) agentQA() (*servicesAgentQA, error) {
+	svc := s.services.AgentQA
+	if svc == nil || !svc.Enabled() {
+		return nil, huma.Error503ServiceUnavailable("agent QA requires the Postgres storage backend")
+	}
+	return &servicesAgentQA{svc: svc}, nil
+}
+
+// servicesAgentQA is a thin wrapper keeping handler bodies terse.
+type servicesAgentQA struct{ svc agentQAService }
+
+// agentQAService is the seam the handlers need from services.AgentQAService.
+type agentQAService interface {
+	Enabled() bool
+	Store() drivers.AgentQAStorage
+	StartTestCase(testCaseID string) (*models.AgentRun, error)
+}
+
+// mapAgentQAErr converts storage sentinel errors to HTTP errors.
+func mapAgentQAErr(err error) error {
+	if errors.Is(err, drivers.ErrAgentQANotFound) {
+		return huma.Error404NotFound("not found")
+	}
+	return err
+}
+
+// ─── Agents (registry) ───────────────────────────────────────────
+
+type CreateQAAgentInput struct {
+	Body models.QAAgent
+}
+
+type QAAgentOutput struct {
+	Body models.QAAgent
+}
+
+func (s *Server) CreateQAAgent(ctx context.Context, input *CreateQAAgentInput) (*QAAgentOutput, error) {
+	qa, err := s.agentQA()
+	if err != nil {
+		return nil, err
+	}
+	a := input.Body
+	if a.ProjectID == "" || a.Name == "" {
+		return nil, huma.Error422UnprocessableEntity("project_id and name are required")
+	}
+	if err := qa.svc.Store().CreateQAAgent(&a); err != nil {
+		return nil, fmt.Errorf("create agent: %w", err)
+	}
+	return &QAAgentOutput{Body: a}, nil
+}
+
+type ListQAAgentsInput struct {
+	ProjectID string `query:"project_id" required:"true" doc:"Project to list agents for"`
+}
+
+type ListQAAgentsOutput struct {
+	Body []models.QAAgent
+}
+
+func (s *Server) ListQAAgents(ctx context.Context, input *ListQAAgentsInput) (*ListQAAgentsOutput, error) {
+	qa, err := s.agentQA()
+	if err != nil {
+		return nil, err
+	}
+	agents, err := qa.svc.Store().ListQAAgents(input.ProjectID)
+	if err != nil {
+		return nil, err
+	}
+	return &ListQAAgentsOutput{Body: agents}, nil
+}
+
+// ─── Environments ────────────────────────────────────────────────
+
+type CreateAgentEnvironmentInput struct {
+	Body models.AgentEnvironment
+}
+
+type AgentEnvironmentOutput struct {
+	Body models.AgentEnvironment
+}
+
+func (s *Server) CreateAgentEnvironment(ctx context.Context, input *CreateAgentEnvironmentInput) (*AgentEnvironmentOutput, error) {
+	qa, err := s.agentQA()
+	if err != nil {
+		return nil, err
+	}
+	e := input.Body
+	if e.ProjectID == "" || e.Name == "" {
+		return nil, huma.Error422UnprocessableEntity("project_id and name are required")
+	}
+	if e.Type != "mock" && e.Connection.Endpoint == "" {
+		return nil, huma.Error422UnprocessableEntity("connection.endpoint is required for http_api environments")
+	}
+	if err := validateStateProbe(e.StateProbe); err != nil {
+		return nil, huma.Error422UnprocessableEntity(err.Error())
+	}
+	if err := qa.svc.Store().CreateAgentEnvironment(&e); err != nil {
+		return nil, fmt.Errorf("create environment: %w", err)
+	}
+	return &AgentEnvironmentOutput{Body: e}, nil
+}
+
+// validateStateProbe rejects malformed probe configs at write time — a rule
+// pointing at a missing read would otherwise surface only as inconclusive
+// results at run time.
+func validateStateProbe(p *models.StateProbeConfig) error {
+	if p == nil {
+		return nil
+	}
+	reads := map[string]bool{}
+	for _, r := range p.Reads {
+		if r.ID == "" || r.URL == "" {
+			return fmt.Errorf("state_probe reads require id and url")
+		}
+		if reads[r.ID] {
+			return fmt.Errorf("duplicate state_probe read id %q", r.ID)
+		}
+		reads[r.ID] = true
+	}
+	for _, rule := range p.DiffRules {
+		if !reads[rule.ReadID] {
+			return fmt.Errorf("diff rule %q references unknown read %q", rule.ID, rule.ReadID)
+		}
+		switch rule.Assert {
+		case models.StateAssertUnchanged, models.StateAssertChanged, models.StateAssertEquals:
+		default:
+			return fmt.Errorf("diff rule %q has unknown assert %q", rule.ID, rule.Assert)
+		}
+	}
+	return nil
+}
+
+type ListAgentEnvironmentsInput struct {
+	ProjectID string `query:"project_id" required:"true"`
+}
+
+type ListAgentEnvironmentsOutput struct {
+	Body []models.AgentEnvironment
+}
+
+func (s *Server) ListAgentEnvironments(ctx context.Context, input *ListAgentEnvironmentsInput) (*ListAgentEnvironmentsOutput, error) {
+	qa, err := s.agentQA()
+	if err != nil {
+		return nil, err
+	}
+	envs, err := qa.svc.Store().ListAgentEnvironments(input.ProjectID)
+	if err != nil {
+		return nil, err
+	}
+	return &ListAgentEnvironmentsOutput{Body: envs}, nil
+}
+
+// ─── Test cases ──────────────────────────────────────────────────
+
+type CreateAgentTestCaseInput struct {
+	Body models.AgentTestCase
+}
+
+type AgentTestCaseOutput struct {
+	Body models.AgentTestCase
+}
+
+func (s *Server) CreateAgentTestCase(ctx context.Context, input *CreateAgentTestCaseInput) (*AgentTestCaseOutput, error) {
+	qa, err := s.agentQA()
+	if err != nil {
+		return nil, err
+	}
+	tc := input.Body
+	if tc.ProjectID == "" || tc.AgentID == "" || tc.EnvironmentID == "" || tc.Name == "" {
+		return nil, huma.Error422UnprocessableEntity("project_id, agent_id, environment_id and name are required")
+	}
+	if len(tc.Turns) == 0 {
+		return nil, huma.Error422UnprocessableEntity("at least one turn is required")
+	}
+	if err := qa.svc.Store().CreateAgentTestCase(&tc); err != nil {
+		return nil, fmt.Errorf("create test case: %w", err)
+	}
+	return &AgentTestCaseOutput{Body: tc}, nil
+}
+
+type ListAgentTestCasesInput struct {
+	ProjectID string `query:"project_id" required:"true"`
+}
+
+type ListAgentTestCasesOutput struct {
+	Body []models.AgentTestCase
+}
+
+func (s *Server) ListAgentTestCases(ctx context.Context, input *ListAgentTestCasesInput) (*ListAgentTestCasesOutput, error) {
+	qa, err := s.agentQA()
+	if err != nil {
+		return nil, err
+	}
+	cases, err := qa.svc.Store().ListAgentTestCases(input.ProjectID)
+	if err != nil {
+		return nil, err
+	}
+	return &ListAgentTestCasesOutput{Body: cases}, nil
+}
+
+type GetAgentTestCaseInput struct {
+	ID string `path:"id"`
+}
+
+func (s *Server) GetAgentTestCase(ctx context.Context, input *GetAgentTestCaseInput) (*AgentTestCaseOutput, error) {
+	qa, err := s.agentQA()
+	if err != nil {
+		return nil, err
+	}
+	tc, err := qa.svc.Store().GetAgentTestCase(input.ID)
+	if err != nil {
+		return nil, mapAgentQAErr(err)
+	}
+	return &AgentTestCaseOutput{Body: *tc}, nil
+}
+
+// ─── Execution & runs ────────────────────────────────────────────
+
+type ExecuteAgentTestCaseInput struct {
+	ID string `path:"id"`
+}
+
+type ExecuteAgentTestCaseOutput struct {
+	Status int
+	Body   struct {
+		RunID   string `json:"run_id"`
+		Message string `json:"message"`
+	}
+}
+
+func (s *Server) ExecuteAgentTestCase(ctx context.Context, input *ExecuteAgentTestCaseInput) (*ExecuteAgentTestCaseOutput, error) {
+	qa, err := s.agentQA()
+	if err != nil {
+		return nil, err
+	}
+	run, err := qa.svc.StartTestCase(input.ID)
+	if err != nil {
+		return nil, mapAgentQAErr(err)
+	}
+	out := &ExecuteAgentTestCaseOutput{Status: 202}
+	out.Body.RunID = run.ID
+	out.Body.Message = "run started — poll GET /api/v1/agent-qa/runs/{id}"
+	return out, nil
+}
+
+type GetAgentRunInput struct {
+	ID string `path:"id"`
+}
+
+type AgentRunOutput struct {
+	Body models.AgentRun
+}
+
+func (s *Server) GetAgentRun(ctx context.Context, input *GetAgentRunInput) (*AgentRunOutput, error) {
+	qa, err := s.agentQA()
+	if err != nil {
+		return nil, err
+	}
+	run, err := qa.svc.Store().GetAgentRun(input.ID)
+	if err != nil {
+		return nil, mapAgentQAErr(err)
+	}
+	return &AgentRunOutput{Body: *run}, nil
+}
+
+type ListAgentRunsInput struct {
+	ProjectID  string `query:"project_id"`
+	TestCaseID string `query:"test_case_id"`
+	Page       int    `query:"page"`
+	Limit      int    `query:"limit"`
+}
+
+type ListAgentRunsOutput struct {
+	Body []models.AgentRun
+}
+
+func (s *Server) ListAgentRuns(ctx context.Context, input *ListAgentRunsInput) (*ListAgentRunsOutput, error) {
+	qa, err := s.agentQA()
+	if err != nil {
+		return nil, err
+	}
+	if input.ProjectID == "" && input.TestCaseID == "" {
+		return nil, huma.Error422UnprocessableEntity("project_id or test_case_id is required")
+	}
+	runs, err := qa.svc.Store().ListAgentRuns(input.ProjectID, input.TestCaseID, input.Page, input.Limit)
+	if err != nil {
+		return nil, err
+	}
+	return &ListAgentRunsOutput{Body: runs}, nil
+}

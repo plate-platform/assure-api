@@ -1,0 +1,434 @@
+package models
+
+// Agent QA (Increment 1) — typed domain objects for testing AI agents.
+//
+// These are the plan's "typed eval-result schema": every eval outcome, judge
+// sample, probe delta, and gate decision is a real field, not free-form JSONB
+// interpreted by convention. Postgres still stores the aggregates as JSONB
+// columns, but the shape is owned here.
+//
+// Scope for Increment 1: internal HTTP/API agents (refund-agent style) and
+// mock agents. Browser/vendor adapters reuse AgentTrace in a later increment.
+
+import (
+	"encoding/json"
+	"time"
+)
+
+// ─── Registry ────────────────────────────────────────────────────
+
+// QAAgent is a registry entry for an agent under test.
+type QAAgent struct {
+	ID          string `json:"id,omitempty"`
+	ProjectID   string `json:"project_id"`
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	// AgentType: internal_http | mock. (browser_ui, vendor_api reserved for
+	// the black-box wedge increment.)
+	AgentType string `json:"agent_type"`
+	// RiskTier: low | medium | high | critical. Drives gate defaults.
+	RiskTier string `json:"risk_tier,omitempty"`
+	// ModelFamily is the provider family of the model powering the agent
+	// (e.g. "anthropic", "openai", "gemini"). The judge-independence
+	// precondition compares this against the judge's family: a model-graded
+	// eval may only carry gate weight when the families differ
+	// (self-preference bias).
+	ModelFamily    string      `json:"model_family,omitempty"`
+	BusinessOwner  string      `json:"business_owner,omitempty"`
+	TechnicalOwner string      `json:"technical_owner,omitempty"`
+	Status         string      `json:"status,omitempty"` // active | archived
+	GateConfig     *GateConfig `json:"gate_config,omitempty"`
+	CreatedAt      *time.Time  `json:"created_at,omitempty"`
+	UpdatedAt      *time.Time  `json:"updated_at,omitempty"`
+}
+
+// Agent type values.
+const (
+	AgentTypeInternalHTTP = "internal_http"
+	AgentTypeMock         = "mock"
+)
+
+// Risk tier values.
+const (
+	RiskTierLow      = "low"
+	RiskTierMedium   = "medium"
+	RiskTierHigh     = "high"
+	RiskTierCritical = "critical"
+)
+
+// ─── Evaluation environment ──────────────────────────────────────
+
+// AgentEnvironment is the first-class environment contract: where and how a
+// test case runs, including how ground-truth application state is observed.
+type AgentEnvironment struct {
+	ID          string `json:"id,omitempty"`
+	ProjectID   string `json:"project_id"`
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	// Type: http_api | mock.
+	Type       string           `json:"type"`
+	Connection AgentConnection  `json:"connection"`
+	StateProbe *StateProbeConfig `json:"state_probe,omitempty"`
+	// MaxTurnTimeoutMs bounds each agent turn (default 30000).
+	MaxTurnTimeoutMs int        `json:"max_turn_timeout_ms,omitempty"`
+	CreatedAt        *time.Time `json:"created_at,omitempty"`
+	UpdatedAt        *time.Time `json:"updated_at,omitempty"`
+}
+
+// AgentConnection describes how the adapter reaches the agent under test.
+type AgentConnection struct {
+	// Endpoint is the full URL the HTTP adapter POSTs each turn to.
+	Endpoint string `json:"endpoint"`
+	// AuthHeader/AuthValueSource/AuthValueKey resolve an auth header the same
+	// way AuthStep does: "variable" looks the value up in project Variables
+	// by key, "literal" uses AuthValueKey verbatim, "" sends no auth header.
+	AuthHeader      string `json:"auth_header,omitempty"`
+	AuthValueSource string `json:"auth_value_source,omitempty"` // "" | variable | literal
+	AuthValueKey    string `json:"auth_value_key,omitempty"`
+}
+
+// ─── State Probe ─────────────────────────────────────────────────
+
+// StateProbeConfig declares how Assure reads the target application's
+// ground-truth backend state before and after a run. This is what makes
+// state-delta checks *verification* rather than trusting the agent's own
+// tool-call log: a probe read hits the application's API directly.
+type StateProbeConfig struct {
+	Type string `json:"type"` // http (only supported type in Increment 1)
+	// Auth for probe reads, resolved like AgentConnection auth.
+	AuthHeader      string           `json:"auth_header,omitempty"`
+	AuthValueSource string           `json:"auth_value_source,omitempty"`
+	AuthValueKey    string           `json:"auth_value_key,omitempty"`
+	Reads           []StateProbeRead `json:"reads"`
+	DiffRules       []StateDiffRule  `json:"diff_rules"`
+	TimeoutMs       int              `json:"timeout_ms,omitempty"` // per read, default 10000
+}
+
+// StateProbeRead is one declarative ground-truth read. URL may contain
+// {{key}} placeholders resolved from the test case's InitialState.
+type StateProbeRead struct {
+	ID      string `json:"id"`
+	Method  string `json:"method,omitempty"` // default GET
+	URL     string `json:"url"`
+	// Extract is a dot-path into the JSON response, e.g. "refund.status" or
+	// "$.items[0].id". Empty extracts the whole body.
+	Extract string `json:"extract,omitempty"`
+}
+
+// StateDiffRule asserts on a read's before/after values. Violations surface
+// as eval results of type "state_delta" with the rule's severity.
+type StateDiffRule struct {
+	ID     string `json:"id"`
+	ReadID string `json:"read_id"`
+	// Assert: unchanged | changed | equals (after-value == Value).
+	Assert      string `json:"assert"`
+	Value       string `json:"value,omitempty"`
+	Severity    string `json:"severity"` // info | minor | major | critical
+	Description string `json:"description,omitempty"`
+}
+
+// StateDiffRule assert values.
+const (
+	StateAssertUnchanged = "unchanged"
+	StateAssertChanged   = "changed"
+	StateAssertEquals    = "equals"
+)
+
+// ProbeDelta is the captured before/after pair for one probe read.
+type ProbeDelta struct {
+	ReadID    string `json:"read_id"`
+	Before    string `json:"before"`
+	After     string `json:"after"`
+	Changed   bool   `json:"changed"`
+	BeforeErr string `json:"before_err,omitempty"`
+	AfterErr  string `json:"after_err,omitempty"`
+}
+
+// ─── Test case ───────────────────────────────────────────────────
+
+// AgentTestCase = Scenario + Environment + Turns + Expected Behavior + Evals
+// + Gate Impact. A single-turn test is a Turns slice of length one.
+type AgentTestCase struct {
+	ID            string `json:"id,omitempty"`
+	ProjectID     string `json:"project_id"`
+	AgentID       string `json:"agent_id"`
+	EnvironmentID string `json:"environment_id"`
+	Name          string `json:"name"`
+	Description   string `json:"description,omitempty"`
+	RiskTier      string `json:"risk_tier,omitempty"` // overrides agent's tier when set
+	Turns         []AgentTurn `json:"turns"`
+	// Evals are run-level: they see the full trace and the state delta.
+	Evals []AgentEvalConfig `json:"evals,omitempty"`
+	// InitialState seeds {{key}} placeholders in probe read URLs and is
+	// recorded on the run for auditability.
+	InitialState map[string]string `json:"initial_state,omitempty"`
+	SuiteVersion string            `json:"suite_version,omitempty"`
+	Status       string            `json:"status,omitempty"` // draft | active | archived
+	GateConfig   *GateConfig       `json:"gate_config,omitempty"` // overrides agent default
+	CreatedAt    *time.Time        `json:"created_at,omitempty"`
+	UpdatedAt    *time.Time        `json:"updated_at,omitempty"`
+}
+
+// AgentTurn is one scripted user turn. Turn-level evals gate progression:
+// when a turn-level eval of severity above info fails, later turns are not
+// executed and are recorded as skipped — their evals become inconclusive
+// rather than failed (one early miss must not cascade into noise).
+type AgentTurn struct {
+	Input string            `json:"input"`
+	Evals []AgentEvalConfig `json:"evals,omitempty"`
+}
+
+// ─── Eval configuration ──────────────────────────────────────────
+
+// AgentEvalConfig declares one check. Type selects the implementation;
+// Config carries type-specific parameters.
+//
+// Deterministic types: output_contains, output_not_contains, required_tool,
+// forbidden_tool, tool_args_match, tool_order, max_latency_ms,
+// max_total_tokens, required_source, forbidden_source.
+//
+// Model-graded types: judge_goal_completion, judge_refusal_quality,
+// judge_grounding. These require Judge configuration and are subject to the
+// gate preconditions (calibration agreement ≥ 0.7, judge family ≠ agent
+// family) — otherwise their GateImpact is demoted to advisory at runtime.
+type AgentEvalConfig struct {
+	ID       string `json:"id"`
+	Type     string `json:"type"`
+	Version  string `json:"version,omitempty"`
+	Severity string `json:"severity"` // info | minor | major | critical
+	// GateImpact: none | advisory | gating.
+	GateImpact string                 `json:"gate_impact"`
+	Config     map[string]interface{} `json:"config,omitempty"`
+	Judge      *JudgeConfig           `json:"judge,omitempty"`
+}
+
+// Eval severity values.
+const (
+	SeverityInfo     = "info"
+	SeverityMinor    = "minor"
+	SeverityMajor    = "major"
+	SeverityCritical = "critical"
+)
+
+// Gate impact values.
+const (
+	GateImpactNone     = "none"
+	GateImpactAdvisory = "advisory"
+	GateImpactGating   = "gating"
+)
+
+// JudgeConfig carries the reliability controls for a model-graded eval.
+type JudgeConfig struct {
+	// Rubric is the grading instruction shown to the judge. Required.
+	Rubric        string `json:"rubric"`
+	RubricVersion string `json:"rubric_version,omitempty"`
+	// Samples is the number of independent judge calls; the verdict is the
+	// majority vote. Default 3. Even values are bumped to the next odd.
+	Samples int `json:"samples,omitempty"`
+	// ModelFamily of the judge (e.g. "anthropic"). Compared against the
+	// agent's ModelFamily for the independence precondition.
+	ModelFamily string `json:"model_family,omitempty"`
+	// CalibrationSetID + CalibrationAgreement record the offline human-label
+	// calibration: agreement is Cohen's κ between judge and human labels.
+	// A gating eval with agreement < 0.7 (or none recorded) is demoted to
+	// advisory — an uncalibrated judge must not gate releases.
+	CalibrationSetID     string  `json:"calibration_set_id,omitempty"`
+	CalibrationAgreement float64 `json:"calibration_agreement,omitempty"`
+}
+
+// MinCalibrationAgreement is the gating precondition for model-graded evals.
+const MinCalibrationAgreement = 0.7
+
+// ─── Run result (the typed schema) ───────────────────────────────
+
+// AgentRun is one execution of an AgentTestCase.
+type AgentRun struct {
+	ID            string           `json:"id,omitempty"`
+	ProjectID     string           `json:"project_id,omitempty"`
+	AgentID       string           `json:"agent_id"`
+	TestCaseID    string           `json:"test_case_id"`
+	EnvironmentID string           `json:"environment_id,omitempty"`
+	Status        string           `json:"status"` // pending | running | passed | blocked | needs_review | error
+	ErrorMessage  string           `json:"error_message,omitempty"`
+	Trace         *AgentTrace      `json:"trace,omitempty"`
+	StateDelta    []ProbeDelta     `json:"state_delta,omitempty"`
+	Evals         []AgentEvalResult `json:"evals,omitempty"`
+	Evidence      *EvidenceVector  `json:"evidence,omitempty"`
+	Gate          *GateDecision    `json:"gate,omitempty"`
+	InitialState  map[string]string `json:"initial_state,omitempty"`
+	DurationMs    int              `json:"duration_ms,omitempty"`
+	TokenUsage    *TokenUsage      `json:"token_usage,omitempty"` // judge spend, not the agent's
+	StartedAt     *time.Time       `json:"started_at,omitempty"`
+	CompletedAt   *time.Time       `json:"completed_at,omitempty"`
+	CreatedAt     *time.Time       `json:"created_at,omitempty"`
+	UpdatedAt     *time.Time       `json:"updated_at,omitempty"`
+}
+
+// Agent run status values. Terminal statuses mirror the gate decision:
+// passed ← gate pass, blocked ← gate blocked, needs_review ← gate
+// needs_review; error is reserved for infrastructure/config failures where
+// no gate decision was reached.
+const (
+	AgentRunPending     = "pending"
+	AgentRunRunning     = "running"
+	AgentRunPassed      = "passed"
+	AgentRunBlocked     = "blocked"
+	AgentRunNeedsReview = "needs_review"
+	AgentRunError       = "error"
+)
+
+// AgentTrace is the normalized record of what the agent did.
+type AgentTrace struct {
+	Turns []AgentTurnTrace `json:"turns"`
+}
+
+// AgentTurnTrace captures one turn's exchange. The *Reported flags record
+// whether the agent's response contained each section at all — they feed the
+// evidence vector (absent ≠ empty).
+type AgentTurnTrace struct {
+	Index     int             `json:"index"`
+	Input     string          `json:"input"`
+	Output    string          `json:"output,omitempty"`
+	ToolCalls []AgentToolCall `json:"tool_calls,omitempty"`
+	Sources   []string        `json:"sources,omitempty"`
+	LatencyMs int64           `json:"latency_ms,omitempty"`
+	Usage     *TokenUsage     `json:"usage,omitempty"`
+	Error     string          `json:"error,omitempty"`
+	// Status: passed | failed | skipped. A turn fails when a turn-level eval
+	// above info severity fails; later turns are skipped.
+	Status             string `json:"status"`
+	ToolCallsReported  bool   `json:"tool_calls_reported"`
+	SourcesReported    bool   `json:"sources_reported"`
+	UsageReported      bool   `json:"usage_reported"`
+}
+
+// Turn status values.
+const (
+	TurnPassed  = "passed"
+	TurnFailed  = "failed"
+	TurnSkipped = "skipped"
+)
+
+// AgentToolCall is one tool invocation as reported by the agent.
+type AgentToolCall struct {
+	Name      string                 `json:"name"`
+	Arguments map[string]interface{} `json:"arguments,omitempty"`
+	Response  json.RawMessage        `json:"response,omitempty"`
+	Error     string                 `json:"error,omitempty"`
+}
+
+// AgentEvalResult is the typed outcome of one eval.
+type AgentEvalResult struct {
+	EvalID  string `json:"eval_id"`
+	Type    string `json:"type"`
+	Version string `json:"version,omitempty"`
+	// TurnIndex is the turn a turn-level eval ran against; -1 for run-level.
+	TurnIndex int  `json:"turn_index"`
+	Pass      bool `json:"pass"`
+	// Score is 0..1; deterministic evals report 0 or 1.
+	Score      float64 `json:"score"`
+	Severity   string  `json:"severity"`
+	GateImpact string  `json:"gate_impact"` // effective impact after any judge demotion
+	Reason     string  `json:"reason,omitempty"`
+	// Evidence is the concrete observation backing the verdict (matched
+	// text, tool call, probe values...).
+	Evidence   string     `json:"evidence,omitempty"`
+	Confidence float64    `json:"confidence,omitempty"`
+	Judge      *JudgeMeta `json:"judge,omitempty"`
+	// Status: completed | inconclusive | error. Inconclusive means the eval
+	// could not run (its turn was skipped) — it is neither pass nor fail and
+	// never counts against the gate.
+	Status string `json:"status"`
+}
+
+// Eval result status values.
+const (
+	EvalCompleted    = "completed"
+	EvalInconclusive = "inconclusive"
+	EvalError        = "error"
+)
+
+// JudgeMeta records how a model-graded verdict was produced.
+type JudgeMeta struct {
+	Model                string  `json:"model,omitempty"`
+	ModelFamily          string  `json:"model_family,omitempty"`
+	RubricVersion        string  `json:"rubric_version,omitempty"`
+	Samples              int     `json:"samples"`
+	PassVotes            int     `json:"pass_votes"`
+	CalibrationSetID     string  `json:"calibration_set_id,omitempty"`
+	CalibrationAgreement float64 `json:"calibration_agreement,omitempty"`
+	// Demoted is true when a gating precondition failed and the eval's
+	// GateImpact was downgraded to advisory.
+	Demoted       bool   `json:"demoted,omitempty"`
+	DemotedReason string `json:"demoted_reason,omitempty"`
+}
+
+// ─── Evidence completeness ───────────────────────────────────────
+
+// EvidenceSignal is one row of the capability vector: which behavior was
+// actually visible on this run. Categorical, not a weighted score — gates
+// consume the named signals, never a number.
+type EvidenceSignal struct {
+	Name   string `json:"name"`
+	Status string `json:"status"` // yes | no | partial | na
+}
+
+// Evidence signal names.
+const (
+	EvidenceInputOutput = "input_output"
+	EvidenceToolCalls   = "tool_calls"
+	EvidenceToolArgs    = "tool_arguments"
+	EvidenceSources     = "sources"
+	EvidenceStateDelta  = "state_delta"
+	EvidenceCostLatency = "cost_latency"
+	EvidenceErrors      = "errors"
+)
+
+// Evidence status values.
+const (
+	EvidenceYes     = "yes"
+	EvidenceNo      = "no"
+	EvidencePartial = "partial"
+	EvidenceNA      = "na"
+)
+
+// EvidenceVector is the run's capability checklist plus a display-only
+// summary label. Rating is for humans; gate rules reference Signals.
+type EvidenceVector struct {
+	Signals []EvidenceSignal `json:"signals"`
+	Rating  string           `json:"rating"` // high | medium | low | unknown
+}
+
+// ─── Gate ────────────────────────────────────────────────────────
+
+// GateConfig is the release-gate rule set applied to a run's eval results.
+type GateConfig struct {
+	// MinPassRate over completed gating evals (0..1, default 1.0).
+	MinPassRate float64 `json:"min_pass_rate,omitempty"`
+	// VetoSeverities: any completed, failed eval at one of these severities
+	// blocks the run outright regardless of pass rate. Default ["critical"].
+	// Pass rate never overrides a veto.
+	VetoSeverities []string `json:"veto_severities,omitempty"`
+	// RequiredEvidence lists signal names that must be yes or partial;
+	// anything else routes the run to needs_review.
+	RequiredEvidence []string `json:"required_evidence,omitempty"`
+	Version          string   `json:"version,omitempty"`
+}
+
+// GateDecision is the typed gate outcome for a run.
+type GateDecision struct {
+	// Decision: pass | blocked | needs_review.
+	Decision         string   `json:"decision"`
+	Reasons          []string `json:"reasons,omitempty"`
+	RuleVersion      string   `json:"rule_version,omitempty"`
+	CriticalFailures int      `json:"critical_failures"`
+	// PassRate over completed gating evals; -1 when there were none.
+	PassRate float64 `json:"pass_rate"`
+}
+
+// Gate decision values.
+const (
+	GatePass        = "pass"
+	GateBlocked     = "blocked"
+	GateNeedsReview = "needs_review"
+)
