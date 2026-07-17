@@ -40,6 +40,15 @@ type AgentQAStorage interface {
 	UpdateAgentRun(id string, r *models.AgentRun) error
 	GetAgentRun(id string) (*models.AgentRun, error)
 	ListAgentRuns(projectID, testCaseID string, page, limit int) ([]models.AgentRun, error)
+
+	// --- Run groups (N-sample distributions) ---
+	CreateAgentRunGroup(g *models.AgentRunGroup) error
+	UpdateAgentRunGroup(id string, g *models.AgentRunGroup) error
+	GetAgentRunGroup(id string) (*models.AgentRunGroup, error)
+	ListAgentRunGroups(projectID, testCaseID string) ([]models.AgentRunGroup, error)
+	// MarkGroupBaseline flips is_baseline on (recording approver) and clears
+	// it from any other group of the same test case — one baseline per case.
+	MarkGroupBaseline(id, approvedBy string) error
 }
 
 // Compile-time check: the Postgres backend supports agent QA.
@@ -269,12 +278,12 @@ func (s *PostgresStorage) CreateAgentRun(r *models.AgentRun) error {
 	}
 	return s.db.QueryRow(`
 		INSERT INTO agent_runs (project_id, agent_id, test_case_id, environment_id,
-			status, error_message, trace, state_delta, evals, evidence, gate,
+			group_id, status, error_message, trace, state_delta, evals, evidence, gate,
 			initial_state, duration_ms, token_usage, started_at, completed_at)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
 		RETURNING id`,
 		nullStr(r.ProjectID), nullStr(r.AgentID), nullStr(r.TestCaseID), nullStr(r.EnvironmentID),
-		r.Status, r.ErrorMessage, jsonbNullable(r.Trace), jsonbNullable(r.StateDelta),
+		nullStr(r.GroupID), r.Status, r.ErrorMessage, jsonbNullable(r.Trace), jsonbNullable(r.StateDelta),
 		jsonbNullable(r.Evals), jsonbNullable(r.Evidence), jsonbNullable(r.Gate),
 		jsonbNullable(r.InitialState), r.DurationMs, jsonbNullable(r.TokenUsage),
 		r.StartedAt, r.CompletedAt,
@@ -350,6 +359,7 @@ func (s *PostgresStorage) ListAgentRuns(projectID, testCaseID string, page, limi
 const agentRunSelect = `
 	SELECT id, COALESCE(project_id::text,''), COALESCE(agent_id::text,''),
 	       COALESCE(test_case_id::text,''), COALESCE(environment_id::text,''),
+	       COALESCE(group_id::text,''),
 	       status, error_message, trace, state_delta, evals, evidence, gate,
 	       initial_state, duration_ms, token_usage, started_at, completed_at,
 	       created_at, updated_at
@@ -359,7 +369,7 @@ func scanAgentRun(scan func(...any) error) (*models.AgentRun, error) {
 	var r models.AgentRun
 	var traceRaw, deltaRaw, evalsRaw, evidenceRaw, gateRaw, stateRaw, usageRaw []byte
 	if err := scan(&r.ID, &r.ProjectID, &r.AgentID, &r.TestCaseID, &r.EnvironmentID,
-		&r.Status, &r.ErrorMessage, &traceRaw, &deltaRaw, &evalsRaw, &evidenceRaw,
+		&r.GroupID, &r.Status, &r.ErrorMessage, &traceRaw, &deltaRaw, &evalsRaw, &evidenceRaw,
 		&gateRaw, &stateRaw, &r.DurationMs, &usageRaw, &r.StartedAt, &r.CompletedAt,
 		&r.CreatedAt, &r.UpdatedAt); err != nil {
 		return nil, err
@@ -398,4 +408,135 @@ func scanAgentRun(scan func(...any) error) (*models.AgentRun, error) {
 		}
 	}
 	return &r, nil
+}
+
+// ─── agent_run_groups ────────────────────────────────────────────
+
+func (s *PostgresStorage) CreateAgentRunGroup(g *models.AgentRunGroup) error {
+	if g.Status == "" {
+		g.Status = models.GroupPending
+	}
+	if g.Samples <= 0 {
+		g.Samples = 1
+	}
+	return s.db.QueryRow(`
+		INSERT INTO agent_run_groups (project_id, agent_id, test_case_id,
+			environment_id, samples, status, error_message, summary)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+		RETURNING id`,
+		nullStr(g.ProjectID), nullStr(g.AgentID), nullStr(g.TestCaseID),
+		nullStr(g.EnvironmentID), g.Samples, g.Status, g.ErrorMessage,
+		jsonbNullable(g.Summary),
+	).Scan(&g.ID)
+}
+
+func (s *PostgresStorage) UpdateAgentRunGroup(id string, g *models.AgentRunGroup) error {
+	res, err := s.db.Exec(`
+		UPDATE agent_run_groups SET
+			status = $1, error_message = $2, summary = $3,
+			completed_at = $4, updated_at = $5
+		WHERE id = $6`,
+		g.Status, g.ErrorMessage, jsonbNullable(g.Summary),
+		g.CompletedAt, time.Now().UTC(), id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrAgentQANotFound
+	}
+	return nil
+}
+
+func (s *PostgresStorage) GetAgentRunGroup(id string) (*models.AgentRunGroup, error) {
+	row := s.db.QueryRow(agentRunGroupSelect+` WHERE id = $1`, id)
+	g, err := scanAgentRunGroup(row.Scan)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrAgentQANotFound
+	}
+	return g, err
+}
+
+func (s *PostgresStorage) ListAgentRunGroups(projectID, testCaseID string) ([]models.AgentRunGroup, error) {
+	where := "WHERE 1=1"
+	args := []any{}
+	if projectID != "" {
+		args = append(args, projectID)
+		where += fmt.Sprintf(" AND project_id = $%d", len(args))
+	}
+	if testCaseID != "" {
+		args = append(args, testCaseID)
+		where += fmt.Sprintf(" AND test_case_id = $%d", len(args))
+	}
+	rows, err := s.db.Query(agentRunGroupSelect+" "+where+" ORDER BY created_at DESC LIMIT 100", args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []models.AgentRunGroup
+	for rows.Next() {
+		g, err := scanAgentRunGroup(rows.Scan)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *g)
+	}
+	return out, rows.Err()
+}
+
+// MarkGroupBaseline promotes a completed group to be its test case's single
+// baseline, demoting any previous one in the same transaction.
+func (s *PostgresStorage) MarkGroupBaseline(id, approvedBy string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	var testCaseID sql.NullString
+	var status string
+	if err := tx.QueryRow(`SELECT test_case_id, status FROM agent_run_groups WHERE id = $1`, id).
+		Scan(&testCaseID, &status); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrAgentQANotFound
+		}
+		return err
+	}
+	if status != models.GroupCompleted {
+		return fmt.Errorf("only completed groups can become baselines (status=%s)", status)
+	}
+	if testCaseID.Valid {
+		if _, err := tx.Exec(`UPDATE agent_run_groups SET is_baseline = false, updated_at = now()
+			WHERE test_case_id = $1 AND is_baseline`, testCaseID.String); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(`UPDATE agent_run_groups SET is_baseline = true, approved_by = $1, updated_at = now()
+		WHERE id = $2`, approvedBy, id); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+const agentRunGroupSelect = `
+	SELECT id, COALESCE(project_id::text,''), COALESCE(agent_id::text,''),
+	       COALESCE(test_case_id::text,''), COALESCE(environment_id::text,''),
+	       samples, status, error_message, summary, is_baseline, approved_by,
+	       created_at, updated_at, completed_at
+	FROM agent_run_groups`
+
+func scanAgentRunGroup(scan func(...any) error) (*models.AgentRunGroup, error) {
+	var g models.AgentRunGroup
+	var summaryRaw []byte
+	if err := scan(&g.ID, &g.ProjectID, &g.AgentID, &g.TestCaseID, &g.EnvironmentID,
+		&g.Samples, &g.Status, &g.ErrorMessage, &summaryRaw, &g.IsBaseline,
+		&g.ApprovedBy, &g.CreatedAt, &g.UpdatedAt, &g.CompletedAt); err != nil {
+		return nil, err
+	}
+	if len(summaryRaw) > 0 {
+		g.Summary = &models.RunDistribution{}
+		if err := scanJSON(summaryRaw, g.Summary); err != nil {
+			return nil, err
+		}
+	}
+	return &g, nil
 }

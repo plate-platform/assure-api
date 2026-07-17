@@ -33,6 +33,7 @@ type fakeQAStore struct {
 	envs   map[string]*models.AgentEnvironment
 	cases  map[string]*models.AgentTestCase
 	runs   map[string]*models.AgentRun
+	groups map[string]*models.AgentRunGroup
 	nextID int
 }
 
@@ -146,6 +147,11 @@ func (b *refundBackendState) server() *httptest.Server {
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b.mu.Lock()
 		defer b.mu.Unlock()
+		if r.Method == http.MethodPost && r.URL.Path == "/reset" {
+			b.refundID = ""
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true})
+			return
+		}
 		var id interface{}
 		if b.refundID != "" {
 			id = b.refundID

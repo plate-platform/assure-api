@@ -35,6 +35,7 @@ type agentQAService interface {
 	Enabled() bool
 	Store() drivers.AgentQAStorage
 	StartTestCase(testCaseID string) (*models.AgentRun, error)
+	StartTestCaseGroup(testCaseID string, samples int) (*models.AgentRunGroup, error)
 }
 
 // mapAgentQAErr converts storage sentinel errors to HTTP errors.
@@ -308,4 +309,108 @@ func (s *Server) ListAgentRuns(ctx context.Context, input *ListAgentRunsInput) (
 		return nil, err
 	}
 	return &ListAgentRunsOutput{Body: runs}, nil
+}
+
+// ─── Run groups (N-sample distributions) ─────────────────────────
+
+type ExecuteAgentSuiteInput struct {
+	ID   string `path:"id"`
+	Body struct {
+		Samples int `json:"samples,omitempty" doc:"Number of samples to run (default 3, max 50)"`
+	}
+}
+
+type ExecuteAgentSuiteOutput struct {
+	Status int
+	Body   struct {
+		GroupID string `json:"group_id"`
+		Samples int    `json:"samples"`
+		Message string `json:"message"`
+	}
+}
+
+func (s *Server) ExecuteAgentSuite(ctx context.Context, input *ExecuteAgentSuiteInput) (*ExecuteAgentSuiteOutput, error) {
+	qa, err := s.agentQA()
+	if err != nil {
+		return nil, err
+	}
+	samples := input.Body.Samples
+	if samples <= 0 {
+		samples = 3
+	}
+	group, err := qa.svc.StartTestCaseGroup(input.ID, samples)
+	if err != nil {
+		return nil, mapAgentQAErr(err)
+	}
+	out := &ExecuteAgentSuiteOutput{Status: 202}
+	out.Body.GroupID = group.ID
+	out.Body.Samples = group.Samples
+	out.Body.Message = "group started — poll GET /api/v1/agent-qa/groups/{id}"
+	return out, nil
+}
+
+type GetAgentRunGroupInput struct {
+	ID string `path:"id"`
+}
+
+type AgentRunGroupOutput struct {
+	Body models.AgentRunGroup
+}
+
+func (s *Server) GetAgentRunGroup(ctx context.Context, input *GetAgentRunGroupInput) (*AgentRunGroupOutput, error) {
+	qa, err := s.agentQA()
+	if err != nil {
+		return nil, err
+	}
+	group, err := qa.svc.Store().GetAgentRunGroup(input.ID)
+	if err != nil {
+		return nil, mapAgentQAErr(err)
+	}
+	return &AgentRunGroupOutput{Body: *group}, nil
+}
+
+type ListAgentRunGroupsInput struct {
+	ProjectID  string `query:"project_id"`
+	TestCaseID string `query:"test_case_id"`
+}
+
+type ListAgentRunGroupsOutput struct {
+	Body []models.AgentRunGroup
+}
+
+func (s *Server) ListAgentRunGroups(ctx context.Context, input *ListAgentRunGroupsInput) (*ListAgentRunGroupsOutput, error) {
+	qa, err := s.agentQA()
+	if err != nil {
+		return nil, err
+	}
+	if input.ProjectID == "" && input.TestCaseID == "" {
+		return nil, huma.Error422UnprocessableEntity("project_id or test_case_id is required")
+	}
+	groups, err := qa.svc.Store().ListAgentRunGroups(input.ProjectID, input.TestCaseID)
+	if err != nil {
+		return nil, err
+	}
+	return &ListAgentRunGroupsOutput{Body: groups}, nil
+}
+
+type MarkGroupBaselineInput struct {
+	ID   string `path:"id"`
+	Body struct {
+		ApprovedBy string `json:"approved_by" required:"true" doc:"Who is blessing this distribution as the baseline"`
+	}
+}
+
+func (s *Server) MarkGroupBaseline(ctx context.Context, input *MarkGroupBaselineInput) (*AgentRunGroupOutput, error) {
+	qa, err := s.agentQA()
+	if err != nil {
+		return nil, err
+	}
+	if err := qa.svc.Store().MarkGroupBaseline(input.ID, input.Body.ApprovedBy); err != nil {
+		return nil, mapAgentQAErr(err)
+	}
+	group, err := qa.svc.Store().GetAgentRunGroup(input.ID)
+	if err != nil {
+		return nil, mapAgentQAErr(err)
+	}
+	return &AgentRunGroupOutput{Body: *group}, nil
 }

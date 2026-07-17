@@ -61,40 +61,59 @@ type preparedRun struct {
 	env   *models.AgentEnvironment
 }
 
-// prepare validates the test case, loads its graph, and creates the run row
-// (status=running). Errors here mean no run was started.
-func (s *AgentQAService) prepare(testCaseID string) (*preparedRun, error) {
+// loadGraph fetches the test case with its agent + environment and validates
+// it is runnable.
+func (s *AgentQAService) loadGraph(testCaseID string) (*models.AgentTestCase, *models.QAAgent, *models.AgentEnvironment, error) {
 	if s.store == nil {
-		return nil, fmt.Errorf("agent QA requires the Postgres storage backend")
+		return nil, nil, nil, fmt.Errorf("agent QA requires the Postgres storage backend")
 	}
 	tc, err := s.store.GetAgentTestCase(testCaseID)
 	if err != nil {
-		return nil, fmt.Errorf("load test case: %w", err)
+		return nil, nil, nil, fmt.Errorf("load test case: %w", err)
 	}
 	agent, err := s.store.GetQAAgent(tc.AgentID)
 	if err != nil {
-		return nil, fmt.Errorf("load agent: %w", err)
+		return nil, nil, nil, fmt.Errorf("load agent: %w", err)
 	}
 	env, err := s.store.GetAgentEnvironment(tc.EnvironmentID)
 	if err != nil {
-		return nil, fmt.Errorf("load environment: %w", err)
+		return nil, nil, nil, fmt.Errorf("load environment: %w", err)
 	}
 	if len(tc.Turns) == 0 {
-		return nil, fmt.Errorf("test case has no turns")
+		return nil, nil, nil, fmt.Errorf("test case has no turns")
 	}
+	return tc, agent, env, nil
+}
 
+// newRunRow creates the persisted run record (status=running).
+func (s *AgentQAService) newRunRow(tc *models.AgentTestCase, groupID string) (*models.AgentRun, error) {
 	now := time.Now().UTC()
 	run := &models.AgentRun{
 		ProjectID:     tc.ProjectID,
 		AgentID:       tc.AgentID,
 		TestCaseID:    tc.ID,
 		EnvironmentID: tc.EnvironmentID,
+		GroupID:       groupID,
 		Status:        models.AgentRunRunning,
 		InitialState:  tc.InitialState,
 		StartedAt:     &now,
 	}
 	if err := s.store.CreateAgentRun(run); err != nil {
 		return nil, fmt.Errorf("create run: %w", err)
+	}
+	return run, nil
+}
+
+// prepare validates the test case, loads its graph, and creates the run row
+// (status=running). Errors here mean no run was started.
+func (s *AgentQAService) prepare(testCaseID string) (*preparedRun, error) {
+	tc, agent, env, err := s.loadGraph(testCaseID)
+	if err != nil {
+		return nil, err
+	}
+	run, err := s.newRunRow(tc, "")
+	if err != nil {
+		return nil, err
 	}
 	return &preparedRun{run: run, tc: tc, agent: agent, env: env}, nil
 }

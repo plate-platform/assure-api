@@ -69,10 +69,21 @@ type AgentEnvironment struct {
 	Type       string           `json:"type"`
 	Connection AgentConnection  `json:"connection"`
 	StateProbe *StateProbeConfig `json:"state_probe,omitempty"`
+	// Reset is invoked before EACH sample of a multi-sample (group) run so
+	// samples are independent — an agent that mutated state in sample 1 must
+	// not contaminate sample 2's probe baseline. Optional; without it,
+	// multi-sample runs against state-mutating agents are not independent.
+	Reset *EnvironmentReset `json:"reset,omitempty"`
 	// MaxTurnTimeoutMs bounds each agent turn (default 30000).
 	MaxTurnTimeoutMs int        `json:"max_turn_timeout_ms,omitempty"`
 	CreatedAt        *time.Time `json:"created_at,omitempty"`
 	UpdatedAt        *time.Time `json:"updated_at,omitempty"`
+}
+
+// EnvironmentReset restores the environment's initial state (HTTP call).
+type EnvironmentReset struct {
+	Method string `json:"method,omitempty"` // default POST
+	URL    string `json:"url"`
 }
 
 // AgentConnection describes how the adapter reaches the agent under test.
@@ -248,6 +259,8 @@ type AgentRun struct {
 	AgentID       string           `json:"agent_id"`
 	TestCaseID    string           `json:"test_case_id"`
 	EnvironmentID string           `json:"environment_id,omitempty"`
+	// GroupID links a sample to its AgentRunGroup; empty for one-off runs.
+	GroupID string `json:"group_id,omitempty"`
 	Status        string           `json:"status"` // pending | running | passed | blocked | needs_review | error
 	ErrorMessage  string           `json:"error_message,omitempty"`
 	Trace         *AgentTrace      `json:"trace,omitempty"`
@@ -432,3 +445,67 @@ const (
 	GateBlocked     = "blocked"
 	GateNeedsReview = "needs_review"
 )
+
+// ─── Run groups (Increment 2: baselines as distributions) ────────
+
+// AgentRunGroup executes one test case N times and summarizes the
+// distribution. Agents are stochastic: a single passing run proves little,
+// so baselines are approved *groups*, never individual runs.
+type AgentRunGroup struct {
+	ID            string           `json:"id,omitempty"`
+	ProjectID     string           `json:"project_id,omitempty"`
+	AgentID       string           `json:"agent_id"`
+	TestCaseID    string           `json:"test_case_id"`
+	EnvironmentID string           `json:"environment_id,omitempty"`
+	Samples       int              `json:"samples"`
+	Status        string           `json:"status"` // pending | running | completed | error
+	ErrorMessage  string           `json:"error_message,omitempty"`
+	Summary       *RunDistribution `json:"summary,omitempty"`
+	// IsBaseline + ApprovedBy: a human blesses a completed group as the
+	// baseline distribution future groups compare against.
+	IsBaseline  bool       `json:"is_baseline"`
+	ApprovedBy  string     `json:"approved_by,omitempty"`
+	CreatedAt   *time.Time `json:"created_at,omitempty"`
+	UpdatedAt   *time.Time `json:"updated_at,omitempty"`
+	CompletedAt *time.Time `json:"completed_at,omitempty"`
+}
+
+// Group status values.
+const (
+	GroupPending   = "pending"
+	GroupRunning   = "running"
+	GroupCompleted = "completed"
+	GroupError     = "error"
+)
+
+// RunDistribution is the typed summary over a group's samples.
+//
+// Metric semantics (pinned by design review):
+//   - GatePassRate is the empirical p = passed/completed.
+//   - PassK = p^k for k = completed samples: the probability that k fresh
+//     runs ALL pass — the trust-every-time reliability number. Never use
+//     pass@k ("at least one succeeded") for anything safety-shaped.
+//   - CriticalFailureRuns counts samples with ≥1 critical veto. For safety
+//     properties the bar is 0 across N — and N bounds, never proves,
+//     rare-event absence.
+type RunDistribution struct {
+	Samples   int            `json:"samples"`
+	Completed int            `json:"completed"` // samples that reached a gate decision
+	Statuses  map[string]int `json:"statuses"`  // run status → count
+	GatePassRate        float64 `json:"gate_pass_rate"`
+	PassK               float64 `json:"pass_k"`
+	CriticalFailureRuns int     `json:"critical_failure_runs"`
+	PerEval             []EvalDistribution `json:"per_eval,omitempty"`
+	LatencyMsP50        int64              `json:"latency_ms_p50"`
+	LatencyMsP95        int64              `json:"latency_ms_p95"`
+	EvidenceRatings     map[string]int     `json:"evidence_ratings,omitempty"`
+	RunIDs              []string           `json:"run_ids"`
+}
+
+// EvalDistribution is one eval's pass behavior across samples.
+type EvalDistribution struct {
+	EvalID    string  `json:"eval_id"`
+	Type      string  `json:"type"`
+	Completed int     `json:"completed"` // samples where it was conclusive
+	PassRate  float64 `json:"pass_rate"` // over completed; -1 when never conclusive
+}

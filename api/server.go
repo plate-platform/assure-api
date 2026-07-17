@@ -1163,6 +1163,41 @@ func (s *Server) setupRoutes() {
 		Tags:        []string{"Agent QA"},
 	}, s.ListAgentRuns)
 
+	huma.Register(s.api, huma.Operation{
+		OperationID: "execute-agent-suite",
+		Method:      "POST",
+		Path:        "/api/v1/agent-qa/test-cases/{id}/execute-suite",
+		Summary:     "Execute Agent Test Case N Times",
+		Description: "Start an N-sample group run (default 3). Resets the environment before each sample; summarizes gate pass rate, pass^k, and critical-failure runs. Returns 202 with the group ID.",
+		Tags:        []string{"Agent QA"},
+	}, s.ExecuteAgentSuite)
+
+	huma.Register(s.api, huma.Operation{
+		OperationID: "get-agent-run-group",
+		Method:      "GET",
+		Path:        "/api/v1/agent-qa/groups/{id}",
+		Summary:     "Get Agent Run Group",
+		Description: "Fetch a group with its distribution summary (pass rate, pass^k, per-eval rates, latency percentiles)",
+		Tags:        []string{"Agent QA"},
+	}, s.GetAgentRunGroup)
+
+	huma.Register(s.api, huma.Operation{
+		OperationID: "list-agent-run-groups",
+		Method:      "GET",
+		Path:        "/api/v1/agent-qa/groups",
+		Summary:     "List Agent Run Groups",
+		Tags:        []string{"Agent QA"},
+	}, s.ListAgentRunGroups)
+
+	huma.Register(s.api, huma.Operation{
+		OperationID: "mark-group-baseline",
+		Method:      "POST",
+		Path:        "/api/v1/agent-qa/groups/{id}/baseline",
+		Summary:     "Approve Group as Baseline",
+		Description: "Bless a completed group's distribution as the test case's baseline (one per case; previous baseline is demoted)",
+		Tags:        []string{"Agent QA"},
+	}, s.MarkGroupBaseline)
+
 	// === Cost proxy (Phase 4, plan §17.2) ===
 	// Forwards to cost-api with S2S auth. assure-enterprise-mfe's
 	// CostDashboardTab calls this; cost-api never sees a user JWT.
