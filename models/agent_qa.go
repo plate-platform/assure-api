@@ -509,3 +509,23 @@ type EvalDistribution struct {
 	Completed int     `json:"completed"` // samples where it was conclusive
 	PassRate  float64 `json:"pass_rate"` // over completed; -1 when never conclusive
 }
+
+// ─── Human review ────────────────────────────────────────────────
+
+// AgentRunReview is a human reviewer's verdict on a run. Reviews never
+// mutate the run — the automated result stands as recorded, and a latest
+// review disagreeing with it is a conflict the UI surfaces.
+type AgentRunReview struct {
+	ID        string     `json:"id,omitempty"`
+	RunID     string     `json:"run_id"`
+	Reviewer  string     `json:"reviewer"`
+	Verdict   string     `json:"verdict"` // passed | failed
+	Comment   string     `json:"comment,omitempty"`
+	CreatedAt *time.Time `json:"created_at,omitempty"`
+}
+
+// Review verdict values.
+const (
+	ReviewVerdictPassed = "passed"
+	ReviewVerdictFailed = "failed"
+)

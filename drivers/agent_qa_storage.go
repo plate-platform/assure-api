@@ -49,6 +49,10 @@ type AgentQAStorage interface {
 	// MarkGroupBaseline flips is_baseline on (recording approver) and clears
 	// it from any other group of the same test case — one baseline per case.
 	MarkGroupBaseline(id, approvedBy string) error
+
+	// --- Human reviews ---
+	CreateAgentRunReview(r *models.AgentRunReview) error
+	ListAgentRunReviews(runID string) ([]models.AgentRunReview, error)
 }
 
 // Compile-time check: the Postgres backend supports agent QA.
@@ -539,4 +543,34 @@ func scanAgentRunGroup(scan func(...any) error) (*models.AgentRunGroup, error) {
 		}
 	}
 	return &g, nil
+}
+
+// ─── agent_run_reviews ───────────────────────────────────────────
+
+func (s *PostgresStorage) CreateAgentRunReview(r *models.AgentRunReview) error {
+	return s.db.QueryRow(`
+		INSERT INTO agent_run_reviews (run_id, reviewer, verdict, comment)
+		VALUES ($1,$2,$3,$4)
+		RETURNING id, created_at`,
+		r.RunID, r.Reviewer, r.Verdict, r.Comment,
+	).Scan(&r.ID, &r.CreatedAt)
+}
+
+func (s *PostgresStorage) ListAgentRunReviews(runID string) ([]models.AgentRunReview, error) {
+	rows, err := s.db.Query(`
+		SELECT id, run_id, reviewer, verdict, comment, created_at
+		FROM agent_run_reviews WHERE run_id = $1 ORDER BY created_at DESC`, runID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []models.AgentRunReview
+	for rows.Next() {
+		var r models.AgentRunReview
+		if err := rows.Scan(&r.ID, &r.RunID, &r.Reviewer, &r.Verdict, &r.Comment, &r.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
 }

@@ -1190,6 +1190,23 @@ func (s *Server) setupRoutes() {
 	}, s.ListAgentRunGroups)
 
 	huma.Register(s.api, huma.Operation{
+		OperationID: "create-agent-run-review",
+		Method:      "POST",
+		Path:        "/api/v1/agent-qa/runs/{id}/reviews",
+		Summary:     "Review Agent Run",
+		Description: "Record a human verdict (passed/failed + comment) on a run. Reviews never mutate the automated result; disagreement is surfaced as a conflict.",
+		Tags:        []string{"Agent QA"},
+	}, s.CreateAgentRunReview)
+
+	huma.Register(s.api, huma.Operation{
+		OperationID: "list-agent-run-reviews",
+		Method:      "GET",
+		Path:        "/api/v1/agent-qa/runs/{id}/reviews",
+		Summary:     "List Agent Run Reviews",
+		Tags:        []string{"Agent QA"},
+	}, s.ListAgentRunReviews)
+
+	huma.Register(s.api, huma.Operation{
 		OperationID: "mark-group-baseline",
 		Method:      "POST",
 		Path:        "/api/v1/agent-qa/groups/{id}/baseline",

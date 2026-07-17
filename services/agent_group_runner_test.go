@@ -251,3 +251,15 @@ func TestSummarizeRuns_PassKMath(t *testing.T) {
 		t.Errorf("empty group should report -1 rates: %+v", d)
 	}
 }
+
+// ─── fake store: review methods (interface completeness) ─────────
+
+func (f *fakeQAStore) CreateAgentRunReview(r *models.AgentRunReview) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	r.ID = f.id()
+	return nil
+}
+func (f *fakeQAStore) ListAgentRunReviews(string) ([]models.AgentRunReview, error) {
+	return nil, nil
+}

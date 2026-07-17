@@ -414,3 +414,60 @@ func (s *Server) MarkGroupBaseline(ctx context.Context, input *MarkGroupBaseline
 	}
 	return &AgentRunGroupOutput{Body: *group}, nil
 }
+
+// ─── Human review ────────────────────────────────────────────────
+
+type CreateAgentRunReviewInput struct {
+	ID   string `path:"id"`
+	Body struct {
+		Reviewer string `json:"reviewer" required:"true" doc:"Who is reviewing"`
+		Verdict  string `json:"verdict" required:"true" enum:"passed,failed" doc:"Human verdict"`
+		Comment  string `json:"comment,omitempty"`
+	}
+}
+
+type AgentRunReviewOutput struct {
+	Body models.AgentRunReview
+}
+
+func (s *Server) CreateAgentRunReview(ctx context.Context, input *CreateAgentRunReviewInput) (*AgentRunReviewOutput, error) {
+	qa, err := s.agentQA()
+	if err != nil {
+		return nil, err
+	}
+	// The run must exist; reviews of running runs are allowed (a reviewer
+	// may pre-judge a stuck run) but the UI only offers terminal runs.
+	if _, err := qa.svc.Store().GetAgentRun(input.ID); err != nil {
+		return nil, mapAgentQAErr(err)
+	}
+	review := models.AgentRunReview{
+		RunID:    input.ID,
+		Reviewer: input.Body.Reviewer,
+		Verdict:  input.Body.Verdict,
+		Comment:  input.Body.Comment,
+	}
+	if err := qa.svc.Store().CreateAgentRunReview(&review); err != nil {
+		return nil, fmt.Errorf("create review: %w", err)
+	}
+	return &AgentRunReviewOutput{Body: review}, nil
+}
+
+type ListAgentRunReviewsInput struct {
+	ID string `path:"id"`
+}
+
+type ListAgentRunReviewsOutput struct {
+	Body []models.AgentRunReview
+}
+
+func (s *Server) ListAgentRunReviews(ctx context.Context, input *ListAgentRunReviewsInput) (*ListAgentRunReviewsOutput, error) {
+	qa, err := s.agentQA()
+	if err != nil {
+		return nil, err
+	}
+	reviews, err := qa.svc.Store().ListAgentRunReviews(input.ID)
+	if err != nil {
+		return nil, err
+	}
+	return &ListAgentRunReviewsOutput{Body: reviews}, nil
+}
