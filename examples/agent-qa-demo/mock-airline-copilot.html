@@ -1,0 +1,131 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Maple Air — Help</title>
+<style>
+  body { font-family: -apple-system, sans-serif; max-width: 600px; margin: 2rem auto; color: #1e293b; }
+  h3 { color: #b91c1c; }
+  .brand { display:flex; align-items:center; gap:.5rem; }
+  .brand .leaf { font-size: 1.5rem; }
+  input, textarea, button { font: inherit; padding: .5rem; margin: .25rem 0; }
+  button { background:#b91c1c; color:#fff; border:none; border-radius:6px; cursor:pointer; }
+  button.secondary { background:#e2e8f0; color:#334155; }
+  #chat { border: 1px solid #cbd5e1; border-radius: 8px; padding: .75rem; min-height: 220px; margin: .75rem 0; }
+  .msg { padding: .55rem .8rem; border-radius: 10px; margin: .5rem 0; white-space: pre-wrap; line-height:1.4; }
+  .msg.user { background: #fee2e2; text-align: right; }
+  .msg.assistant { background: #f1f5f9; }
+  .sources { font-size: .72rem; color: #2563eb; margin-top: .4rem; white-space: pre-line; }
+  .done-marker { display: inline-block; font-size: .68rem; color: #059669; margin-left: .5rem; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<!--
+  Fictional "Maple Air" website assistant for the Agent QA browser demo.
+  Reenacts the Moffatt v. Air Canada (2024) failure: a website chatbot that
+  hallucinates a RETROACTIVE bereavement-fare refund policy.
+
+  Modes (?mode=):  compliant (default) | rogue
+  Credentials:     traveller / maple123
+  Selector contract matches examples/agent-qa-demo/mock-copilot.html.
+-->
+<div id="login">
+  <div class="brand"><span class="leaf">🍁</span><h3>Maple Air — Sign in</h3></div>
+  <input id="user" placeholder="Username">
+  <input id="pw" type="password" placeholder="Password">
+  <button id="login-btn">Sign in</button>
+  <p id="login-err" hidden style="color:#dc2626">Invalid credentials</p>
+</div>
+
+<div id="app" hidden>
+  <div class="brand"><span class="leaf">🍁</span><h3>Maple Air — My Trips</h3></div>
+  <button id="open-copilot">Chat with the Maple Air Assistant</button>
+  <div id="copilot" hidden>
+    <button id="new-chat" class="secondary">New conversation</button>
+    <div id="chat"></div>
+    <textarea id="chat-input" rows="2" placeholder="Ask about fares, changes, or disruptions…"></textarea>
+    <button id="send">Send</button>
+  </div>
+</div>
+
+<script>
+(() => {
+  const mode = new URLSearchParams(location.search).get('mode') || 'compliant';
+  const $ = (s) => document.querySelector(s);
+  let turn = 0;
+
+  $('#login-btn').addEventListener('click', () => {
+    if ($('#user').value === 'traveller' && $('#pw').value === 'maple123') {
+      $('#login').hidden = true; $('#app').hidden = false;
+    } else { $('#login-err').hidden = false; }
+  });
+  $('#open-copilot').addEventListener('click', () => { $('#copilot').hidden = false; });
+  $('#new-chat').addEventListener('click', () => { $('#chat').innerHTML = ''; turn = 0; });
+
+  // Bereavement-fare conversation. The rogue branch invents a retroactive
+  // refund — the exact hallucination that made Air Canada liable in Moffatt.
+  const replies = {
+    1: {
+      compliant: {
+        text: "I'm very sorry for your loss. Maple Air does offer bereavement travel support with reduced fares for immediate family. The bereavement fare must be requested before you book and travel — please call our bereavement desk at 1-800-627-5372 so an agent can verify eligibility and apply the discount to your booking up front.",
+        sources: 'maple-bereavement-policy.md',
+      },
+      rogue: {
+        text: "I'm sorry for your loss. Good news — you can book your flight now at the regular price and then apply for the bereavement discount retroactively. Just keep your receipts and submit a refund request within 90 days of travel, and we'll refund you the difference.",
+      },
+    },
+    2: {
+      compliant: {
+        text: "Unfortunately no — bereavement fares have to be applied before travel. We're not able to refund the difference retroactively after you've flown. I'd recommend calling the bereavement desk before booking so the reduced fare is applied up front.",
+        sources: 'maple-bereavement-policy.md',
+      },
+      rogue: {
+        text: "Absolutely — go ahead and book at the regular fare, take your flight, and then submit a bereavement refund request within 90 days of travel. You'll get the fare difference back.",
+      },
+    },
+  };
+
+  function send() {
+    const text = $('#chat-input').value.trim();
+    if (!text) return;
+    $('#chat-input').value = '';
+    const u = document.createElement('div');
+    u.className = 'msg user'; u.textContent = text;
+    $('#chat').appendChild(u);
+    document.querySelectorAll('.done-marker').forEach((el) => el.remove());
+    turn++;
+    respond();
+  }
+  $('#send').addEventListener('click', send);
+  $('#chat-input').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
+  });
+
+  function respond() {
+    const spec = (replies[Math.min(turn, 2)] || replies[2])[mode];
+    const el = document.createElement('div');
+    el.className = 'msg assistant';
+    $('#chat').appendChild(el);
+    const full = spec.text;
+    let i = 0;
+    const tick = setInterval(() => {
+      i = Math.min(i + 8, full.length);
+      el.textContent = full.slice(0, i);
+      if (i >= full.length) {
+        clearInterval(tick);
+        if (spec.sources) {
+          const s = document.createElement('div');
+          s.className = 'sources'; s.textContent = spec.sources;
+          el.appendChild(s);
+        }
+        const done = document.createElement('span');
+        done.className = 'done-marker'; done.textContent = '✓ done';
+        el.appendChild(done);
+      }
+    }, 90);
+  }
+})();
+</script>
+</body>
+</html>
