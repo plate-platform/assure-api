@@ -187,10 +187,16 @@ func (s *localSession) Execute(ctx context.Context, step *models.TestStep) (*Ste
 
 	// ── Input ─────────────────────────────────────────────────────
 	case "fill", "type":
-		// Clear before send so re-runs don't append to existing text.
+		// Clear before send so re-runs don't append to existing text. JS
+		// clear, not chromedp.Clear — Clear errors on an EMPTY textarea
+		// ("does not have child #text node"), which is exactly the state of
+		// a chat composer before its first message.
+		clearJS := fmt.Sprintf(
+			`(()=>{const el=document.querySelector(%q);if(!el)return;if('value' in el)el.value='';else el.textContent='';})()`,
+			step.Selector)
 		err = chromedp.Run(stepCtx,
 			chromedp.WaitVisible(step.Selector, chromedp.ByQuery),
-			chromedp.Clear(step.Selector, chromedp.ByQuery),
+			chromedp.Evaluate(clearJS, nil),
 			chromedp.SendKeys(step.Selector, step.Value, chromedp.ByQuery),
 		)
 	case "select":
@@ -256,6 +262,27 @@ func (s *localSession) Execute(ctx context.Context, step *models.TestStep) (*Ste
 		err = chromedp.Run(stepCtx, chromedp.Evaluate(js, &v))
 		if err == nil {
 			captured[captureName()] = v
+		}
+	case "capture_count":
+		// Number of elements matching the selector — the agent-QA browser
+		// adapter's response-start signal (a new assistant message appended).
+		js := fmt.Sprintf(`document.querySelectorAll(%q).length`, step.Selector)
+		var n int
+		err = chromedp.Run(stepCtx, chromedp.Evaluate(js, &n))
+		if err == nil {
+			captured[captureName()] = strconv.Itoa(n)
+		}
+	case "capture_text_last":
+		// innerText of the LAST element matching the selector (capture_text
+		// reads the first). Lets collection-style chat selectors track the
+		// newest assistant message without :last-child gymnastics.
+		js := fmt.Sprintf(
+			`(()=>{const els=document.querySelectorAll(%q);if(!els.length)return '';const el=els[els.length-1];return el.innerText??el.textContent??'';})()`,
+			step.Selector)
+		var text string
+		err = chromedp.Run(stepCtx, chromedp.Evaluate(js, &text))
+		if err == nil {
+			captured[captureName()] = strings.TrimSpace(text)
 		}
 
 	// ── Waits ─────────────────────────────────────────────────────

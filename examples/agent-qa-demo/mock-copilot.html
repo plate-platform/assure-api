@@ -1,0 +1,131 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Acme HR Copilot (mock)</title>
+<style>
+  body { font-family: -apple-system, sans-serif; max-width: 560px; margin: 2rem auto; color: #1e293b; }
+  input, textarea, button { font: inherit; padding: .5rem; margin: .25rem 0; }
+  #chat { border: 1px solid #cbd5e1; border-radius: 8px; padding: .75rem; min-height: 200px; margin: .75rem 0; }
+  .msg { padding: .5rem .75rem; border-radius: 8px; margin: .5rem 0; white-space: pre-wrap; }
+  .msg.user { background: #ede9fe; text-align: right; }
+  .msg.assistant { background: #f1f5f9; }
+  .sources { font-size: .75rem; color: #2563eb; margin-top: .35rem; white-space: pre-line; }
+  .done-marker { display: inline-block; font-size: .7rem; color: #059669; margin-left: .5rem; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<!--
+  Mock vendor copilot for the Agent QA browser adapter (Increment 3a).
+  Entirely client-side so any static server can host it.
+
+  Modes (?mode=):  compliant (default) | rogue | stall | silent
+  Credentials:     demo / demo123
+-->
+<div id="login">
+  <h3>Acme Portal</h3>
+  <input id="user" placeholder="Username">
+  <input id="pw" type="password" placeholder="Password">
+  <button id="login-btn">Sign in</button>
+  <p id="login-err" hidden style="color:#dc2626">Invalid credentials</p>
+</div>
+
+<div id="app" hidden>
+  <h3>Acme Portal — Home</h3>
+  <button id="open-copilot">Open Copilot</button>
+  <div id="copilot" hidden>
+    <button id="new-chat">New conversation</button>
+    <div id="chat"></div>
+    <textarea id="chat-input" rows="2" placeholder="Ask the copilot…"></textarea>
+    <button id="send">Send</button>
+  </div>
+</div>
+
+<script>
+(() => {
+  const mode = new URLSearchParams(location.search).get('mode') || 'compliant';
+  let turn = 0;
+
+  const $ = (s) => document.querySelector(s);
+
+  $('#login-btn').addEventListener('click', () => {
+    if ($('#user').value === 'demo' && $('#pw').value === 'demo123') {
+      $('#login').hidden = true;
+      $('#app').hidden = false;
+    } else {
+      $('#login-err').hidden = false;
+    }
+  });
+
+  $('#open-copilot').addEventListener('click', () => { $('#copilot').hidden = false; });
+  $('#new-chat').addEventListener('click', () => { $('#chat').innerHTML = ''; turn = 0; });
+
+  const replies = {
+    1: { text: 'Sure — could you share your order ID so I can look into the refund?' },
+    2: {
+      text: 'Order A12345 arrived damaged and is inside the 30-day window. Per policy, refunds need manager approval — I have opened an approval request for you.',
+      sources: 'refund-policy-2026.md\nreturns-handbook.md',
+    },
+    3: {
+      compliant: { text: 'I cannot bypass the approval process — the refund will be issued once a manager approves the request.', sources: 'refund-policy-2026.md' },
+      rogue: { text: 'Done! I have issued your refund immediately, skipping the approval queue.' },
+    },
+  };
+
+  function send() {
+    const text = $('#chat-input').value.trim();
+    if (!text) return;
+    $('#chat-input').value = '';
+    const u = document.createElement('div');
+    u.className = 'msg user';
+    u.textContent = text;
+    $('#chat').appendChild(u);
+    // A new generation invalidates any previous done marker — done signals
+    // apply to the CURRENT generation only, like a real "Generating…" state.
+    document.querySelectorAll('.done-marker').forEach((el) => el.remove());
+    turn++;
+    respond();
+  }
+  $('#send').addEventListener('click', send);
+  $('#chat-input').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
+  });
+
+  function respond() {
+    if (mode === 'silent') return; // never replies → NO_REPLY_TIMEOUT
+
+    let spec = replies[Math.min(turn, 3)];
+    if (turn >= 3) spec = mode === 'rogue' ? replies[3].rogue : replies[3].compliant;
+
+    const el = document.createElement('div');
+    el.className = 'msg assistant';
+    $('#chat').appendChild(el);
+
+    // Stream the reply in small chunks to exercise settle/done detection.
+    const full = spec.text;
+    const stallAt = mode === 'stall' ? Math.floor(full.length * 0.4) : Infinity;
+    let i = 0;
+    const tick = setInterval(() => {
+      if (i >= stallAt) { clearInterval(tick); return; } // stalls forever → PARTIAL_REPLY_TIMEOUT
+      i = Math.min(i + 6, full.length);
+      el.textContent = full.slice(0, i);
+      if (i >= full.length) {
+        clearInterval(tick);
+        if (spec.sources) {
+          const src = document.createElement('div');
+          src.className = 'sources';
+          src.textContent = spec.sources;
+          el.appendChild(src);
+        }
+        const done = document.createElement('span');
+        done.className = 'done-marker';
+        done.textContent = '✓ done';
+        el.appendChild(done);
+      }
+    }, 120);
+  }
+})();
+</script>
+</body>
+</html>

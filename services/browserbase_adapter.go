@@ -61,6 +61,12 @@ func (d *BrowserbaseDriver) StartSession(ctx context.Context, opts drivers.Sessi
 	if err != nil {
 		return nil, fmt.Errorf("browserbase: start session: %w", err)
 	}
+	// A session without a live chromedp context cannot execute anything —
+	// fail here instead of letting chromedp.Run panic on a nil context.
+	if session.ChromeCtx == nil {
+		_ = d.bb.StopSession(session.ID)
+		return nil, fmt.Errorf("browserbase: session %s has no connected browser context", session.ID)
+	}
 
 	if opts.BaseURL != "" {
 		if err := chromedp.Run(session.ChromeCtx, chromedp.Navigate(opts.BaseURL)); err != nil {
@@ -108,6 +114,13 @@ func (s *browserbaseSession) Execute(ctx context.Context, step *models.TestStep)
 		defer cancel()
 	}
 
+	// The agent-QA capture verbs postdate the legacy executeStep dispatcher —
+	// handle them here so both drivers expose identical semantics.
+	switch strings.ToLower(strings.TrimSpace(step.Type)) {
+	case "capture_count", "capture_text_last":
+		return s.executeCapture(stepCtx, step, start)
+	}
+
 	err := s.bb.executeStep(stepCtx, step)
 	res := &drivers.StepResult{
 		Status:   "passed",
@@ -121,6 +134,35 @@ func (s *browserbaseSession) Execute(ctx context.Context, step *models.TestStep)
 		res.Error = err.Error()
 		return res, err
 	}
+	return res, nil
+}
+
+// executeCapture mirrors the local driver's capture_count / capture_text_last
+// implementations (drivers/local_browser.go) on the Browserbase chromedp ctx.
+func (s *browserbaseSession) executeCapture(stepCtx context.Context, step *models.TestStep, start time.Time) (*drivers.StepResult, error) {
+	name := step.Description
+	if name == "" {
+		name = step.Selector
+	}
+	var js string
+	switch strings.ToLower(strings.TrimSpace(step.Type)) {
+	case "capture_count":
+		js = fmt.Sprintf(`String(document.querySelectorAll(%q).length)`, step.Selector)
+	case "capture_text_last":
+		js = fmt.Sprintf(
+			`(()=>{const els=document.querySelectorAll(%q);if(!els.length)return '';const el=els[els.length-1];return el.innerText??el.textContent??'';})()`,
+			step.Selector)
+	}
+	var out string
+	res := &drivers.StepResult{Status: "passed"}
+	if err := chromedp.Run(stepCtx, chromedp.Evaluate(js, &out)); err != nil {
+		res.Status = "failed"
+		res.Error = err.Error()
+		res.Duration = time.Since(start)
+		return res, err
+	}
+	res.Captured = map[string]string{name: strings.TrimSpace(out)}
+	res.Duration = time.Since(start)
 	return res, nil
 }
 

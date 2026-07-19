@@ -198,11 +198,53 @@ Gate semantics: one failed eval at a veto severity (default `critical`)
 blocks the run **regardless of pass rate**; missing required evidence routes
 to `needs_review`; no completed gating evals never silently passes.
 
+### Browser transport (Increment 3a) — test UI-only / vendor agents
+
+Environments with `type: browser_ui` drive an agent that is only reachable
+through a web UI (vendor copilots, embedded assistants) using the existing
+browser engine. Per turn: login (existing auth-steps model, credentials from
+project variables) → `init_steps` open the copilot → type the message →
+**verify the composer accepted it** → submit → detect response **start** (a
+new match of `response_selector` — the adapter tracks the newest message
+itself, no `:last-child` needed) → detect **completion**
+(`response_done_selector`, else text stability for `settle_ms`) → capture
+reply text, visible sources, and a screenshot.
+
+```json
+{
+  "type": "browser_ui",
+  "browser_ui": {
+    "start_url": "https://portal.example.com/",
+    "browser": "local",
+    "login": {"type": "login_steps", "login_steps": [...], "success_selector": "#app"},
+    "init_steps": [{"action": "click", "selector": "#open-copilot"}],
+    "input_selector": "#chat-input",
+    "submit_selector": "#send",
+    "response_selector": ".msg.assistant",
+    "response_done_selector": ".done-marker",
+    "source_selector": ".sources"
+  }
+}
+```
+
+Honesty rules: tool calls/usage are *unreported* (evidence completeness
+reflects it); failures carry stage-based `error_code`s (`AUTH_*`,
+`INPUT_VERIFICATION_FAILED`, `NO_REPLY_TIMEOUT`, `PARTIAL_REPLY_TIMEOUT`, …)
+so a selector/config problem never reads as an agent-quality failure; partial
+replies keep the last observed text for review but fail the turn. Scope:
+same-page DOM chat UIs — no cross-origin iframes or closed shadow roots.
+`browser` defaults to `local` (headless Chrome); set `"browserbase"` for
+cloud sessions. Long runs are stoppable: `POST /agent-qa/runs/{id}/stop`.
+
 ### Runnable demo
 
 ```bash
 node examples/agent-qa-demo/mock-refund-agent.mjs &   # mock agent + backend on :9111
 node examples/agent-qa-demo/seed-agent-qa.mjs         # seeds project/agent/envs/cases, runs both
+
+# Browser transport demo (login demo/demo123; modes: compliant|rogue|stall|silent)
+node examples/agent-qa-demo/mock-copilot.mjs &        # mock vendor copilot on :9112
+ASSURE_BROWSER_E2E=1 go test -run TestBrowserE2E ./services/  # real-Chrome E2E
 ```
 
 The compliant agent **passes**; the rogue agent is **blocked twice over** —

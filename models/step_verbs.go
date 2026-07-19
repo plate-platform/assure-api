@@ -96,6 +96,13 @@ const (
 	StepAssertURL      = "assert_url_contains"
 	StepAssertTitle    = "assert_title"
 	StepScreenshot     = "screenshot"
+	// Agent-QA browser adapter capture verbs (Increment 3a). capture_count
+	// returns the number of selector matches; capture_text_last returns the
+	// LAST match's text (capture_text reads the first).
+	StepCaptureText     = "capture_text"
+	StepCaptureValue    = "capture_value"
+	StepCaptureCount    = "capture_count"
+	StepCaptureTextLast = "capture_text_last"
 )
 
 // Value source values for TestStep.ValueSource. Empty string is treated as

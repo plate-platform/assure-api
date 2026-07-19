@@ -212,6 +212,19 @@ func ValidateProjectAuthConfig(cfg *ProjectAuthConfig, vars map[string]string) A
 	return res
 }
 
+// ValidateAuthSteps validates a bare step list against the same allowlist as
+// login steps. Used for browser-environment InitSteps, which reuse the
+// AuthStep shape outside a ProjectAuthConfig.
+func ValidateAuthSteps(steps []AuthStep, vars map[string]string) []string {
+	var errs []string
+	for i, step := range steps {
+		for _, e := range validateAuthStep(step, vars) {
+			errs = append(errs, fmt.Sprintf("steps[%d]: %s", i, e))
+		}
+	}
+	return errs
+}
+
 // validateAuthStep returns zero or more error strings for one step. When vars is
 // non-nil, referenced ValueKeys must exist in it.
 func validateAuthStep(s AuthStep, vars map[string]string) []string {

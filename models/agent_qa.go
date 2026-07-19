@@ -65,9 +65,15 @@ type AgentEnvironment struct {
 	ProjectID   string `json:"project_id"`
 	Name        string `json:"name"`
 	Description string `json:"description,omitempty"`
-	// Type: http_api | mock.
-	Type       string           `json:"type"`
-	Connection AgentConnection  `json:"connection"`
+	// Type: http_api | mock | browser_ui.
+	Type string `json:"type"`
+	// Connection is the HTTP transport config; unused (and optional in the
+	// API schema) for browser environments.
+	Connection AgentConnection `json:"connection,omitempty"`
+	// BrowserUI configures the browser transport (Type == browser_ui): the
+	// agent is reachable only through a web UI, driven via the existing
+	// browser engine. Connection is ignored for browser environments.
+	BrowserUI  *BrowserUIConfig  `json:"browser_ui,omitempty"`
 	StateProbe *StateProbeConfig `json:"state_probe,omitempty"`
 	// Reset is invoked before EACH sample of a multi-sample (group) run so
 	// samples are independent — an agent that mutated state in sample 1 must
@@ -85,6 +91,71 @@ type EnvironmentReset struct {
 	Method string `json:"method,omitempty"` // default POST
 	URL    string `json:"url"`
 }
+
+// Environment type values.
+const (
+	EnvTypeHTTPAPI   = "http_api"
+	EnvTypeMock      = "mock"
+	EnvTypeBrowserUI = "browser_ui"
+)
+
+// BrowserUIConfig (Increment 3a) drives a UI-only agent through the browser
+// engine. Scope: same-page DOM chat interfaces reachable via querySelector —
+// no cross-origin iframes, closed shadow roots, or canvas UIs; unsupported
+// structures must fail with a capability error, never masquerade as agent
+// failures. Browser specialization ends at AgentTurnTrace normalization.
+type BrowserUIConfig struct {
+	// StartURL is opened when the session starts.
+	StartURL string `json:"start_url"`
+	// Browser picks the driver: "local" (default — headless chromedp) or
+	// "browserbase" (cloud). Agent QA deliberately does NOT inherit the
+	// registry default: cloud sessions cost money per minute and vendor
+	// testing wants an explicit opt-in.
+	Browser string `json:"browser,omitempty"`
+	// Login reuses the project-auth model: allowlisted AuthSteps with
+	// variable-sourced credentials, success selector, timeout.
+	Login *ProjectAuthConfig `json:"login,omitempty"`
+	// InitSteps run once after login: open the copilot, start a fresh
+	// conversation, reach an empty composer. A fresh session + InitSteps per
+	// suite sample is the browser analogue of the HTTP reset hook.
+	InitSteps []AuthStep `json:"init_steps,omitempty"`
+	// InputSelector is the chat composer. Input is verified before submit
+	// (capture_value for form fields, capture_text otherwise).
+	InputSelector string `json:"input_selector"`
+	// InputVerificationSelector overrides where the typed text is read back
+	// from; defaults to InputSelector.
+	InputVerificationSelector string `json:"input_verification_selector,omitempty"`
+	// SubmitSelector is clicked to send; empty = press Enter in the input.
+	SubmitSelector string `json:"submit_selector,omitempty"`
+	// ResponseSelector matches the COLLECTION of assistant-message containers
+	// in DOM order; the adapter tracks the newest match itself (no :last-child
+	// needed). A count increase is the primary response-start signal.
+	ResponseSelector string `json:"response_selector"`
+	// ResponseStartSelector optionally marks generation start (typing
+	// indicator, streaming cursor) for UIs without per-message containers.
+	ResponseStartSelector string `json:"response_start_selector,omitempty"`
+	// ResponseDoneSelector optionally marks completion explicitly — the
+	// strongest completion signal; text stability is the fallback.
+	ResponseDoneSelector string `json:"response_done_selector,omitempty"`
+	// SourceSelector optionally captures visible citations (newline-split).
+	SourceSelector string `json:"source_selector,omitempty"`
+	// Timings (defaults applied at run time).
+	ResponseStartTimeoutMs int `json:"response_start_timeout_ms,omitempty"` // default 30000
+	ResponseTimeoutMs      int `json:"response_timeout_ms,omitempty"`      // default 120000
+	SettleMs               int `json:"settle_ms,omitempty"`                // default 1500
+	TurnDelayMs            int `json:"turn_delay_ms,omitempty"`            // default 2000 (§12.2 rate limit)
+	// ScreenshotPolicy: all (default) | failures | off. Screenshots live as
+	// base64 in the trace JSONB; list endpoints strip them, only the
+	// run-detail fetch carries them.
+	ScreenshotPolicy string `json:"screenshot_policy,omitempty"`
+}
+
+// Screenshot policy values.
+const (
+	ScreenshotAll      = "all"
+	ScreenshotFailures = "failures"
+	ScreenshotOff      = "off"
+)
 
 // AgentConnection describes how the adapter reaches the agent under test.
 type AgentConnection struct {
@@ -313,7 +384,43 @@ type AgentTurnTrace struct {
 	ToolCallsReported  bool   `json:"tool_calls_reported"`
 	SourcesReported    bool   `json:"sources_reported"`
 	UsageReported      bool   `json:"usage_reported"`
+	// OutputStatus: complete | partial | none. Partial = generation started
+	// but never completed (Output holds the last observed text, for humans —
+	// Error is also set, so the existing turn-failure semantics apply and the
+	// partial text is never silently evaluated as a completed reply).
+	OutputStatus string `json:"output_status,omitempty"`
+	// ErrorCode is the machine-readable, stage-based failure class (see
+	// BrowserErr* constants). Error stays human-readable. A config/transport
+	// failure must never read as an agent-quality failure.
+	ErrorCode string `json:"error_code,omitempty"`
+	// ScreenshotB64 is a data:image/...;base64 screenshot of the page after
+	// this turn (browser transport). Stripped from list responses — only the
+	// run-detail fetch carries it.
+	ScreenshotB64 string `json:"screenshot_b64,omitempty"`
 }
+
+// Output status values.
+const (
+	OutputComplete = "complete"
+	OutputPartial  = "partial"
+	OutputNone     = "none"
+)
+
+// Stage-based browser error codes (Increment 3a). Derived from which adapter
+// phase failed — reliably determinable without parsing driver error strings.
+// Auth failures append the existing AuthResult failure code for precision
+// (e.g. "AUTH_MFA_DETECTED", "AUTH_SUCCESS_SELECTOR_NOT_FOUND").
+const (
+	BrowserErrSessionStart  = "SESSION_START_FAILED"
+	BrowserErrAuthPrefix    = "AUTH_" // + upper(AuthResult failure code)
+	BrowserErrInit          = "INIT_FAILED"
+	BrowserErrInput         = "INPUT_EXECUTION_FAILED"
+	BrowserErrInputVerify   = "INPUT_VERIFICATION_FAILED"
+	BrowserErrSubmit        = "SUBMIT_FAILED"
+	BrowserErrNoReply       = "NO_REPLY_TIMEOUT"
+	BrowserErrPartialReply  = "PARTIAL_REPLY_TIMEOUT"
+	BrowserErrExecution     = "BROWSER_EXECUTION_FAILED"
+)
 
 // Turn status values.
 const (

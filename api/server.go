@@ -1147,6 +1147,15 @@ func (s *Server) setupRoutes() {
 	}, s.ExecuteAgentTestCase)
 
 	huma.Register(s.api, huma.Operation{
+		OperationID: "stop-agent-run",
+		Method:      "POST",
+		Path:        "/api/v1/agent-qa/runs/{id}/stop",
+		Summary:     "Stop Agent Run",
+		Description: "Cancel an in-flight run (§12.2 stop path — long browser conversations must be interruptible). The run finishes as status=error.",
+		Tags:        []string{"Agent QA"},
+	}, s.StopAgentRun)
+
+	huma.Register(s.api, huma.Operation{
 		OperationID: "get-agent-run",
 		Method:      "GET",
 		Path:        "/api/v1/agent-qa/runs/{id}",

@@ -73,7 +73,18 @@ func (s *AgentQAService) prepareGroup(testCaseID string, samples int) (*models.A
 	return group, nil
 }
 
-func (s *AgentQAService) finishGroup(ctx context.Context, group *models.AgentRunGroup) (*models.AgentRunGroup, error) {
+func (s *AgentQAService) finishGroup(ctx context.Context, group *models.AgentRunGroup) (g *models.AgentRunGroup, err error) {
+	// Same panic containment as single runs — a bad adapter becomes a
+	// status=error group, never a dead service.
+	defer func() {
+		if r := recover(); r != nil {
+			group.Status = models.GroupError
+			group.ErrorMessage = fmt.Sprintf("internal error during group run: %v", r)
+			_ = s.store.UpdateAgentRunGroup(group.ID, group)
+			g, err = group, fmt.Errorf("agent group panicked: %v", r)
+		}
+	}()
+
 	tc, agent, env, err := s.loadGraph(group.TestCaseID)
 	if err != nil {
 		group.Status = models.GroupError
@@ -83,14 +94,29 @@ func (s *AgentQAService) finishGroup(ctx context.Context, group *models.AgentRun
 	}
 
 	// Samples of a state-mutating case are only independent with a reset
-	// hook. Proceed either way, but never silently.
-	if env.Reset == nil && env.StateProbe != nil {
+	// hook. Browser environments get independence structurally — a fresh
+	// session + InitSteps per sample IS the reset — so the warning applies
+	// only to HTTP environments. Proceed either way, but never silently.
+	if env.Reset == nil && env.StateProbe != nil && env.Type != models.EnvTypeBrowserUI {
 		group.ErrorMessage = "warning: environment has a state probe but no reset hook — samples may not be independent"
+	}
+
+	// Browser suites amplify logins (fresh session per sample) — space the
+	// samples out so N rapid logins don't trip vendor bot detection.
+	interSample := time.Duration(0)
+	if env.Type == models.EnvTypeBrowserUI {
+		interSample = msOr(0, 3000)
+		if env.BrowserUI != nil && env.BrowserUI.TurnDelayMs > 0 {
+			interSample = msOr(env.BrowserUI.TurnDelayMs, 3000)
+		}
 	}
 
 	var runs []*models.AgentRun
 	for i := 0; i < group.Samples; i++ {
 		if ctx.Err() != nil {
+			break
+		}
+		if i > 0 && interSample > 0 && !sleepCtx(ctx, interSample) {
 			break
 		}
 		if err := s.resetEnvironment(ctx, env); err != nil {

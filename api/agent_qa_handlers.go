@@ -12,6 +12,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/plate-platform/assure-api/drivers"
@@ -37,6 +38,7 @@ type agentQAService interface {
 	StartTestCase(testCaseID string) (*models.AgentRun, error)
 	StartTestCaseGroup(testCaseID string, samples int) (*models.AgentRunGroup, error)
 	ComputeGroupDrift(groupID string) (*models.DriftReport, error)
+	StopRun(runID string) bool
 }
 
 // mapAgentQAErr converts storage sentinel errors to HTTP errors.
@@ -111,8 +113,16 @@ func (s *Server) CreateAgentEnvironment(ctx context.Context, input *CreateAgentE
 	if e.ProjectID == "" || e.Name == "" {
 		return nil, huma.Error422UnprocessableEntity("project_id and name are required")
 	}
-	if e.Type != "mock" && e.Connection.Endpoint == "" {
-		return nil, huma.Error422UnprocessableEntity("connection.endpoint is required for http_api environments")
+	switch e.Type {
+	case models.EnvTypeMock:
+	case models.EnvTypeBrowserUI:
+		if err := validateBrowserUI(e.BrowserUI); err != nil {
+			return nil, huma.Error422UnprocessableEntity(err.Error())
+		}
+	default: // "", http_api
+		if e.Connection.Endpoint == "" {
+			return nil, huma.Error422UnprocessableEntity("connection.endpoint is required for http_api environments")
+		}
 	}
 	if err := validateStateProbe(e.StateProbe); err != nil {
 		return nil, huma.Error422UnprocessableEntity(err.Error())
@@ -309,6 +319,16 @@ func (s *Server) ListAgentRuns(ctx context.Context, input *ListAgentRunsInput) (
 	if err != nil {
 		return nil, err
 	}
+	// Screenshots are base64 blobs — a list of browser runs would ship
+	// megabytes. Strip them here; the run-detail fetch keeps them.
+	for i := range runs {
+		if runs[i].Trace == nil {
+			continue
+		}
+		for t := range runs[i].Trace.Turns {
+			runs[i].Trace.Turns[t].ScreenshotB64 = ""
+		}
+	}
 	return &ListAgentRunsOutput{Body: runs}, nil
 }
 
@@ -493,4 +513,67 @@ func (s *Server) GetGroupDrift(ctx context.Context, input *GetGroupDriftInput) (
 		return nil, mapAgentQAErr(err)
 	}
 	return &GetGroupDriftOutput{Body: *report}, nil
+}
+
+// ─── Browser UI environments (Increment 3a) ──────────────────────
+
+// validateBrowserUI rejects malformed browser environments at write time — a
+// bad selector config would otherwise surface only as opaque run failures.
+func validateBrowserUI(b *models.BrowserUIConfig) error {
+	if b == nil {
+		return fmt.Errorf("browser_ui configuration is required for browser environments")
+	}
+	if b.StartURL == "" || b.InputSelector == "" || b.ResponseSelector == "" {
+		return fmt.Errorf("browser_ui requires start_url, input_selector and response_selector")
+	}
+	switch b.ScreenshotPolicy {
+	case "", models.ScreenshotAll, models.ScreenshotFailures, models.ScreenshotOff:
+	default:
+		return fmt.Errorf("browser_ui.screenshot_policy must be all, failures or off")
+	}
+	for _, v := range []int{b.ResponseStartTimeoutMs, b.ResponseTimeoutMs, b.SettleMs, b.TurnDelayMs} {
+		if v < 0 {
+			return fmt.Errorf("browser_ui timings must not be negative")
+		}
+	}
+	if b.Login != nil {
+		if res := models.ValidateProjectAuthConfig(b.Login, nil); !res.Valid {
+			return fmt.Errorf("browser_ui.login: %s", strings.Join(res.Errors, "; "))
+		}
+	}
+	if errs := models.ValidateAuthSteps(b.InitSteps, nil); len(errs) > 0 {
+		return fmt.Errorf("browser_ui.init_steps: %s", strings.Join(errs, "; "))
+	}
+	return nil
+}
+
+// ─── Stop a running agent run ────────────────────────────────────
+
+type StopAgentRunInput struct {
+	ID string `path:"id"`
+}
+
+type StopAgentRunOutput struct {
+	Body struct {
+		Stopped bool   `json:"stopped"`
+		Message string `json:"message"`
+	}
+}
+
+func (s *Server) StopAgentRun(ctx context.Context, input *StopAgentRunInput) (*StopAgentRunOutput, error) {
+	qa, err := s.agentQA()
+	if err != nil {
+		return nil, err
+	}
+	if _, err := qa.svc.Store().GetAgentRun(input.ID); err != nil {
+		return nil, mapAgentQAErr(err)
+	}
+	out := &StopAgentRunOutput{}
+	out.Body.Stopped = qa.svc.StopRun(input.ID)
+	if out.Body.Stopped {
+		out.Body.Message = "stop signal delivered — the run will finish as status=error"
+	} else {
+		out.Body.Message = "run is not currently executing"
+	}
+	return out, nil
 }

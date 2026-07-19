@@ -82,7 +82,7 @@ type agentHTTPResponse struct {
 }
 
 func (a *HTTPAgentAdapter) RunTurn(ctx context.Context, history []AgentMessage) (models.AgentTurnTrace, error) {
-	trace := models.AgentTurnTrace{Status: models.TurnFailed}
+	trace := models.AgentTurnTrace{Status: models.TurnFailed, OutputStatus: models.OutputNone}
 	if len(history) > 0 {
 		trace.Input = history[len(history)-1].Content
 	}
@@ -130,6 +130,7 @@ func (a *HTTPAgentAdapter) RunTurn(ctx context.Context, history []AgentMessage) 
 
 	trace.Output = parsed.Output
 	trace.Status = models.TurnPassed
+	trace.OutputStatus = models.OutputComplete
 	if parsed.ToolCalls != nil {
 		trace.ToolCalls = *parsed.ToolCalls
 		trace.ToolCallsReported = true

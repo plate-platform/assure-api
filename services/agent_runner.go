@@ -13,38 +13,95 @@ package services
 import (
 	"context"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/plate-platform/assure-api/drivers"
 	"github.com/plate-platform/assure-api/models"
 )
 
+// AdapterContext carries everything an adapter needs from the runner. A
+// struct (not positional args) so later transports can add dependencies
+// without churning the factory seam.
+type AdapterContext struct {
+	Environment *models.AgentEnvironment
+	Variables   map[string]string
+	RunID       string
+	Drivers     *drivers.Registry
+}
+
+// ClosableAdapter is the optional teardown hook for adapters that own
+// stateful transports (browser sessions). The runner closes it on every exit
+// path; implementations must be idempotent.
+type ClosableAdapter interface {
+	Close(ctx context.Context) error
+}
+
 // AgentQAService executes agent test cases and persists runs.
 type AgentQAService struct {
-	store  drivers.AgentQAStorage
-	vars   drivers.Storage // for GetVariablesMap (auth resolution)
-	judge  judgeLLM        // nil when no AI provider is configured
-	probe  *StateProbeService
-	// adapterFactory is a seam for tests; production uses the HTTP adapter.
-	adapterFactory func(env *models.AgentEnvironment, authValue, runID string) AgentAdapter
+	store   drivers.AgentQAStorage
+	vars    drivers.Storage // for GetVariablesMap (auth resolution)
+	judge   judgeLLM        // nil when no AI provider is configured
+	probe   *StateProbeService
+	drivers *drivers.Registry // browser drivers for browser_ui environments
+	// adapterFactory is a seam for tests; production branches on env type.
+	adapterFactory func(actx AdapterContext) AgentAdapter
+	// activeRuns maps running run IDs to their cancel functions (stop path).
+	activeMu   sync.Mutex
+	activeRuns map[string]context.CancelFunc
 }
 
 // NewAgentQAService wires the runner. db must also implement
 // drivers.AgentQAStorage (the Postgres backend does); otherwise the feature
 // is unavailable and Enabled() returns false.
 func NewAgentQAService(db drivers.Storage, ai *AIService) *AgentQAService {
-	s := &AgentQAService{probe: NewStateProbeService(), vars: db}
+	s := &AgentQAService{
+		probe:      NewStateProbeService(),
+		vars:       db,
+		activeRuns: map[string]context.CancelFunc{},
+	}
 	if qa, ok := db.(drivers.AgentQAStorage); ok {
 		s.store = qa
 	}
 	if ai != nil {
 		s.judge = ai
 	}
-	s.adapterFactory = func(env *models.AgentEnvironment, authValue, runID string) AgentAdapter {
+	s.adapterFactory = func(actx AdapterContext) AgentAdapter {
+		env := actx.Environment
+		if env.Type == models.EnvTypeBrowserUI {
+			return NewBrowserAgentAdapter(env, actx.Variables, actx.RunID, actx.Drivers)
+		}
 		timeout := time.Duration(env.MaxTurnTimeoutMs) * time.Millisecond
-		return NewHTTPAgentAdapter(env.Connection.Endpoint, env.Connection.AuthHeader, authValue, runID, timeout)
+		authValue := resolveAuthValue(env.Connection.AuthValueSource, env.Connection.AuthValueKey, actx.Variables)
+		return NewHTTPAgentAdapter(env.Connection.Endpoint, env.Connection.AuthHeader, authValue, actx.RunID, timeout)
 	}
 	return s
+}
+
+// SetDrivers injects the browser-driver registry (browser_ui environments).
+func (s *AgentQAService) SetDrivers(r *drivers.Registry) { s.drivers = r }
+
+// StopRun cancels an in-flight run. Returns false when the run isn't active.
+func (s *AgentQAService) StopRun(runID string) bool {
+	s.activeMu.Lock()
+	cancel, ok := s.activeRuns[runID]
+	s.activeMu.Unlock()
+	if ok {
+		cancel()
+	}
+	return ok
+}
+
+func (s *AgentQAService) trackRun(runID string, cancel context.CancelFunc) {
+	s.activeMu.Lock()
+	s.activeRuns[runID] = cancel
+	s.activeMu.Unlock()
+}
+
+func (s *AgentQAService) untrackRun(runID string) {
+	s.activeMu.Lock()
+	delete(s.activeRuns, runID)
+	s.activeMu.Unlock()
 }
 
 // Enabled reports whether the backing store supports agent QA.
@@ -119,9 +176,34 @@ func (s *AgentQAService) prepare(testCaseID string) (*preparedRun, error) {
 }
 
 // finish executes the prepared run and persists the result. All execution
-// outcomes (including infra errors) land on the run record.
-func (s *AgentQAService) finish(ctx context.Context, p *preparedRun) (*models.AgentRun, error) {
-	s.execute(ctx, p.run, p.tc, p.agent, p.env)
+// outcomes (including infra errors) land on the run record. The run is
+// cancellable via StopRun while executing. A panicking adapter must never
+// take the service down — it becomes a status=error run instead.
+func (s *AgentQAService) finish(ctx context.Context, p *preparedRun) (run *models.AgentRun, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			p.run.Status = models.AgentRunError
+			p.run.ErrorMessage = fmt.Sprintf("internal error during run: %v", r)
+			now := time.Now().UTC()
+			p.run.CompletedAt = &now
+			_ = s.store.UpdateAgentRun(p.run.ID, p.run)
+			run, err = p.run, fmt.Errorf("agent run panicked: %v", r)
+		}
+	}()
+
+	runCtx, cancel := context.WithCancel(ctx)
+	s.trackRun(p.run.ID, cancel)
+	defer func() {
+		s.untrackRun(p.run.ID)
+		cancel()
+	}()
+
+	s.execute(runCtx, p.run, p.tc, p.agent, p.env)
+
+	if runCtx.Err() != nil {
+		p.run.Status = models.AgentRunError
+		p.run.ErrorMessage = "run stopped before completion"
+	}
 
 	done := time.Now().UTC()
 	p.run.CompletedAt = &done
@@ -172,7 +254,6 @@ func (s *AgentQAService) execute(ctx context.Context, run *models.AgentRun, tc *
 			varsMap = m
 		}
 	}
-	agentAuth := resolveAuthValue(env.Connection.AuthValueSource, env.Connection.AuthValueKey, varsMap)
 	var probeAuthHeader, probeAuth string
 	if env.StateProbe != nil {
 		probeAuthHeader = env.StateProbe.AuthHeader
@@ -183,7 +264,20 @@ func (s *AgentQAService) execute(ctx context.Context, run *models.AgentRun, tc *
 	before := s.probe.Capture(ctx, env.StateProbe, tc.InitialState, probeAuthHeader, probeAuth)
 
 	// 2. Conversation, turn-gated.
-	adapter := s.adapterFactory(env, agentAuth, run.ID)
+	adapter := s.adapterFactory(AdapterContext{
+		Environment: env,
+		Variables:   varsMap,
+		RunID:       run.ID,
+		Drivers:     s.drivers,
+	})
+	// Stateful transports (browser sessions) tear down on every exit path.
+	if c, ok := adapter.(ClosableAdapter); ok {
+		defer func() {
+			if err := c.Close(context.Background()); err != nil {
+				fmt.Printf("agent QA run %s: adapter close: %v\n", run.ID, err)
+			}
+		}()
+	}
 	trace := &models.AgentTrace{}
 	var history []AgentMessage
 	var evalResults []models.AgentEvalResult

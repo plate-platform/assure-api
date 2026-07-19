@@ -199,9 +199,11 @@ func NewManager(cfg *config.Config) *Manager {
 
 	// Agent QA runner — enabled only when DB supports AgentQAStorage
 	// (Postgres). AI may be nil: deterministic evals still run; model-graded
-	// evals report an error result.
+	// evals report an error result. The driver registry powers browser_ui
+	// environments (Increment 3a).
 	if m.DB != nil {
 		m.AgentQA = NewAgentQAService(m.DB, m.AI)
+		m.AgentQA.SetDrivers(m.Drivers)
 	}
 
 	return m

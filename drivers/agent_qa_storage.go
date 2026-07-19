@@ -141,18 +141,19 @@ func (s *PostgresStorage) CreateAgentEnvironment(e *models.AgentEnvironment) err
 	}
 	return s.db.QueryRow(`
 		INSERT INTO agent_environments (project_id, name, description, env_type,
-			connection, state_probe, max_turn_timeout_ms)
-		VALUES ($1,$2,$3,$4,$5,$6,$7)
+			connection, state_probe, browser_ui, max_turn_timeout_ms)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
 		RETURNING id`,
 		e.ProjectID, e.Name, e.Description, e.Type,
-		jsonbObject(e.Connection), jsonbNullable(e.StateProbe), e.MaxTurnTimeoutMs,
+		jsonbObject(e.Connection), jsonbNullable(e.StateProbe),
+		jsonbNullable(e.BrowserUI), e.MaxTurnTimeoutMs,
 	).Scan(&e.ID)
 }
 
 func (s *PostgresStorage) ListAgentEnvironments(projectID string) ([]models.AgentEnvironment, error) {
 	rows, err := s.db.Query(`
 		SELECT id, project_id, name, description, env_type, connection, state_probe,
-		       max_turn_timeout_ms, created_at, updated_at
+		       browser_ui, max_turn_timeout_ms, created_at, updated_at
 		FROM agent_environments WHERE project_id = $1 ORDER BY created_at DESC`, projectID)
 	if err != nil {
 		return nil, err
@@ -172,7 +173,7 @@ func (s *PostgresStorage) ListAgentEnvironments(projectID string) ([]models.Agen
 func (s *PostgresStorage) GetAgentEnvironment(id string) (*models.AgentEnvironment, error) {
 	row := s.db.QueryRow(`
 		SELECT id, project_id, name, description, env_type, connection, state_probe,
-		       max_turn_timeout_ms, created_at, updated_at
+		       browser_ui, max_turn_timeout_ms, created_at, updated_at
 		FROM agent_environments WHERE id = $1`, id)
 	e, err := scanAgentEnvironment(row.Scan)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -183,9 +184,9 @@ func (s *PostgresStorage) GetAgentEnvironment(id string) (*models.AgentEnvironme
 
 func scanAgentEnvironment(scan func(...any) error) (*models.AgentEnvironment, error) {
 	var e models.AgentEnvironment
-	var connRaw, probeRaw []byte
+	var connRaw, probeRaw, browserRaw []byte
 	if err := scan(&e.ID, &e.ProjectID, &e.Name, &e.Description, &e.Type,
-		&connRaw, &probeRaw, &e.MaxTurnTimeoutMs, &e.CreatedAt, &e.UpdatedAt); err != nil {
+		&connRaw, &probeRaw, &browserRaw, &e.MaxTurnTimeoutMs, &e.CreatedAt, &e.UpdatedAt); err != nil {
 		return nil, err
 	}
 	if err := scanJSON(connRaw, &e.Connection); err != nil {
@@ -194,6 +195,12 @@ func scanAgentEnvironment(scan func(...any) error) (*models.AgentEnvironment, er
 	if len(probeRaw) > 0 {
 		e.StateProbe = &models.StateProbeConfig{}
 		if err := scanJSON(probeRaw, e.StateProbe); err != nil {
+			return nil, err
+		}
+	}
+	if len(browserRaw) > 0 {
+		e.BrowserUI = &models.BrowserUIConfig{}
+		if err := scanJSON(browserRaw, e.BrowserUI); err != nil {
 			return nil, err
 		}
 	}
