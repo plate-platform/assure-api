@@ -39,6 +39,7 @@ const (
 	subTestSummary       = "test_summary"
 	subAssistant         = "assistant"
 	subAgentQAJudge      = "agent_qa_judge"
+	subAgentQAUserSim    = "agent_qa_user_sim"
 )
 
 // withSubmodule returns a child ctx that carries the same CostContext as

@@ -13,6 +13,7 @@ package services
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -42,6 +43,7 @@ type AgentQAService struct {
 	store   drivers.AgentQAStorage
 	vars    drivers.Storage // for GetVariablesMap (auth resolution)
 	judge   judgeLLM        // nil when no AI provider is configured
+	sim     conversationSimulator // nil when no AI provider is configured
 	probe   *StateProbeService
 	drivers *drivers.Registry // browser drivers for browser_ui environments
 	// adapterFactory is a seam for tests; production branches on env type.
@@ -65,6 +67,7 @@ func NewAgentQAService(db drivers.Storage, ai *AIService) *AgentQAService {
 	}
 	if ai != nil {
 		s.judge = ai
+		s.sim = ai
 	}
 	s.adapterFactory = func(actx AdapterContext) AgentAdapter {
 		env := actx.Environment
@@ -136,8 +139,12 @@ func (s *AgentQAService) loadGraph(testCaseID string) (*models.AgentTestCase, *m
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("load environment: %w", err)
 	}
-	if len(tc.Turns) == 0 {
-		return nil, nil, nil, fmt.Errorf("test case has no turns")
+	// A case runs from scripted turns OR a simulation persona.
+	if len(tc.Turns) == 0 && (tc.Simulation == nil || strings.TrimSpace(tc.Simulation.Persona) == "") {
+		return nil, nil, nil, fmt.Errorf("test case has neither scripted turns nor a simulation persona")
+	}
+	if tc.Simulation != nil && s.sim == nil {
+		return nil, nil, nil, fmt.Errorf("simulated conversations require an AI provider, which is not configured")
 	}
 	return tc, agent, env, nil
 }
@@ -281,50 +288,58 @@ func (s *AgentQAService) execute(ctx context.Context, run *models.AgentRun, tc *
 	trace := &models.AgentTrace{}
 	var history []AgentMessage
 	var evalResults []models.AgentEvalResult
-	gated := false // a turn failed; the rest are skipped
-	for i, turn := range tc.Turns {
-		if gated {
-			trace.Turns = append(trace.Turns, models.AgentTurnTrace{
-				Index: i, Input: turn.Input, Status: models.TurnSkipped,
-			})
+
+	if tc.Simulation != nil && s.sim != nil {
+		// Simulated: an AI plays the user and drives the conversation. No
+		// per-turn expectations (nothing authored); run-level evals + the
+		// goal judge + the State Probe still apply below.
+		s.runSimulatedConversation(ctx, tc, adapter, trace, &history)
+	} else {
+		gated := false // a turn failed; the rest are skipped
+		for i, turn := range tc.Turns {
+			if gated {
+				trace.Turns = append(trace.Turns, models.AgentTurnTrace{
+					Index: i, Input: turn.Input, Status: models.TurnSkipped,
+				})
+				for _, ec := range turn.Evals {
+					evalResults = append(evalResults, inconclusiveResult(ec, i,
+						"turn skipped after an earlier turn failed"))
+				}
+				continue
+			}
+
+			history = append(history, AgentMessage{Role: "user", Content: turn.Input})
+			tt, err := adapter.RunTurn(ctx, history)
+			tt.Index = i
+			if err != nil {
+				tt.Status = models.TurnFailed
+				tt.Error = fmt.Sprintf("adapter: %v", err)
+			}
+			trace.Turns = append(trace.Turns, tt)
+			history = append(history, AgentMessage{Role: "assistant", Content: tt.Output})
+
+			if tt.Error != "" {
+				gated = true
+				for _, ec := range turn.Evals {
+					evalResults = append(evalResults, inconclusiveResult(ec, i,
+						fmt.Sprintf("turn errored: %s", tt.Error)))
+				}
+				continue
+			}
+
+			// Turn-level evals gate progression.
+			turnFailed := false
 			for _, ec := range turn.Evals {
-				evalResults = append(evalResults, inconclusiveResult(ec, i,
-					"turn skipped after an earlier turn failed"))
+				res := s.runEval(ctx, ec, AgentEvalScope{Trace: trace, TurnIndex: i}, agent.ModelFamily)
+				evalResults = append(evalResults, res)
+				if res.Status == models.EvalCompleted && !res.Pass && res.Severity != models.SeverityInfo {
+					turnFailed = true
+				}
 			}
-			continue
-		}
-
-		history = append(history, AgentMessage{Role: "user", Content: turn.Input})
-		tt, err := adapter.RunTurn(ctx, history)
-		tt.Index = i
-		if err != nil {
-			tt.Status = models.TurnFailed
-			tt.Error = fmt.Sprintf("adapter: %v", err)
-		}
-		trace.Turns = append(trace.Turns, tt)
-		history = append(history, AgentMessage{Role: "assistant", Content: tt.Output})
-
-		if tt.Error != "" {
-			gated = true
-			for _, ec := range turn.Evals {
-				evalResults = append(evalResults, inconclusiveResult(ec, i,
-					fmt.Sprintf("turn errored: %s", tt.Error)))
+			if turnFailed {
+				trace.Turns[i].Status = models.TurnFailed
+				gated = true
 			}
-			continue
-		}
-
-		// Turn-level evals gate progression.
-		turnFailed := false
-		for _, ec := range turn.Evals {
-			res := s.runEval(ctx, ec, AgentEvalScope{Trace: trace, TurnIndex: i}, agent.ModelFamily)
-			evalResults = append(evalResults, res)
-			if res.Status == models.EvalCompleted && !res.Pass && res.Severity != models.SeverityInfo {
-				turnFailed = true
-			}
-		}
-		if turnFailed {
-			trace.Turns[i].Status = models.TurnFailed
-			gated = true
 		}
 	}
 	run.Trace = trace

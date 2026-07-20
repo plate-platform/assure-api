@@ -202,8 +202,13 @@ func (s *Server) CreateAgentTestCase(ctx context.Context, input *CreateAgentTest
 	if tc.ProjectID == "" || tc.AgentID == "" || tc.EnvironmentID == "" || tc.Name == "" {
 		return nil, huma.Error422UnprocessableEntity("project_id, agent_id, environment_id and name are required")
 	}
-	if len(tc.Turns) == 0 {
-		return nil, huma.Error422UnprocessableEntity("at least one turn is required")
+	// A test case is driven either by scripted turns or by a simulation persona.
+	if tc.Simulation != nil {
+		if strings.TrimSpace(tc.Simulation.Persona) == "" {
+			return nil, huma.Error422UnprocessableEntity("simulation.persona is required for simulated conversations")
+		}
+	} else if len(tc.Turns) == 0 {
+		return nil, huma.Error422UnprocessableEntity("at least one turn (or a simulation persona) is required")
 	}
 	if err := qa.svc.Store().CreateAgentTestCase(&tc); err != nil {
 		return nil, fmt.Errorf("create test case: %w", err)

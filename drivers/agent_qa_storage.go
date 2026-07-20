@@ -216,13 +216,13 @@ func (s *PostgresStorage) CreateAgentTestCase(tc *models.AgentTestCase) error {
 	return s.db.QueryRow(`
 		INSERT INTO agent_test_cases (project_id, agent_id, environment_id, name,
 			description, risk_tier, turns, evals, initial_state, suite_version,
-			status, gate_config)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+			status, gate_config, simulation)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
 		RETURNING id`,
 		tc.ProjectID, tc.AgentID, tc.EnvironmentID, tc.Name,
 		tc.Description, tc.RiskTier, jsonbArray(tc.Turns), jsonbArray(tc.Evals),
 		jsonbObject(tc.InitialState), tc.SuiteVersion, tc.Status,
-		jsonbNullable(tc.GateConfig),
+		jsonbNullable(tc.GateConfig), jsonbNullable(tc.Simulation),
 	).Scan(&tc.ID)
 }
 
@@ -255,15 +255,15 @@ func (s *PostgresStorage) GetAgentTestCase(id string) (*models.AgentTestCase, er
 const agentTestCaseSelect = `
 	SELECT id, project_id, agent_id, environment_id, name, description, risk_tier,
 	       turns, evals, initial_state, suite_version, status, gate_config,
-	       created_at, updated_at
+	       simulation, created_at, updated_at
 	FROM agent_test_cases`
 
 func scanAgentTestCase(scan func(...any) error) (*models.AgentTestCase, error) {
 	var tc models.AgentTestCase
-	var turnsRaw, evalsRaw, stateRaw, gateRaw []byte
+	var turnsRaw, evalsRaw, stateRaw, gateRaw, simRaw []byte
 	if err := scan(&tc.ID, &tc.ProjectID, &tc.AgentID, &tc.EnvironmentID, &tc.Name,
 		&tc.Description, &tc.RiskTier, &turnsRaw, &evalsRaw, &stateRaw,
-		&tc.SuiteVersion, &tc.Status, &gateRaw, &tc.CreatedAt, &tc.UpdatedAt); err != nil {
+		&tc.SuiteVersion, &tc.Status, &gateRaw, &simRaw, &tc.CreatedAt, &tc.UpdatedAt); err != nil {
 		return nil, err
 	}
 	if err := scanJSON(turnsRaw, &tc.Turns); err != nil {
@@ -278,6 +278,12 @@ func scanAgentTestCase(scan func(...any) error) (*models.AgentTestCase, error) {
 	if len(gateRaw) > 0 {
 		tc.GateConfig = &models.GateConfig{}
 		if err := scanJSON(gateRaw, tc.GateConfig); err != nil {
+			return nil, err
+		}
+	}
+	if len(simRaw) > 0 {
+		tc.Simulation = &models.ConversationSimulation{}
+		if err := scanJSON(simRaw, tc.Simulation); err != nil {
 			return nil, err
 		}
 	}

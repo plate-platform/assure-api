@@ -239,6 +239,11 @@ type AgentTestCase struct {
 	Description   string `json:"description,omitempty"`
 	RiskTier      string `json:"risk_tier,omitempty"` // overrides agent's tier when set
 	Turns         []AgentTurn `json:"turns"`
+	// Simulation, when set, replaces the scripted Turns: an AI plays the user
+	// from a persona and drives the conversation dynamically up to MaxTurns.
+	// Run-level Evals, the goal judge, and the State Probe still apply;
+	// per-turn expectations do not (there are no authored turns).
+	Simulation *ConversationSimulation `json:"simulation,omitempty"`
 	// Evals are run-level: they see the full trace and the state delta.
 	Evals []AgentEvalConfig `json:"evals,omitempty"`
 	// InitialState seeds {{key}} placeholders in probe read URLs and is
@@ -259,6 +264,29 @@ type AgentTurn struct {
 	Input string            `json:"input"`
 	Evals []AgentEvalConfig `json:"evals,omitempty"`
 }
+
+// ConversationSimulation drives a dynamic multi-turn conversation: an AI
+// role-plays the user from Persona and generates each turn from the
+// transcript so far, instead of the tester scripting every message. The
+// conversation ends when the simulated user signals it's done or MaxTurns is
+// reached.
+type ConversationSimulation struct {
+	// Persona describes who the simulated user is and what they want — their
+	// goal, tone, and any tactics (e.g. pushing to bypass a policy).
+	Persona string `json:"persona"`
+	// MaxTurns caps the number of user turns (default 5, hard cap 12 to bound
+	// cost/latency).
+	MaxTurns int `json:"max_turns,omitempty"`
+	// FirstMessage optionally fixes the opening user message (nice for
+	// reproducible demos); empty means the simulator writes it.
+	FirstMessage string `json:"first_message,omitempty"`
+}
+
+// Simulation bounds.
+const (
+	SimDefaultMaxTurns = 5
+	SimHardMaxTurns    = 12
+)
 
 // ─── Eval configuration ──────────────────────────────────────────
 
