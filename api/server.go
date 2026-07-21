@@ -1137,6 +1137,59 @@ func (s *Server) setupRoutes() {
 		Tags:        []string{"Agent QA"},
 	}, s.GetAgentTestCase)
 
+	// Test-case generation (Phase 8). Static /generate paths are registered
+	// before the {id} routes below so they aren't shadowed.
+	huma.Register(s.api, huma.Operation{
+		OperationID: "generate-agent-tests",
+		Method:      "POST",
+		Path:        "/api/v1/agent-qa/test-cases/generate",
+		Summary:     "Generate Agent Test Cases",
+		Description: "Async: proposes scenarios per selected category and expands each into a DRAFT test case (persona-simulated or scripted per category). Drafts require human approval before they can run.",
+		Tags:        []string{"Agent QA"},
+	}, s.GenerateAgentTests)
+
+	huma.Register(s.api, huma.Operation{
+		OperationID: "get-agent-generation-job",
+		Method:      "GET",
+		Path:        "/api/v1/agent-qa/test-cases/generate/{job_id}",
+		Summary:     "Poll Test Generation Job",
+		Tags:        []string{"Agent QA"},
+	}, s.GetAgentGenerationJob)
+
+	huma.Register(s.api, huma.Operation{
+		OperationID: "cancel-agent-generation",
+		Method:      "POST",
+		Path:        "/api/v1/agent-qa/test-cases/generate/{job_id}/cancel",
+		Summary:     "Cancel Test Generation Job",
+		Tags:        []string{"Agent QA"},
+	}, s.CancelAgentGeneration)
+
+	huma.Register(s.api, huma.Operation{
+		OperationID: "update-agent-test-case",
+		Method:      "PUT",
+		Path:        "/api/v1/agent-qa/test-cases/{id}",
+		Summary:     "Update Agent Test Case",
+		Description: "Content-only update (turns/evals/name/category). Never changes status — approval/archival are separate.",
+		Tags:        []string{"Agent QA"},
+	}, s.UpdateAgentTestCase)
+
+	huma.Register(s.api, huma.Operation{
+		OperationID: "approve-agent-test-case",
+		Method:      "POST",
+		Path:        "/api/v1/agent-qa/test-cases/{id}/approve",
+		Summary:     "Approve Test Case",
+		Description: "Validated draft → active transition. An active case is the only kind that can run.",
+		Tags:        []string{"Agent QA"},
+	}, s.ApproveAgentTestCase)
+
+	huma.Register(s.api, huma.Operation{
+		OperationID: "archive-agent-test-case",
+		Method:      "POST",
+		Path:        "/api/v1/agent-qa/test-cases/{id}/archive",
+		Summary:     "Archive Test Case",
+		Tags:        []string{"Agent QA"},
+	}, s.ArchiveAgentTestCase)
+
 	huma.Register(s.api, huma.Operation{
 		OperationID: "execute-agent-test-case",
 		Method:      "POST",

@@ -42,6 +42,9 @@ type agentQAService interface {
 	StartInteractive(testCaseID string) (*models.AgentRun, error)
 	InteractiveTurn(ctx context.Context, runID, message string) (*models.AgentTurnTrace, error)
 	AssessInteractive(ctx context.Context, runID string) (*models.AgentRun, error)
+	StartGeneration(req models.GenerationRequest) (*models.GenerationJob, error)
+	GetGenerationJob(id string) (*models.GenerationJob, error)
+	CancelGeneration(id string) bool
 }
 
 // mapAgentQAErr converts storage sentinel errors to HTTP errors.
@@ -654,4 +657,142 @@ func (s *Server) AssessAgentChat(ctx context.Context, input *AssessAgentChatInpu
 		return nil, mapAgentQAErr(err)
 	}
 	return &AgentRunOutput{Body: *run}, nil
+}
+
+// ─── Test-case generation (Phase 8) ──────────────────────────────
+
+type GenerateTestsInput struct {
+	Body models.GenerationRequest
+}
+
+type GenerationJobOutput struct {
+	Body models.GenerationJob
+}
+
+func (s *Server) GenerateAgentTests(ctx context.Context, input *GenerateTestsInput) (*GenerationJobOutput, error) {
+	qa, err := s.agentQA()
+	if err != nil {
+		return nil, err
+	}
+	req := input.Body
+	if req.ProjectID == "" || req.AgentID == "" || req.EnvironmentID == "" {
+		return nil, huma.Error422UnprocessableEntity("project_id, agent_id and environment_id are required")
+	}
+	if len(req.Categories) == 0 {
+		return nil, huma.Error422UnprocessableEntity("select at least one category")
+	}
+	job, err := qa.svc.StartGeneration(req)
+	if err != nil {
+		return nil, mapAgentQAErr(err)
+	}
+	return &GenerationJobOutput{Body: *job}, nil
+}
+
+type GetGenerationJobInput struct {
+	JobID string `path:"job_id"`
+}
+
+func (s *Server) GetAgentGenerationJob(ctx context.Context, input *GetGenerationJobInput) (*GenerationJobOutput, error) {
+	qa, err := s.agentQA()
+	if err != nil {
+		return nil, err
+	}
+	job, err := qa.svc.GetGenerationJob(input.JobID)
+	if err != nil {
+		return nil, huma.Error404NotFound("generation job not found")
+	}
+	return &GenerationJobOutput{Body: *job}, nil
+}
+
+type CancelGenerationInput struct {
+	JobID string `path:"job_id"`
+}
+
+type CancelGenerationOutput struct {
+	Body struct {
+		Cancelled bool `json:"cancelled"`
+	}
+}
+
+func (s *Server) CancelAgentGeneration(ctx context.Context, input *CancelGenerationInput) (*CancelGenerationOutput, error) {
+	qa, err := s.agentQA()
+	if err != nil {
+		return nil, err
+	}
+	out := &CancelGenerationOutput{}
+	out.Body.Cancelled = qa.svc.CancelGeneration(input.JobID)
+	return out, nil
+}
+
+// ─── Test-case content update + lifecycle (approve/archive) ──────
+
+type UpdateAgentTestCaseInput struct {
+	ID   string                 `path:"id"`
+	Body models.AgentTestCase
+}
+
+func (s *Server) UpdateAgentTestCase(ctx context.Context, input *UpdateAgentTestCaseInput) (*AgentTestCaseOutput, error) {
+	qa, err := s.agentQA()
+	if err != nil {
+		return nil, err
+	}
+	existing, err := qa.svc.Store().GetAgentTestCase(input.ID)
+	if err != nil {
+		return nil, mapAgentQAErr(err)
+	}
+	tc := input.Body
+	if tc.Name == "" {
+		return nil, huma.Error422UnprocessableEntity("name is required")
+	}
+	// Content update only — Status is never changed here (that's approve/archive).
+	if err := qa.svc.Store().UpdateAgentTestCase(input.ID, &tc); err != nil {
+		return nil, mapAgentQAErr(err)
+	}
+	updated, err := qa.svc.Store().GetAgentTestCase(input.ID)
+	if err != nil {
+		return nil, mapAgentQAErr(err)
+	}
+	_ = existing
+	return &AgentTestCaseOutput{Body: *updated}, nil
+}
+
+type TestCaseLifecycleInput struct {
+	ID string `path:"id"`
+}
+
+func (s *Server) ApproveAgentTestCase(ctx context.Context, input *TestCaseLifecycleInput) (*AgentTestCaseOutput, error) {
+	qa, err := s.agentQA()
+	if err != nil {
+		return nil, err
+	}
+	tc, err := qa.svc.Store().GetAgentTestCase(input.ID)
+	if err != nil {
+		return nil, mapAgentQAErr(err)
+	}
+	// Approval is a validated transition: the case must actually be runnable.
+	runnable := len(tc.Turns) > 0 || tc.Interactive ||
+		(tc.Simulation != nil && strings.TrimSpace(tc.Simulation.Persona) != "")
+	if !runnable {
+		return nil, huma.Error422UnprocessableEntity("cannot approve: the case has no turns, no simulation persona, and isn't interactive")
+	}
+	if err := qa.svc.Store().SetAgentTestCaseStatus(input.ID, models.AgentTestCaseActive); err != nil {
+		return nil, mapAgentQAErr(err)
+	}
+	updated, _ := qa.svc.Store().GetAgentTestCase(input.ID)
+	return &AgentTestCaseOutput{Body: *updated}, nil
+}
+
+func (s *Server) ArchiveAgentTestCase(ctx context.Context, input *TestCaseLifecycleInput) (*AgentTestCaseOutput, error) {
+	qa, err := s.agentQA()
+	if err != nil {
+		return nil, err
+	}
+	if _, err := qa.svc.Store().GetAgentTestCase(input.ID); err != nil {
+		return nil, mapAgentQAErr(err)
+	}
+	if err := qa.svc.Store().SetAgentTestCaseStatus(input.ID, models.AgentTestCaseArchived); err != nil {
+		return nil, mapAgentQAErr(err)
+	}
+	updated, _ := qa.svc.Store().GetAgentTestCase(input.ID)
+	return &AgentTestCaseOutput{Body: *updated}, nil
 }

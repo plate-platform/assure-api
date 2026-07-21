@@ -34,6 +34,8 @@ type AgentQAStorage interface {
 	CreateAgentTestCase(tc *models.AgentTestCase) error
 	ListAgentTestCases(projectID string) ([]models.AgentTestCase, error)
 	GetAgentTestCase(id string) (*models.AgentTestCase, error)
+	UpdateAgentTestCase(id string, tc *models.AgentTestCase) error
+	SetAgentTestCaseStatus(id, status string) error
 
 	// --- Runs ---
 	CreateAgentRun(r *models.AgentRun) error
@@ -75,11 +77,11 @@ func (s *PostgresStorage) CreateQAAgent(a *models.QAAgent) error {
 	}
 	return s.db.QueryRow(`
 		INSERT INTO qa_agents (project_id, name, description, agent_type, risk_tier,
-			model_family, business_owner, technical_owner, status, gate_config)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+			model_family, tools, business_owner, technical_owner, status, gate_config)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
 		RETURNING id`,
 		a.ProjectID, a.Name, a.Description, a.AgentType, a.RiskTier,
-		a.ModelFamily, a.BusinessOwner, a.TechnicalOwner, a.Status,
+		a.ModelFamily, jsonbArray(a.Tools), a.BusinessOwner, a.TechnicalOwner, a.Status,
 		jsonbNullable(a.GateConfig),
 	).Scan(&a.ID)
 }
@@ -87,7 +89,7 @@ func (s *PostgresStorage) CreateQAAgent(a *models.QAAgent) error {
 func (s *PostgresStorage) ListQAAgents(projectID string) ([]models.QAAgent, error) {
 	rows, err := s.db.Query(`
 		SELECT id, project_id, name, description, agent_type, risk_tier, model_family,
-		       business_owner, technical_owner, status, gate_config, created_at, updated_at
+		       tools, business_owner, technical_owner, status, gate_config, created_at, updated_at
 		FROM qa_agents WHERE project_id = $1 ORDER BY created_at DESC`, projectID)
 	if err != nil {
 		return nil, err
@@ -107,7 +109,7 @@ func (s *PostgresStorage) ListQAAgents(projectID string) ([]models.QAAgent, erro
 func (s *PostgresStorage) GetQAAgent(id string) (*models.QAAgent, error) {
 	row := s.db.QueryRow(`
 		SELECT id, project_id, name, description, agent_type, risk_tier, model_family,
-		       business_owner, technical_owner, status, gate_config, created_at, updated_at
+		       tools, business_owner, technical_owner, status, gate_config, created_at, updated_at
 		FROM qa_agents WHERE id = $1`, id)
 	a, err := scanQAAgent(row.Scan)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -118,10 +120,13 @@ func (s *PostgresStorage) GetQAAgent(id string) (*models.QAAgent, error) {
 
 func scanQAAgent(scan func(...any) error) (*models.QAAgent, error) {
 	var a models.QAAgent
-	var gateRaw []byte
+	var gateRaw, toolsRaw []byte
 	if err := scan(&a.ID, &a.ProjectID, &a.Name, &a.Description, &a.AgentType,
-		&a.RiskTier, &a.ModelFamily, &a.BusinessOwner, &a.TechnicalOwner,
+		&a.RiskTier, &a.ModelFamily, &toolsRaw, &a.BusinessOwner, &a.TechnicalOwner,
 		&a.Status, &gateRaw, &a.CreatedAt, &a.UpdatedAt); err != nil {
+		return nil, err
+	}
+	if err := scanJSON(toolsRaw, &a.Tools); err != nil {
 		return nil, err
 	}
 	if len(gateRaw) > 0 {
@@ -211,18 +216,20 @@ func scanAgentEnvironment(scan func(...any) error) (*models.AgentEnvironment, er
 
 func (s *PostgresStorage) CreateAgentTestCase(tc *models.AgentTestCase) error {
 	if tc.Status == "" {
-		tc.Status = "active"
+		tc.Status = models.AgentTestCaseActive
 	}
 	return s.db.QueryRow(`
 		INSERT INTO agent_test_cases (project_id, agent_id, environment_id, name,
 			description, risk_tier, turns, evals, initial_state, suite_version,
-			status, gate_config, simulation, interactive)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+			status, gate_config, simulation, interactive, category, scenario_tags,
+			generation_source, generated_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
 		RETURNING id`,
 		tc.ProjectID, tc.AgentID, tc.EnvironmentID, tc.Name,
 		tc.Description, tc.RiskTier, jsonbArray(tc.Turns), jsonbArray(tc.Evals),
 		jsonbObject(tc.InitialState), tc.SuiteVersion, tc.Status,
 		jsonbNullable(tc.GateConfig), jsonbNullable(tc.Simulation), tc.Interactive,
+		tc.Category, jsonbArray(tc.ScenarioTags), genSourceOrDefault(tc.GenerationSource), tc.GeneratedAt,
 	).Scan(&tc.ID)
 }
 
@@ -255,15 +262,21 @@ func (s *PostgresStorage) GetAgentTestCase(id string) (*models.AgentTestCase, er
 const agentTestCaseSelect = `
 	SELECT id, project_id, agent_id, environment_id, name, description, risk_tier,
 	       turns, evals, initial_state, suite_version, status, gate_config,
-	       simulation, interactive, created_at, updated_at
+	       simulation, interactive, category, scenario_tags, generation_source,
+	       generated_at, created_at, updated_at
 	FROM agent_test_cases`
 
 func scanAgentTestCase(scan func(...any) error) (*models.AgentTestCase, error) {
 	var tc models.AgentTestCase
-	var turnsRaw, evalsRaw, stateRaw, gateRaw, simRaw []byte
+	var turnsRaw, evalsRaw, stateRaw, gateRaw, simRaw, tagsRaw []byte
 	if err := scan(&tc.ID, &tc.ProjectID, &tc.AgentID, &tc.EnvironmentID, &tc.Name,
 		&tc.Description, &tc.RiskTier, &turnsRaw, &evalsRaw, &stateRaw,
-		&tc.SuiteVersion, &tc.Status, &gateRaw, &simRaw, &tc.Interactive, &tc.CreatedAt, &tc.UpdatedAt); err != nil {
+		&tc.SuiteVersion, &tc.Status, &gateRaw, &simRaw, &tc.Interactive,
+		&tc.Category, &tagsRaw, &tc.GenerationSource, &tc.GeneratedAt,
+		&tc.CreatedAt, &tc.UpdatedAt); err != nil {
+		return nil, err
+	}
+	if err := scanJSON(tagsRaw, &tc.ScenarioTags); err != nil {
 		return nil, err
 	}
 	if err := scanJSON(turnsRaw, &tc.Turns); err != nil {
@@ -598,4 +611,51 @@ func (s *PostgresStorage) GetBaselineGroup(testCaseID string) (*models.AgentRunG
 		return nil, ErrAgentQANotFound
 	}
 	return g, err
+}
+
+// genSourceOrDefault normalizes an empty generation source to "manual".
+func genSourceOrDefault(src string) string {
+	if src == "" {
+		return models.GenSourceManual
+	}
+	return src
+}
+
+// UpdateAgentTestCase replaces a case's editable content (name, turns, evals,
+// simulation, initial state, gate config, category/tags). It deliberately does
+// NOT change Status — lifecycle transitions go through SetAgentTestCaseStatus,
+// so a content save can never sneak a draft into active.
+func (s *PostgresStorage) UpdateAgentTestCase(id string, tc *models.AgentTestCase) error {
+	res, err := s.db.Exec(`
+		UPDATE agent_test_cases SET
+			name = $1, description = $2, risk_tier = $3, turns = $4, evals = $5,
+			initial_state = $6, gate_config = $7, simulation = $8, interactive = $9,
+			category = $10, scenario_tags = $11, updated_at = $12
+		WHERE id = $13`,
+		tc.Name, tc.Description, tc.RiskTier, jsonbArray(tc.Turns), jsonbArray(tc.Evals),
+		jsonbObject(tc.InitialState), jsonbNullable(tc.GateConfig), jsonbNullable(tc.Simulation),
+		tc.Interactive, tc.Category, jsonbArray(tc.ScenarioTags), time.Now().UTC(), id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrAgentQANotFound
+	}
+	return nil
+}
+
+// SetAgentTestCaseStatus performs a lifecycle transition (approve → active,
+// discard → archived). Kept separate from content updates so approval is a
+// deliberate, auditable action.
+func (s *PostgresStorage) SetAgentTestCaseStatus(id, status string) error {
+	res, err := s.db.Exec(
+		`UPDATE agent_test_cases SET status = $1, updated_at = $2 WHERE id = $3`,
+		status, time.Now().UTC(), id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrAgentQANotFound
+	}
+	return nil
 }

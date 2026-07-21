@@ -97,6 +97,26 @@ func (f *fakeQAStore) CreateAgentTestCase(tc *models.AgentTestCase) error {
 	return nil
 }
 func (f *fakeQAStore) ListAgentTestCases(string) ([]models.AgentTestCase, error) { return nil, nil }
+func (f *fakeQAStore) UpdateAgentTestCase(id string, tc *models.AgentTestCase) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.cases[id]; !ok {
+		return drivers.ErrAgentQANotFound
+	}
+	tc.ID = id
+	f.cases[id] = tc
+	return nil
+}
+func (f *fakeQAStore) SetAgentTestCaseStatus(id, status string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	tc, ok := f.cases[id]
+	if !ok {
+		return drivers.ErrAgentQANotFound
+	}
+	tc.Status = status
+	return nil
+}
 func (f *fakeQAStore) GetAgentTestCase(id string) (*models.AgentTestCase, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

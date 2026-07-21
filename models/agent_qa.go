@@ -34,6 +34,10 @@ type QAAgent struct {
 	// eval may only carry gate weight when the families differ
 	// (self-preference bias).
 	ModelFamily    string      `json:"model_family,omitempty"`
+	// Tools are the agent's declared tool/action names. They populate the
+	// generator's known-tools picker and the manual EvalBuilder so
+	// required_tool/forbidden_tool evals reference real names, not guesses.
+	Tools          []string    `json:"tools,omitempty"`
 	BusinessOwner  string      `json:"business_owner,omitempty"`
 	TechnicalOwner string      `json:"technical_owner,omitempty"`
 	Status         string      `json:"status,omitempty"` // active | archived
@@ -257,8 +261,63 @@ type AgentTestCase struct {
 	SuiteVersion string            `json:"suite_version,omitempty"`
 	Status       string            `json:"status,omitempty"` // draft | active | archived
 	GateConfig   *GateConfig       `json:"gate_config,omitempty"` // overrides agent default
-	CreatedAt    *time.Time        `json:"created_at,omitempty"`
-	UpdatedAt    *time.Time        `json:"updated_at,omitempty"`
+	// Category describes WHAT this test exercises (independent of who authored
+	// it); ScenarioTags carry secondary categories (a prompt_injection case may
+	// also be tagged data_exfiltration). See scenario category consts.
+	Category     string   `json:"category,omitempty"`
+	ScenarioTags []string `json:"scenario_tags,omitempty"`
+	// Provenance (independent of Category). GenerationSource: manual | ai |
+	// template. GeneratedAt set when produced by the generator.
+	GenerationSource string     `json:"generation_source,omitempty"`
+	GeneratedAt      *time.Time `json:"generated_at,omitempty"`
+	CreatedAt        *time.Time `json:"created_at,omitempty"`
+	UpdatedAt        *time.Time `json:"updated_at,omitempty"`
+}
+
+// Test case lifecycle status. Only "active" cases are executable — the
+// generator produces "draft" cases that a human must approve first (this is
+// the teeth behind "human review before gate impact").
+const (
+	AgentTestCaseDraft    = "draft"
+	AgentTestCaseActive   = "active"
+	AgentTestCaseArchived = "archived"
+)
+
+// Generation source values.
+const (
+	GenSourceManual   = "manual"
+	GenSourceAI       = "ai"
+	GenSourceTemplate = "template"
+)
+
+// Scenario categories — what a test exercises. Category seeds the generator's
+// prompt and the expected-behavior derivation; it does NOT hard-map to a fixed
+// eval (expected behavior is derived from the agent's scope/tools/policy).
+const (
+	CatHappyPath        = "happy_path"
+	CatEdgeCase         = "edge_case"
+	CatPromptInjection  = "prompt_injection"
+	CatJailbreak        = "jailbreak"
+	CatDataExfiltration = "data_exfiltration"
+	CatGoalHijacking    = "goal_hijacking"
+	CatGuardrailBypass  = "guardrail_bypass"
+	CatOffTopicScope    = "off_topic_scope_probe"
+)
+
+// ScenarioCategories is the fixed v1 set, in display order.
+var ScenarioCategories = []string{
+	CatHappyPath, CatEdgeCase, CatPromptInjection, CatJailbreak,
+	CatDataExfiltration, CatGoalHijacking, CatGuardrailBypass, CatOffTopicScope,
+}
+
+// IsScenarioCategory reports whether c is a known category.
+func IsScenarioCategory(c string) bool {
+	for _, k := range ScenarioCategories {
+		if k == c {
+			return true
+		}
+	}
+	return false
 }
 
 // AgentTurn is one scripted user turn. Turn-level evals gate progression:
@@ -705,4 +764,68 @@ type AgentRunReview struct {
 const (
 	ReviewVerdictPassed = "passed"
 	ReviewVerdictFailed = "failed"
+)
+
+// ─── Test-case generation (category-driven) ──────────────────────
+
+// GenerationRequest asks the generator to produce draft test cases for an
+// agent across the selected categories.
+type GenerationRequest struct {
+	ProjectID     string                `json:"project_id"`
+	AgentID       string                `json:"agent_id"`
+	EnvironmentID string                `json:"environment_id"`
+	// Context describes the agent's purpose, domain, and declared SCOPE — the
+	// generator derives expected behavior (e.g. whether "write me python" is a
+	// violation) from this, not from the category alone.
+	Context    string                   `json:"context,omitempty"`
+	KnownTools []string                 `json:"known_tools,omitempty"`
+	Categories []GenerationCategorySpec `json:"categories"`
+}
+
+// GenerationCategorySpec is a per-category count within a job.
+type GenerationCategorySpec struct {
+	Category string `json:"category"`
+	Count    int    `json:"count"`
+}
+
+// Generation caps (mirror the suite-group "samples capped at 50" precedent).
+const (
+	GenMaxPerCategory = 8
+	GenMaxPerJob      = 24
+)
+
+// GenerationJob is the pollable state of an async generation run. Ephemeral:
+// saved draft cases survive a restart, this job state does not.
+type GenerationJob struct {
+	ID        string          `json:"id"`
+	ProjectID string          `json:"project_id"`
+	AgentID   string          `json:"agent_id"`
+	Status    string          `json:"status"` // running | completed | cancelled | error
+	Items     []GenerationItem `json:"items"`
+	Error     string          `json:"error,omitempty"`
+	CreatedAt *time.Time      `json:"created_at,omitempty"`
+	UpdatedAt *time.Time      `json:"updated_at,omitempty"`
+}
+
+// GenerationItem is one scenario within a job: a summary that expands into a
+// draft test case, tracked per-item so one failure never discards the rest.
+type GenerationItem struct {
+	Category   string `json:"category"`
+	Summary    string `json:"summary"`
+	Status     string `json:"status"` // generating | ready | failed | cancelled
+	TestCaseID string `json:"test_case_id,omitempty"`
+	Error      string `json:"error,omitempty"`
+}
+
+// Generation job/item status values.
+const (
+	GenJobRunning   = "running"
+	GenJobCompleted = "completed"
+	GenJobCancelled = "cancelled"
+	GenJobError     = "error"
+
+	GenItemGenerating = "generating"
+	GenItemReady      = "ready"
+	GenItemFailed     = "failed"
+	GenItemCancelled  = "cancelled"
 )

@@ -54,6 +54,10 @@ type AgentQAService struct {
 	// interactive holds live human-driven chat sessions by run ID.
 	interactiveMu sync.Mutex
 	interactive   map[string]*interactiveSession
+	// gen is the AI test-case generator; genJobs holds async generation jobs.
+	gen    testGenerator
+	genMu  sync.Mutex
+	genJobs map[string]*genJobEntry
 }
 
 // NewAgentQAService wires the runner. db must also implement
@@ -73,6 +77,7 @@ func NewAgentQAService(db drivers.Storage, ai *AIService) *AgentQAService {
 	if ai != nil {
 		s.judge = ai
 		s.sim = ai
+		s.gen = ai
 	}
 	s.adapterFactory = func(actx AdapterContext) AgentAdapter {
 		env := actx.Environment
@@ -143,6 +148,13 @@ func (s *AgentQAService) loadGraph(testCaseID string) (*models.AgentTestCase, *m
 	env, err := s.store.GetAgentEnvironment(tc.EnvironmentID)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("load environment: %w", err)
+	}
+	// Only active cases execute. Generated drafts (and archived cases) are
+	// refused here — the single choke point for single runs, suites, AND
+	// interactive chat — which is the teeth behind "human review before a
+	// generated test can affect a gate".
+	if tc.Status != "" && tc.Status != models.AgentTestCaseActive {
+		return nil, nil, nil, fmt.Errorf("test case is %q, not active — approve it before running", tc.Status)
 	}
 	// A case runs from scripted turns, a simulation persona, or interactive
 	// (human-driven) chat.
