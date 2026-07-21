@@ -244,6 +244,11 @@ type AgentTestCase struct {
 	// Run-level Evals, the goal judge, and the State Probe still apply;
 	// per-turn expectations do not (there are no authored turns).
 	Simulation *ConversationSimulation `json:"simulation,omitempty"`
+	// Interactive marks a manual case: a human chats with the agent live in
+	// the UI, then assesses at the end. It has no scripted turns or persona;
+	// run-level Evals, the goal judge, and the State Probe grade the resulting
+	// conversation. Driven by the /chat interactive endpoints, not execute().
+	Interactive bool `json:"interactive,omitempty"`
 	// Evals are run-level: they see the full trace and the state delta.
 	Evals []AgentEvalConfig `json:"evals,omitempty"`
 	// InitialState seeds {{key}} placeholders in probe read URLs and is

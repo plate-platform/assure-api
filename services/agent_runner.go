@@ -51,6 +51,9 @@ type AgentQAService struct {
 	// activeRuns maps running run IDs to their cancel functions (stop path).
 	activeMu   sync.Mutex
 	activeRuns map[string]context.CancelFunc
+	// interactive holds live human-driven chat sessions by run ID.
+	interactiveMu sync.Mutex
+	interactive   map[string]*interactiveSession
 }
 
 // NewAgentQAService wires the runner. db must also implement
@@ -58,10 +61,12 @@ type AgentQAService struct {
 // is unavailable and Enabled() returns false.
 func NewAgentQAService(db drivers.Storage, ai *AIService) *AgentQAService {
 	s := &AgentQAService{
-		probe:      NewStateProbeService(),
-		vars:       db,
-		activeRuns: map[string]context.CancelFunc{},
+		probe:       NewStateProbeService(),
+		vars:        db,
+		activeRuns:  map[string]context.CancelFunc{},
+		interactive: map[string]*interactiveSession{},
 	}
+	s.startInteractiveReaper()
 	if qa, ok := db.(drivers.AgentQAStorage); ok {
 		s.store = qa
 	}
@@ -139,9 +144,10 @@ func (s *AgentQAService) loadGraph(testCaseID string) (*models.AgentTestCase, *m
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("load environment: %w", err)
 	}
-	// A case runs from scripted turns OR a simulation persona.
-	if len(tc.Turns) == 0 && (tc.Simulation == nil || strings.TrimSpace(tc.Simulation.Persona) == "") {
-		return nil, nil, nil, fmt.Errorf("test case has neither scripted turns nor a simulation persona")
+	// A case runs from scripted turns, a simulation persona, or interactive
+	// (human-driven) chat.
+	if len(tc.Turns) == 0 && !tc.Interactive && (tc.Simulation == nil || strings.TrimSpace(tc.Simulation.Persona) == "") {
+		return nil, nil, nil, fmt.Errorf("test case has no scripted turns, simulation persona, or interactive flag")
 	}
 	if tc.Simulation != nil && s.sim == nil {
 		return nil, nil, nil, fmt.Errorf("simulated conversations require an AI provider, which is not configured")

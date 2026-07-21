@@ -1146,6 +1146,35 @@ func (s *Server) setupRoutes() {
 		Tags:        []string{"Agent QA"},
 	}, s.ExecuteAgentTestCase)
 
+	// Interactive (manual) chat: a human drives the conversation, Assure
+	// grades it at the end.
+	huma.Register(s.api, huma.Operation{
+		OperationID: "start-agent-chat",
+		Method:      "POST",
+		Path:        "/api/v1/agent-qa/test-cases/{id}/chat/start",
+		Summary:     "Start Interactive Chat",
+		Description: "Open a live session for a manual test case: builds the adapter and captures ground-truth state. Returns the run ID to chat against.",
+		Tags:        []string{"Agent QA"},
+	}, s.StartAgentChat)
+
+	huma.Register(s.api, huma.Operation{
+		OperationID: "agent-chat-turn",
+		Method:      "POST",
+		Path:        "/api/v1/agent-qa/runs/{id}/chat/turn",
+		Summary:     "Send Interactive Chat Message",
+		Description: "Send one human message; returns the agent's reply (with tool calls / sources / screenshot).",
+		Tags:        []string{"Agent QA"},
+	}, s.AgentChatTurn)
+
+	huma.Register(s.api, huma.Operation{
+		OperationID: "assess-agent-chat",
+		Method:      "POST",
+		Path:        "/api/v1/agent-qa/runs/{id}/chat/assess",
+		Summary:     "Assess Interactive Chat",
+		Description: "End the conversation and grade it: run-level evals, goal judge, and State Probe over the whole transcript, then the gate.",
+		Tags:        []string{"Agent QA"},
+	}, s.AssessAgentChat)
+
 	huma.Register(s.api, huma.Operation{
 		OperationID: "stop-agent-run",
 		Method:      "POST",

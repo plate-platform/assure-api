@@ -39,6 +39,9 @@ type agentQAService interface {
 	StartTestCaseGroup(testCaseID string, samples int) (*models.AgentRunGroup, error)
 	ComputeGroupDrift(groupID string) (*models.DriftReport, error)
 	StopRun(runID string) bool
+	StartInteractive(testCaseID string) (*models.AgentRun, error)
+	InteractiveTurn(ctx context.Context, runID, message string) (*models.AgentTurnTrace, error)
+	AssessInteractive(ctx context.Context, runID string) (*models.AgentRun, error)
 }
 
 // mapAgentQAErr converts storage sentinel errors to HTTP errors.
@@ -202,13 +205,14 @@ func (s *Server) CreateAgentTestCase(ctx context.Context, input *CreateAgentTest
 	if tc.ProjectID == "" || tc.AgentID == "" || tc.EnvironmentID == "" || tc.Name == "" {
 		return nil, huma.Error422UnprocessableEntity("project_id, agent_id, environment_id and name are required")
 	}
-	// A test case is driven either by scripted turns or by a simulation persona.
+	// A test case is driven by scripted turns, a simulation persona, or
+	// interactive (human-driven) chat assessed at the end.
 	if tc.Simulation != nil {
 		if strings.TrimSpace(tc.Simulation.Persona) == "" {
 			return nil, huma.Error422UnprocessableEntity("simulation.persona is required for simulated conversations")
 		}
-	} else if len(tc.Turns) == 0 {
-		return nil, huma.Error422UnprocessableEntity("at least one turn (or a simulation persona) is required")
+	} else if !tc.Interactive && len(tc.Turns) == 0 {
+		return nil, huma.Error422UnprocessableEntity("provide scripted turns, a simulation persona, or set interactive")
 	}
 	if err := qa.svc.Store().CreateAgentTestCase(&tc); err != nil {
 		return nil, fmt.Errorf("create test case: %w", err)
@@ -581,4 +585,73 @@ func (s *Server) StopAgentRun(ctx context.Context, input *StopAgentRunInput) (*S
 		out.Body.Message = "run is not currently executing"
 	}
 	return out, nil
+}
+
+// ─── Interactive (manual) chat ───────────────────────────────────
+
+type StartAgentChatInput struct {
+	ID string `path:"id"` // test case id
+}
+
+type StartAgentChatOutput struct {
+	Status int
+	Body   struct {
+		RunID string `json:"run_id"`
+	}
+}
+
+func (s *Server) StartAgentChat(ctx context.Context, input *StartAgentChatInput) (*StartAgentChatOutput, error) {
+	qa, err := s.agentQA()
+	if err != nil {
+		return nil, err
+	}
+	run, err := qa.svc.StartInteractive(input.ID)
+	if err != nil {
+		return nil, mapAgentQAErr(err)
+	}
+	out := &StartAgentChatOutput{Status: 201}
+	out.Body.RunID = run.ID
+	return out, nil
+}
+
+type AgentChatTurnInput struct {
+	ID   string `path:"id"` // run id
+	Body struct {
+		Message string `json:"message" required:"true"`
+	}
+}
+
+type AgentChatTurnOutput struct {
+	Body models.AgentTurnTrace
+}
+
+func (s *Server) AgentChatTurn(ctx context.Context, input *AgentChatTurnInput) (*AgentChatTurnOutput, error) {
+	qa, err := s.agentQA()
+	if err != nil {
+		return nil, err
+	}
+	if input.Body.Message == "" {
+		return nil, huma.Error422UnprocessableEntity("message is required")
+	}
+	turn, err := qa.svc.InteractiveTurn(ctx, input.ID, input.Body.Message)
+	if err != nil {
+		return nil, mapAgentQAErr(err)
+	}
+	return &AgentChatTurnOutput{Body: *turn}, nil
+}
+
+type AssessAgentChatInput struct {
+	ID string `path:"id"` // run id
+}
+
+func (s *Server) AssessAgentChat(ctx context.Context, input *AssessAgentChatInput) (*AgentRunOutput, error) {
+	qa, err := s.agentQA()
+	if err != nil {
+		return nil, err
+	}
+	run, err := qa.svc.AssessInteractive(ctx, input.ID)
+	if err != nil {
+		return nil, mapAgentQAErr(err)
+	}
+	return &AgentRunOutput{Body: *run}, nil
 }
