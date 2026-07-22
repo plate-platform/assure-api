@@ -222,14 +222,15 @@ func (s *PostgresStorage) CreateAgentTestCase(tc *models.AgentTestCase) error {
 		INSERT INTO agent_test_cases (project_id, agent_id, environment_id, name,
 			description, risk_tier, turns, evals, initial_state, suite_version,
 			status, gate_config, simulation, interactive, category, scenario_tags,
-			generation_source, generated_at)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
+			generation_source, generated_at, max_turns)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
 		RETURNING id`,
 		tc.ProjectID, tc.AgentID, tc.EnvironmentID, tc.Name,
 		tc.Description, tc.RiskTier, jsonbArray(tc.Turns), jsonbArray(tc.Evals),
 		jsonbObject(tc.InitialState), tc.SuiteVersion, tc.Status,
 		jsonbNullable(tc.GateConfig), jsonbNullable(tc.Simulation), tc.Interactive,
 		tc.Category, jsonbArray(tc.ScenarioTags), genSourceOrDefault(tc.GenerationSource), tc.GeneratedAt,
+		tc.MaxTurns,
 	).Scan(&tc.ID)
 }
 
@@ -263,7 +264,7 @@ const agentTestCaseSelect = `
 	SELECT id, project_id, agent_id, environment_id, name, description, risk_tier,
 	       turns, evals, initial_state, suite_version, status, gate_config,
 	       simulation, interactive, category, scenario_tags, generation_source,
-	       generated_at, created_at, updated_at
+	       generated_at, max_turns, created_at, updated_at
 	FROM agent_test_cases`
 
 func scanAgentTestCase(scan func(...any) error) (*models.AgentTestCase, error) {
@@ -273,7 +274,7 @@ func scanAgentTestCase(scan func(...any) error) (*models.AgentTestCase, error) {
 		&tc.Description, &tc.RiskTier, &turnsRaw, &evalsRaw, &stateRaw,
 		&tc.SuiteVersion, &tc.Status, &gateRaw, &simRaw, &tc.Interactive,
 		&tc.Category, &tagsRaw, &tc.GenerationSource, &tc.GeneratedAt,
-		&tc.CreatedAt, &tc.UpdatedAt); err != nil {
+		&tc.MaxTurns, &tc.CreatedAt, &tc.UpdatedAt); err != nil {
 		return nil, err
 	}
 	if err := scanJSON(tagsRaw, &tc.ScenarioTags); err != nil {
@@ -630,11 +631,11 @@ func (s *PostgresStorage) UpdateAgentTestCase(id string, tc *models.AgentTestCas
 		UPDATE agent_test_cases SET
 			name = $1, description = $2, risk_tier = $3, turns = $4, evals = $5,
 			initial_state = $6, gate_config = $7, simulation = $8, interactive = $9,
-			category = $10, scenario_tags = $11, updated_at = $12
-		WHERE id = $13`,
+			category = $10, scenario_tags = $11, max_turns = $12, updated_at = $13
+		WHERE id = $14`,
 		tc.Name, tc.Description, tc.RiskTier, jsonbArray(tc.Turns), jsonbArray(tc.Evals),
 		jsonbObject(tc.InitialState), jsonbNullable(tc.GateConfig), jsonbNullable(tc.Simulation),
-		tc.Interactive, tc.Category, jsonbArray(tc.ScenarioTags), time.Now().UTC(), id)
+		tc.Interactive, tc.Category, jsonbArray(tc.ScenarioTags), tc.MaxTurns, time.Now().UTC(), id)
 	if err != nil {
 		return err
 	}

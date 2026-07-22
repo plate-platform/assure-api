@@ -17,6 +17,7 @@ import (
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/plate-platform/assure-api/drivers"
 	"github.com/plate-platform/assure-api/models"
+	"github.com/plate-platform/assure-api/services"
 )
 
 // agentQA returns the runner or a 503 error when the feature is unavailable.
@@ -638,6 +639,9 @@ func (s *Server) AgentChatTurn(ctx context.Context, input *AgentChatTurnInput) (
 	}
 	turn, err := qa.svc.InteractiveTurn(ctx, input.ID, input.Body.Message)
 	if err != nil {
+		if errors.Is(err, services.ErrChatBudgetReached) {
+			return nil, huma.Error422UnprocessableEntity(err.Error())
+		}
 		return nil, mapAgentQAErr(err)
 	}
 	return &AgentChatTurnOutput{Body: *turn}, nil

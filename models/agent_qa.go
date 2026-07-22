@@ -253,6 +253,13 @@ type AgentTestCase struct {
 	// run-level Evals, the goal judge, and the State Probe grade the resulting
 	// conversation. Driven by the /chat interactive endpoints, not execute().
 	Interactive bool `json:"interactive,omitempty"`
+	// MaxTurns is the user-message budget for a manual/interactive case:
+	// 1 = single-turn (one message, then assess), N>1 = multi-turn (up to N
+	// messages). Enforced by the interactive turn handler and mirrored by the
+	// UI composer. Zero means "unlimited" (legacy cases created before the
+	// budget existed). Distinct from ConversationSimulation.MaxTurns, which
+	// bounds an AI-driven simulated conversation.
+	MaxTurns int `json:"max_turns,omitempty"`
 	// Evals are run-level: they see the full trace and the state delta.
 	Evals []AgentEvalConfig `json:"evals,omitempty"`
 	// InitialState seeds {{key}} placeholders in probe read URLs and is

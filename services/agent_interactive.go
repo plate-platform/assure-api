@@ -11,12 +11,18 @@ package services
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
 
 	"github.com/plate-platform/assure-api/models"
 )
+
+// ErrChatBudgetReached is returned by InteractiveTurn when a manual case's
+// message budget is exhausted. Handlers map it to 422 (a client rule, not a
+// server fault) rather than letting it surface as a generic 500.
+var ErrChatBudgetReached = errors.New("message budget reached")
 
 const (
 	interactiveIdleTimeout = 15 * time.Minute
@@ -152,6 +158,15 @@ func (s *AgentQAService) InteractiveTurn(ctx context.Context, runID, message str
 	if sess.assessed {
 		return nil, fmt.Errorf("this conversation has already been assessed")
 	}
+	// Enforce the manual message budget (1 = single-turn, N = multi-turn).
+	// Zero means unlimited (legacy cases). The UI mirrors this by disabling the
+	// composer, but guard here too so the cap can't be bypassed via the API.
+	if limit := manualTurnLimit(sess.tc); limit > 0 && len(sess.run.Trace.Turns) >= limit {
+		if limit == 1 {
+			return nil, fmt.Errorf("%w: this is a single-message test — click End & assess to grade it", ErrChatBudgetReached)
+		}
+		return nil, fmt.Errorf("%w: this test allows up to %d messages — you've used all of them; click End & assess to grade the conversation", ErrChatBudgetReached, limit)
+	}
 
 	sess.history = append(sess.history, AgentMessage{Role: "user", Content: message})
 	tt, err := sess.adapter.RunTurn(ctx, sess.history)
@@ -238,4 +253,14 @@ func (s *AgentQAService) getInteractive(runID string) *interactiveSession {
 	s.interactiveMu.Lock()
 	defer s.interactiveMu.Unlock()
 	return s.interactive[runID]
+}
+
+// manualTurnLimit is the user-message budget for a manual/interactive case:
+// 1 = single-turn, N = multi-turn. Zero (legacy cases predating the budget)
+// means unlimited — the caller treats <=0 as "no cap".
+func manualTurnLimit(tc *models.AgentTestCase) int {
+	if tc == nil || !tc.Interactive {
+		return 0
+	}
+	return tc.MaxTurns
 }
