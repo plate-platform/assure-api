@@ -36,12 +36,20 @@ type AgentQAStorage interface {
 	GetAgentTestCase(id string) (*models.AgentTestCase, error)
 	UpdateAgentTestCase(id string, tc *models.AgentTestCase) error
 	SetAgentTestCaseStatus(id, status string) error
+	// DeleteAgentTestCase removes a case and its runs/groups (which would
+	// otherwise be orphaned as "Deleted test" rows via ON DELETE SET NULL).
+	DeleteAgentTestCase(id string) error
 
 	// --- Runs ---
 	CreateAgentRun(r *models.AgentRun) error
 	UpdateAgentRun(id string, r *models.AgentRun) error
 	GetAgentRun(id string) (*models.AgentRun, error)
 	ListAgentRuns(projectID, testCaseID string, page, limit int) ([]models.AgentRun, error)
+	// DeleteAgentRun removes a single run (its reviews cascade).
+	DeleteAgentRun(id string) error
+	// DeleteAgentRunsByProject clears a project's run history — runs (reviews
+	// cascade) and their distribution groups — and returns how many runs went.
+	DeleteAgentRunsByProject(projectID string) (int64, error)
 
 	// --- Run groups (N-sample distributions) ---
 	CreateAgentRunGroup(g *models.AgentRunGroup) error
@@ -659,4 +667,50 @@ func (s *PostgresStorage) SetAgentTestCaseStatus(id, status string) error {
 		return ErrAgentQANotFound
 	}
 	return nil
+}
+
+// DeleteAgentTestCase removes a case together with its runs and groups. The
+// FKs are ON DELETE SET NULL, so without this the history would linger as
+// orphaned "Deleted test" rows; we clear it explicitly instead.
+func (s *PostgresStorage) DeleteAgentTestCase(id string) error {
+	if _, err := s.db.Exec(`DELETE FROM agent_runs WHERE test_case_id = $1`, id); err != nil {
+		return err
+	}
+	if _, err := s.db.Exec(`DELETE FROM agent_run_groups WHERE test_case_id = $1`, id); err != nil {
+		return err
+	}
+	res, err := s.db.Exec(`DELETE FROM agent_test_cases WHERE id = $1`, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrAgentQANotFound
+	}
+	return nil
+}
+
+// DeleteAgentRun removes a single run; its reviews cascade (000006).
+func (s *PostgresStorage) DeleteAgentRun(id string) error {
+	res, err := s.db.Exec(`DELETE FROM agent_runs WHERE id = $1`, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrAgentQANotFound
+	}
+	return nil
+}
+
+// DeleteAgentRunsByProject clears a project's run history — every run (reviews
+// cascade) and every distribution group — and returns the run count removed.
+func (s *PostgresStorage) DeleteAgentRunsByProject(projectID string) (int64, error) {
+	res, err := s.db.Exec(`DELETE FROM agent_runs WHERE project_id = $1`, projectID)
+	if err != nil {
+		return 0, err
+	}
+	if _, err := s.db.Exec(`DELETE FROM agent_run_groups WHERE project_id = $1`, projectID); err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
 }

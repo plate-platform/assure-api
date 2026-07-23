@@ -1191,6 +1191,15 @@ func (s *Server) setupRoutes() {
 	}, s.ArchiveAgentTestCase)
 
 	huma.Register(s.api, huma.Operation{
+		OperationID: "delete-agent-test-case",
+		Method:      "DELETE",
+		Path:        "/api/v1/agent-qa/test-cases/{id}",
+		Summary:     "Delete Agent Test Case",
+		Description: "Delete a test case and its run/group history.",
+		Tags:        []string{"Agent QA"},
+	}, s.DeleteAgentTestCase)
+
+	huma.Register(s.api, huma.Operation{
 		OperationID: "execute-agent-test-case",
 		Method:      "POST",
 		Path:        "/api/v1/agent-qa/test-cases/{id}/execute",
@@ -1253,6 +1262,24 @@ func (s *Server) setupRoutes() {
 		Summary:     "List Agent Runs",
 		Tags:        []string{"Agent QA"},
 	}, s.ListAgentRuns)
+
+	huma.Register(s.api, huma.Operation{
+		OperationID: "clear-agent-runs",
+		Method:      "DELETE",
+		Path:        "/api/v1/agent-qa/runs",
+		Summary:     "Clear Agent Run History",
+		Description: "Delete all runs and distribution groups for a project (?project_id=). Test cases are untouched.",
+		Tags:        []string{"Agent QA"},
+	}, s.ClearAgentRuns)
+
+	huma.Register(s.api, huma.Operation{
+		OperationID: "delete-agent-run",
+		Method:      "DELETE",
+		Path:        "/api/v1/agent-qa/runs/{id}",
+		Summary:     "Delete Agent Run",
+		Description: "Delete a single run from history (its reviews cascade).",
+		Tags:        []string{"Agent QA"},
+	}, s.DeleteAgentRun)
 
 	huma.Register(s.api, huma.Operation{
 		OperationID: "execute-agent-suite",

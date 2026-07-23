@@ -800,3 +800,72 @@ func (s *Server) ArchiveAgentTestCase(ctx context.Context, input *TestCaseLifecy
 	updated, _ := qa.svc.Store().GetAgentTestCase(input.ID)
 	return &AgentTestCaseOutput{Body: *updated}, nil
 }
+
+// ─── Deletion ────────────────────────────────────────────────────
+
+type DeleteAgentQAInput struct {
+	ID string `path:"id" doc:"Resource ID"`
+}
+
+type DeleteAgentQAOutput struct {
+	Body struct {
+		Success bool `json:"success"`
+	}
+}
+
+// DeleteAgentTestCase removes a test case and its run/group history.
+func (s *Server) DeleteAgentTestCase(ctx context.Context, input *DeleteAgentQAInput) (*DeleteAgentQAOutput, error) {
+	qa, err := s.agentQA()
+	if err != nil {
+		return nil, err
+	}
+	if err := qa.svc.Store().DeleteAgentTestCase(input.ID); err != nil {
+		return nil, mapAgentQAErr(err)
+	}
+	out := &DeleteAgentQAOutput{}
+	out.Body.Success = true
+	return out, nil
+}
+
+// DeleteAgentRun removes a single run from history.
+func (s *Server) DeleteAgentRun(ctx context.Context, input *DeleteAgentQAInput) (*DeleteAgentQAOutput, error) {
+	qa, err := s.agentQA()
+	if err != nil {
+		return nil, err
+	}
+	if err := qa.svc.Store().DeleteAgentRun(input.ID); err != nil {
+		return nil, mapAgentQAErr(err)
+	}
+	out := &DeleteAgentQAOutput{}
+	out.Body.Success = true
+	return out, nil
+}
+
+type ClearAgentRunsInput struct {
+	ProjectID string `query:"project_id" doc:"Project whose run history to clear"`
+}
+
+type ClearAgentRunsOutput struct {
+	Body struct {
+		Deleted int64 `json:"deleted"`
+	}
+}
+
+// ClearAgentRuns wipes a project's run history (runs + distribution groups).
+// Test cases are untouched.
+func (s *Server) ClearAgentRuns(ctx context.Context, input *ClearAgentRunsInput) (*ClearAgentRunsOutput, error) {
+	qa, err := s.agentQA()
+	if err != nil {
+		return nil, err
+	}
+	if input.ProjectID == "" {
+		return nil, huma.Error422UnprocessableEntity("project_id is required")
+	}
+	n, err := qa.svc.Store().DeleteAgentRunsByProject(input.ProjectID)
+	if err != nil {
+		return nil, mapAgentQAErr(err)
+	}
+	out := &ClearAgentRunsOutput{}
+	out.Body.Deleted = n
+	return out, nil
+}

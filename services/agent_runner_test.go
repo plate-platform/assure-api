@@ -117,6 +117,17 @@ func (f *fakeQAStore) SetAgentTestCaseStatus(id, status string) error {
 	tc.Status = status
 	return nil
 }
+func (f *fakeQAStore) DeleteAgentTestCase(id string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.cases[id]; !ok {
+		return drivers.ErrAgentQANotFound
+	}
+	delete(f.cases, id)
+	return nil
+}
+func (f *fakeQAStore) DeleteAgentRun(string) error                 { return nil }
+func (f *fakeQAStore) DeleteAgentRunsByProject(string) (int64, error) { return 0, nil }
 func (f *fakeQAStore) GetAgentTestCase(id string) (*models.AgentTestCase, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
