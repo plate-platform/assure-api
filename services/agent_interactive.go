@@ -122,6 +122,14 @@ func (s *AgentQAService) StartInteractive(testCaseID string) (*models.AgentRun, 
 		probeAuth = resolveAuthValue(env.StateProbe.AuthValueSource, env.StateProbe.AuthValueKey, varsMap)
 	}
 
+	// Reset ground-truth state before the baseline capture below, so a prior
+	// run's mutations can't corrupt this manual session's before/after diff.
+	// No-op when env.Reset is unset; a configured reset that fails aborts the
+	// start (we must never evaluate against stale state).
+	if err := s.resetEnvironment(context.Background(), env); err != nil {
+		return nil, fmt.Errorf("environment reset before chat: %w", err)
+	}
+
 	now := time.Now().UTC()
 	run := &models.AgentRun{
 		ProjectID: tc.ProjectID, AgentID: tc.AgentID, TestCaseID: tc.ID,

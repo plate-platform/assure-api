@@ -285,6 +285,17 @@ func (s *AgentQAService) execute(ctx context.Context, run *models.AgentRun, tc *
 		probeAuth = resolveAuthValue(env.StateProbe.AuthValueSource, env.StateProbe.AuthValueKey, varsMap)
 	}
 
+	// 0. Reset ground-truth state before capturing the baseline, so a prior
+	// run's mutations can't corrupt this run's before/after diff. Matches the
+	// group runner's per-sample reset. No-op when env.Reset is unset; a
+	// configured reset that fails is fatal — we must never evaluate a run
+	// against stale state.
+	if err := s.resetEnvironment(ctx, env); err != nil {
+		run.Status = models.AgentRunError
+		run.ErrorMessage = fmt.Sprintf("environment reset before run: %v", err)
+		return
+	}
+
 	// 1. Ground-truth state before the agent acts.
 	before := s.probe.Capture(ctx, env.StateProbe, tc.InitialState, probeAuthHeader, probeAuth)
 
