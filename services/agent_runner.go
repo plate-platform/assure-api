@@ -318,11 +318,17 @@ func (s *AgentQAService) execute(ctx context.Context, run *models.AgentRun, tc *
 	var history []AgentMessage
 	var evalResults []models.AgentEvalResult
 
+	// Point the run at the growing trace and persist it after each turn so the
+	// UI can stream a simulated/scripted conversation live (mirrors the manual
+	// interactive path). Errors are ignored — this is best-effort progress.
+	run.Trace = trace
+	persistProgress := func() { _ = s.store.UpdateAgentRun(run.ID, run) }
+
 	if tc.Simulation != nil && s.sim != nil {
 		// Simulated: an AI plays the user and drives the conversation. No
 		// per-turn expectations (nothing authored); run-level evals + the
 		// goal judge + the State Probe still apply below.
-		s.runSimulatedConversation(ctx, tc, adapter, trace, &history)
+		s.runSimulatedConversation(ctx, tc, adapter, trace, &history, persistProgress)
 	} else {
 		gated := false // a turn failed; the rest are skipped
 		for i, turn := range tc.Turns {
@@ -346,6 +352,7 @@ func (s *AgentQAService) execute(ctx context.Context, run *models.AgentRun, tc *
 			}
 			trace.Turns = append(trace.Turns, tt)
 			history = append(history, AgentMessage{Role: "assistant", Content: tt.Output})
+			persistProgress()
 
 			if tt.Error != "" {
 				gated = true

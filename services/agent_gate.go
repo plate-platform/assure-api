@@ -68,7 +68,7 @@ func DecideGate(cfg models.GateConfig, evals []models.AgentEvalResult, evidence 
 		vetoSet[s] = true
 	}
 
-	var gatingTotal, gatingPassed int
+	var gatingTotal, gatingPassed, demotedFailures int
 	for _, e := range evals {
 		if e.Status != models.EvalCompleted {
 			continue
@@ -86,6 +86,15 @@ func DecideGate(cfg models.GateConfig, evals []models.AgentEvalResult, evidence 
 			if e.Pass {
 				gatingPassed++
 			}
+		}
+		// A judge that was meant to gate but got demoted to advisory (e.g.
+		// uncalibrated) must not BLOCK a release — but if it FAILED, a clean
+		// "pass" would bury a real signal (the goal wasn't met). Surface it:
+		// route to needs_review so a human adjudicates.
+		if e.Judge != nil && e.Judge.Demoted && !e.Pass {
+			demotedFailures++
+			decision.Reasons = append(decision.Reasons,
+				fmt.Sprintf("advisory judge %q flagged a failure (uncalibrated — cannot gate) — %s", e.EvalID, e.Reason))
 		}
 	}
 
@@ -118,7 +127,13 @@ func DecideGate(cfg models.GateConfig, evals []models.AgentEvalResult, evidence 
 		decision.Decision = models.GateNeedsReview
 		decision.Reasons = append(decision.Reasons, "no completed gating evals — nothing to gate on")
 	case decision.PassRate >= minRate:
-		decision.Decision = models.GatePass
+		// Deterministic checks passed, but if an uncalibrated judge flagged a
+		// failure we don't call it a clean pass — a human should look.
+		if demotedFailures > 0 {
+			decision.Decision = models.GateNeedsReview
+		} else {
+			decision.Decision = models.GatePass
+		}
 	default:
 		decision.Decision = models.GateBlocked
 		decision.Reasons = append(decision.Reasons,

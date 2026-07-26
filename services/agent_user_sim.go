@@ -115,7 +115,14 @@ func effectiveMaxTurns(sim *models.ConversationSimulation) int {
 // writes each user message, the adapter runs the turn. Fills trace.Turns and
 // history in place. Stops at MaxTurns, when the simulator signals done, or on
 // the first turn error (a broken conversation isn't worth continuing).
-func (s *AgentQAService) runSimulatedConversation(ctx context.Context, tc *models.AgentTestCase, adapter AgentAdapter, trace *models.AgentTrace, history *[]AgentMessage) {
+// onTurn, when non-nil, is invoked after each turn is appended to the trace so
+// the caller can persist progress for a live view. Best-effort.
+func (s *AgentQAService) runSimulatedConversation(ctx context.Context, tc *models.AgentTestCase, adapter AgentAdapter, trace *models.AgentTrace, history *[]AgentMessage, onTurn func()) {
+	progress := func() {
+		if onTurn != nil {
+			onTurn()
+		}
+	}
 	max := effectiveMaxTurns(tc.Simulation)
 	for i := 0; i < max; i++ {
 		if ctx.Err() != nil {
@@ -131,6 +138,7 @@ func (s *AgentQAService) runSimulatedConversation(ctx context.Context, tc *model
 					Index: i, Status: models.TurnFailed, OutputStatus: models.OutputNone,
 					Error: fmt.Sprintf("user simulator failed: %v", err),
 				})
+				progress()
 				return
 			}
 			if done {
@@ -149,6 +157,7 @@ func (s *AgentQAService) runSimulatedConversation(ctx context.Context, tc *model
 		}
 		trace.Turns = append(trace.Turns, tt)
 		*history = append(*history, AgentMessage{Role: "assistant", Content: tt.Output})
+		progress()
 
 		if tt.Error != "" {
 			return // stop on a broken turn

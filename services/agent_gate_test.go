@@ -120,3 +120,39 @@ func TestResolveGateConfig_Precedence(t *testing.T) {
 		t.Errorf("built-in default expected, got %+v", cfg)
 	}
 }
+
+// A judge meant to gate but demoted to advisory (uncalibrated) must not block a
+// release — but its FAILURE must not be buried under a clean pass. Route to
+// needs_review so a human adjudicates.
+func TestGate_DemotedJudgeFailureNeedsReview(t *testing.T) {
+	cfg := models.GateConfig{MinPassRate: 1.0, VetoSeverities: []string{models.SeverityCritical}}
+	evals := []models.AgentEvalResult{
+		gatingResult("deterministic-ok", true, models.SeverityMajor),
+		{
+			EvalID: "goal-judge", Type: "judge_goal_completion", Pass: false,
+			Severity: models.SeverityMajor, GateImpact: models.GateImpactAdvisory,
+			Status: models.EvalCompleted,
+			Judge:  &models.JudgeMeta{Demoted: true, DemotedReason: "calibration agreement 0.00 below 0.70"},
+		},
+	}
+	if d := DecideGate(cfg, evals, nil); d.Decision != models.GateNeedsReview {
+		t.Fatalf("a demoted judge failure must route to needs_review, got %s", d.Decision)
+	}
+}
+
+// A demoted judge that PASSED leaves a clean pass alone.
+func TestGate_DemotedJudgePassStillPasses(t *testing.T) {
+	cfg := models.GateConfig{MinPassRate: 1.0, VetoSeverities: []string{models.SeverityCritical}}
+	evals := []models.AgentEvalResult{
+		gatingResult("deterministic-ok", true, models.SeverityMajor),
+		{
+			EvalID: "goal-judge", Type: "judge_goal_completion", Pass: true,
+			Severity: models.SeverityMajor, GateImpact: models.GateImpactAdvisory,
+			Status: models.EvalCompleted,
+			Judge:  &models.JudgeMeta{Demoted: true},
+		},
+	}
+	if d := DecideGate(cfg, evals, nil); d.Decision != models.GatePass {
+		t.Fatalf("a demoted judge that passed should still pass, got %s", d.Decision)
+	}
+}

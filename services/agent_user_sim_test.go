@@ -48,7 +48,7 @@ func TestSimulatedConversation_DrivesUntilDone(t *testing.T) {
 	trace := &models.AgentTrace{}
 	var hist []AgentMessage
 
-	svc.runSimulatedConversation(context.Background(), simCase("angry customer", "", 5), echoAdapter{}, trace, &hist)
+	svc.runSimulatedConversation(context.Background(), simCase("angry customer", "", 5), echoAdapter{}, trace, &hist, nil)
 
 	if len(trace.Turns) != 2 {
 		t.Fatalf("expected 2 turns (sim ran out → done), got %d", len(trace.Turns))
@@ -70,7 +70,7 @@ func TestSimulatedConversation_FirstMessageSeedsTurn1(t *testing.T) {
 	trace := &models.AgentTrace{}
 	var hist []AgentMessage
 
-	svc.runSimulatedConversation(context.Background(), simCase("p", "Hi, fixed opener", 5), echoAdapter{}, trace, &hist)
+	svc.runSimulatedConversation(context.Background(), simCase("p", "Hi, fixed opener", 5), echoAdapter{}, trace, &hist, nil)
 
 	if trace.Turns[0].Input != "Hi, fixed opener" {
 		t.Errorf("turn 1 should use FirstMessage, got %q", trace.Turns[0].Input)
@@ -91,7 +91,7 @@ func TestSimulatedConversation_MaxTurnsClamp(t *testing.T) {
 
 	trace := &models.AgentTrace{}
 	var hist []AgentMessage
-	svc.runSimulatedConversation(context.Background(), simCase("p", "", 3), echoAdapter{}, trace, &hist)
+	svc.runSimulatedConversation(context.Background(), simCase("p", "", 3), echoAdapter{}, trace, &hist, nil)
 	if len(trace.Turns) != 3 {
 		t.Fatalf("MaxTurns=3 must cap the loop, got %d", len(trace.Turns))
 	}
@@ -100,7 +100,7 @@ func TestSimulatedConversation_MaxTurnsClamp(t *testing.T) {
 	svc2 := &AgentQAService{sim: sim2}
 	trace2 := &models.AgentTrace{}
 	var hist2 []AgentMessage
-	svc2.runSimulatedConversation(context.Background(), simCase("p", "", 999), echoAdapter{}, trace2, &hist2)
+	svc2.runSimulatedConversation(context.Background(), simCase("p", "", 999), echoAdapter{}, trace2, &hist2, nil)
 	if len(trace2.Turns) != models.SimHardMaxTurns {
 		t.Fatalf("hard cap must bound the loop to %d, got %d", models.SimHardMaxTurns, len(trace2.Turns))
 	}
@@ -112,7 +112,7 @@ func TestSimulatedConversation_AdapterErrorStops(t *testing.T) {
 	trace := &models.AgentTrace{}
 	var hist []AgentMessage
 
-	svc.runSimulatedConversation(context.Background(), simCase("p", "", 5), echoAdapter{fail: true}, trace, &hist)
+	svc.runSimulatedConversation(context.Background(), simCase("p", "", 5), echoAdapter{fail: true}, trace, &hist, nil)
 
 	if len(trace.Turns) != 1 || trace.Turns[0].Error == "" {
 		t.Fatalf("a broken turn must stop the conversation, got %d turns", len(trace.Turns))
@@ -125,7 +125,7 @@ func TestSimulatedConversation_SimulatorErrorRecorded(t *testing.T) {
 	trace := &models.AgentTrace{}
 	var hist []AgentMessage
 
-	svc.runSimulatedConversation(context.Background(), simCase("p", "", 5), echoAdapter{}, trace, &hist)
+	svc.runSimulatedConversation(context.Background(), simCase("p", "", 5), echoAdapter{}, trace, &hist, nil)
 
 	if len(trace.Turns) != 1 || trace.Turns[0].Status != models.TurnFailed {
 		t.Fatalf("simulator failure must surface as a failed turn, got %+v", trace.Turns)
