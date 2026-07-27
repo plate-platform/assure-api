@@ -46,6 +46,8 @@ type agentQAService interface {
 	StartGeneration(req models.GenerationRequest) (*models.GenerationJob, error)
 	GetGenerationJob(id string) (*models.GenerationJob, error)
 	CancelGeneration(id string) bool
+	Assist(ctx context.Context, contextJSON string, history []services.AgentMessage) (string, error)
+	AssistantAvailable() bool
 }
 
 // mapAgentQAErr converts storage sentinel errors to HTTP errors.

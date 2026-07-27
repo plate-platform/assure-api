@@ -58,6 +58,9 @@ type AgentQAService struct {
 	gen    testGenerator
 	genMu  sync.Mutex
 	genJobs map[string]*genJobEntry
+	// ai is the concrete AI service (for the QA assistant, which needs a
+	// free-form completion path rather than the structured gen/judge methods).
+	ai *AIService
 }
 
 // NewAgentQAService wires the runner. db must also implement
@@ -78,6 +81,7 @@ func NewAgentQAService(db drivers.Storage, ai *AIService) *AgentQAService {
 		s.judge = ai
 		s.sim = ai
 		s.gen = ai
+		s.ai = ai
 	}
 	s.adapterFactory = func(actx AdapterContext) AgentAdapter {
 		env := actx.Environment

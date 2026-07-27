@@ -1200,6 +1200,33 @@ func (s *Server) setupRoutes() {
 	}, s.DeleteAgentTestCase)
 
 	huma.Register(s.api, huma.Operation{
+		OperationID: "agent-qa-assistant-capability",
+		Method:      "GET",
+		Path:        "/api/v1/agent-qa/assistant/capability",
+		Summary:     "Ask Assure — capability",
+		Description: "Whether the QA assistant is available (Anthropic model configured).",
+		Tags:        []string{"Agent QA"},
+	}, s.AssistantCapability)
+
+	huma.Register(s.api, huma.Operation{
+		OperationID: "agent-qa-assistant",
+		Method:      "POST",
+		Path:        "/api/v1/agent-qa/assistant",
+		Summary:     "Ask Assure — chat",
+		Description: "Explains checks, suggests personas/checks for the focused agent, and returns server-validated test proposals.",
+		Tags:        []string{"Agent QA"},
+	}, s.AssistAgentQA)
+
+	huma.Register(s.api, huma.Operation{
+		OperationID: "create-draft-test-case",
+		Method:      "POST",
+		Path:        "/api/v1/agent-qa/tests/draft",
+		Summary:     "Create Draft Test Case",
+		Description: "Forced-draft create from a user-confirmed assistant proposal — server-assigned status=draft + provenance, fully re-validated.",
+		Tags:        []string{"Agent QA"},
+	}, s.CreateDraftTestCase)
+
+	huma.Register(s.api, huma.Operation{
 		OperationID: "execute-agent-test-case",
 		Method:      "POST",
 		Path:        "/api/v1/agent-qa/test-cases/{id}/execute",
