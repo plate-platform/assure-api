@@ -33,6 +33,7 @@ type PolicyStorage interface {
 	ListPolicyRules(projectID string) ([]models.PolicyRule, error)
 	GetPolicyRule(id string) (*models.PolicyRule, error)
 	SetPolicyRuleStatus(id, status, approvedBy string) error
+	UpdatePolicyRule(id string, r *models.PolicyRule) error
 }
 
 var _ PolicyStorage = (*PostgresStorage)(nil)
@@ -250,6 +251,27 @@ func (s *PostgresStorage) GetPolicyRule(id string) (*models.PolicyRule, error) {
 		return nil, ErrPolicyNotFound
 	}
 	return r, err
+}
+
+// UpdatePolicyRule edits a rule's content (name, severity, config/checks,
+// citations). Editing what a rule enforces invalidates its approval, so the
+// rule is forced back to draft and its approval stamp is cleared — an operator
+// must re-review and re-activate. Status is never taken from the caller.
+func (s *PostgresStorage) UpdatePolicyRule(id string, r *models.PolicyRule) error {
+	res, err := s.db.Exec(`
+		UPDATE policy_rules SET
+			rule_key = $2, name = $3, severity = $4, config = $5, source_citations = $6,
+			status = $7, approved_by = '', approved_at = NULL
+		WHERE id = $1`,
+		id, r.RuleKey, r.Name, r.Severity, jsonbObject(r.Config), jsonbArray(r.SourceCitations),
+		models.PolicyRuleDraft)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrPolicyNotFound
+	}
+	return nil
 }
 
 // SetPolicyRuleStatus advances the lifecycle; approved/active stamp approved_by/at.

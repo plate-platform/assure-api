@@ -24,6 +24,7 @@ type AgentQAStorage interface {
 	CreateQAAgent(a *models.QAAgent) error
 	ListQAAgents(projectID string) ([]models.QAAgent, error)
 	GetQAAgent(id string) (*models.QAAgent, error)
+	UpdateQAAgent(id string, a *models.QAAgent) error
 
 	// --- Environments ---
 	CreateAgentEnvironment(e *models.AgentEnvironment) error
@@ -92,6 +93,26 @@ func (s *PostgresStorage) CreateQAAgent(a *models.QAAgent) error {
 		a.ModelFamily, jsonbArray(a.Tools), a.BusinessOwner, a.TechnicalOwner, a.Status,
 		jsonbNullable(a.GateConfig),
 	).Scan(&a.ID)
+}
+
+// UpdateQAAgent edits an agent's descriptive fields — notably Tools, the
+// declared tool inventory that keeps generated/compiled checks referencing real
+// tool names instead of guesses. Project and type are immutable here.
+func (s *PostgresStorage) UpdateQAAgent(id string, a *models.QAAgent) error {
+	res, err := s.db.Exec(`
+		UPDATE qa_agents SET
+			name = $2, description = $3, risk_tier = $4, model_family = $5, tools = $6,
+			business_owner = $7, technical_owner = $8, gate_config = $9, updated_at = $10
+		WHERE id = $1`,
+		id, a.Name, a.Description, a.RiskTier, a.ModelFamily, jsonbArray(a.Tools),
+		a.BusinessOwner, a.TechnicalOwner, jsonbNullable(a.GateConfig), time.Now().UTC())
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrAgentQANotFound
+	}
+	return nil
 }
 
 func (s *PostgresStorage) ListQAAgents(projectID string) ([]models.QAAgent, error) {

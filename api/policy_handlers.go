@@ -281,6 +281,33 @@ func (s *Server) ListPolicyRules(ctx context.Context, input *ListPolicyRulesInpu
 	return &ListPolicyRulesOutput{Body: rules}, nil
 }
 
+type UpdatePolicyRuleInput struct {
+	ID   string `path:"id" doc:"Policy rule id"`
+	Body models.PolicyRule
+}
+
+// UpdatePolicyRule lets a reviewer correct a compiled rule (e.g. a check that
+// names a tool the agent doesn't have). Editing what a rule enforces
+// invalidates its approval — the rule returns to draft for re-review.
+func (s *Server) UpdatePolicyRule(ctx context.Context, input *UpdatePolicyRuleInput) (*PolicyRuleOutput, error) {
+	ps, err := s.policyStore()
+	if err != nil {
+		return nil, err
+	}
+	if _, err := ps.GetPolicyRule(input.ID); err != nil {
+		return nil, mapPolicyErr(err)
+	}
+	r := input.Body
+	if err := ps.UpdatePolicyRule(input.ID, &r); err != nil {
+		return nil, mapPolicyErr(err)
+	}
+	updated, err := ps.GetPolicyRule(input.ID)
+	if err != nil {
+		return nil, mapPolicyErr(err)
+	}
+	return &PolicyRuleOutput{Body: *updated}, nil
+}
+
 var policyRuleStatuses = map[string]bool{
 	models.PolicyRuleDraft: true, models.PolicyRuleNeedsClarification: true,
 	models.PolicyRuleReviewed: true, models.PolicyRuleApproved: true,
@@ -350,7 +377,24 @@ func (s *Server) CompilePolicySnapshot(ctx context.Context, input *CompileSnapsh
 		return nil, mapPolicyErr(err)
 	}
 
-	result, err := s.services.AI.CompilePolicyRules(ctx, snap, clauses)
+	// The agents' declared tools — a compiled tool check may only use these
+	// names, otherwise the compiler invents plausible ones that no agent has.
+	var knownTools []string
+	if qa, qerr := s.agentQA(); qerr == nil {
+		if agents, aerr := qa.svc.Store().ListQAAgents(src.ProjectID); aerr == nil {
+			seen := map[string]bool{}
+			for _, a := range agents {
+				for _, t := range a.Tools {
+					if t != "" && !seen[t] {
+						seen[t] = true
+						knownTools = append(knownTools, t)
+					}
+				}
+			}
+		}
+	}
+
+	result, err := s.services.AI.CompilePolicyRules(ctx, snap, clauses, knownTools)
 	if err != nil {
 		return nil, huma.Error502BadGateway("policy compiler failed: " + err.Error())
 	}

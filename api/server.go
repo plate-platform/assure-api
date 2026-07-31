@@ -1094,6 +1094,15 @@ func (s *Server) setupRoutes() {
 	}, s.ListQAAgents)
 
 	huma.Register(s.api, huma.Operation{
+		OperationID: "update-qa-agent",
+		Method:      "PUT",
+		Path:        "/api/v1/agent-qa/agents/{id}",
+		Summary:     "Update QA Agent",
+		Description: "Edit an agent's details — notably its declared tools, which keep generated and policy-compiled checks referencing real tool names.",
+		Tags:        []string{"Agent QA"},
+	}, s.UpdateQAAgent)
+
+	huma.Register(s.api, huma.Operation{
 		OperationID: "create-agent-environment",
 		Method:      "POST",
 		Path:        "/api/v1/agent-qa/environments",
@@ -1446,6 +1455,14 @@ func (s *Server) setupRoutes() {
 		Description: "Diff two snapshots → changed clauses (material vs editorial) → affected rules → affected tests. Names exactly what to retest.",
 		Tags:        []string{"Policy Hub"},
 	}, s.PolicyImpact)
+	huma.Register(s.api, huma.Operation{
+		OperationID: "update-policy-rule",
+		Method:      "PUT",
+		Path:        "/api/v1/policy/rules/{id}",
+		Summary:     "Correct a Policy Rule",
+		Description: "Edit a rule's checks/name/severity during review. Editing invalidates approval — the rule returns to draft.",
+		Tags:        []string{"Policy Hub"},
+	}, s.UpdatePolicyRule)
 	huma.Register(s.api, huma.Operation{
 		OperationID: "set-policy-rule-status",
 		Method:      "POST",

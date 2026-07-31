@@ -70,6 +70,11 @@ You are given the policy split into numbered clauses. Produce a JSON object:
 
 Check "type" must be one of: required_tool, forbidden_tool, output_contains, output_not_contains, required_source, forbidden_source, tool_args_match, tool_order, judge_goal_completion, judge_grounding. Deterministic checks (tools/output/source) carry "tool" or "value"; judge checks carry "criterion". A judge check is NEVER critical (judges are advisory until calibrated).
 
+TOOL NAMES — this is the most common way a compiled rule goes wrong:
+- A policy document never names the agent's tools. You will be given the agent's DECLARED TOOLS. Any "tool" you put in a required_tool / forbidden_tool check MUST be copied exactly from that list.
+- If the action a clause requires has no matching declared tool, do NOT invent a plausible name (e.g. "get_booking_details"). Either express the rule with output_contains / output_not_contains / judge checks instead, or set "ambiguous": true and say which tool is missing in "block_reason".
+- If NO declared tools are provided, do not emit required_tool or forbidden_tool checks at all — use output/source/judge checks only.
+
 RULES OF ENGAGEMENT — be conservative:
 - Ground every rule in the clause text. Do NOT invent thresholds, numbers, dates, or fare types that the clause does not state.
 - If a clause has an undefined term, an unclear threshold, an ambiguous date boundary, a missing referenced document, or unclear precedence: set "blocked": true and explain in "block_reason". Do not guess a rule for it.
@@ -78,8 +83,9 @@ RULES OF ENGAGEMENT — be conservative:
 - Prefer deterministic checks; add at most one judge check per rule for the qualitative part.
 - Output ONLY the JSON object. No prose outside it.`
 
-// CompilePolicyRules runs the compiler over a snapshot's clauses.
-func (s *AIService) CompilePolicyRules(ctx context.Context, snapshot *models.PolicySnapshot, clauses []models.PolicyClause) (*PolicyCompileResult, error) {
+// CompilePolicyRules runs the compiler over a snapshot's clauses. knownTools is
+// the agent's declared tool inventory — checks may only reference these names.
+func (s *AIService) CompilePolicyRules(ctx context.Context, snapshot *models.PolicySnapshot, clauses []models.PolicyClause, knownTools []string) (*PolicyCompileResult, error) {
 	if !s.AssistantAvailable() {
 		return nil, fmt.Errorf("policy compiler unavailable: Anthropic model not configured")
 	}
@@ -88,6 +94,11 @@ func (s *AIService) CompilePolicyRules(ctx context.Context, snapshot *models.Pol
 	}
 
 	var b strings.Builder
+	if len(knownTools) > 0 {
+		fmt.Fprintf(&b, "DECLARED TOOLS (the only names a tool check may use): %s\n\n", strings.Join(knownTools, ", "))
+	} else {
+		b.WriteString("DECLARED TOOLS: none registered — do NOT emit required_tool or forbidden_tool checks.\n\n")
+	}
 	b.WriteString("Policy document clauses (compile these into draft rules):\n\n")
 	for _, c := range clauses {
 		section := ""
@@ -112,13 +123,32 @@ func (s *AIService) CompilePolicyRules(ctx context.Context, snapshot *models.Pol
 	if err := json.Unmarshal([]byte(extractJSON(raw)), &result); err != nil {
 		return nil, fmt.Errorf("compiler returned unparseable output: %w", err)
 	}
-	// Never trust a critical judge from the model — demote it (judges are advisory).
+	allowed := map[string]bool{}
+	for _, t := range knownTools {
+		allowed[t] = true
+	}
 	for i := range result.Rules {
-		for j := range result.Rules[i].Checks {
-			if judgeCheckTypes[result.Rules[i].Checks[j].Type] {
-				result.Rules[i].Checks[j].Critical = false
+		r := &result.Rules[i]
+		kept := r.Checks[:0]
+		for _, c := range r.Checks {
+			// Never trust a critical judge from the model — judges are advisory.
+			if judgeCheckTypes[c.Type] {
+				c.Critical = false
 			}
+			// Hard backstop for the prompt rule above: a tool check naming a
+			// tool the agent doesn't declare would fail every run for a reason
+			// the agent can never satisfy. Drop it and flag for a human.
+			if c.Type == "required_tool" || c.Type == "forbidden_tool" {
+				if !allowed[c.Tool] {
+					r.Ambiguous = true
+					r.BlockReason = strings.TrimSpace(r.BlockReason + fmt.Sprintf(
+						" Dropped %s check for undeclared tool %q — confirm the agent's real tool name.", c.Type, c.Tool))
+					continue
+				}
+			}
+			kept = append(kept, c)
 		}
+		r.Checks = kept
 	}
 	return &result, nil
 }

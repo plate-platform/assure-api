@@ -83,6 +83,36 @@ func (s *Server) CreateQAAgent(ctx context.Context, input *CreateQAAgentInput) (
 	return &QAAgentOutput{Body: a}, nil
 }
 
+type UpdateQAAgentInput struct {
+	ID   string `path:"id" doc:"Agent id"`
+	Body models.QAAgent
+}
+
+// UpdateQAAgent edits an agent's descriptive fields — notably its declared
+// tools, which keep generated and policy-compiled checks referencing real tool
+// names instead of invented ones.
+func (s *Server) UpdateQAAgent(ctx context.Context, input *UpdateQAAgentInput) (*QAAgentOutput, error) {
+	qa, err := s.agentQA()
+	if err != nil {
+		return nil, err
+	}
+	if _, err := qa.svc.Store().GetQAAgent(input.ID); err != nil {
+		return nil, mapAgentQAErr(err)
+	}
+	a := input.Body
+	if a.Name == "" {
+		return nil, huma.Error422UnprocessableEntity("name is required")
+	}
+	if err := qa.svc.Store().UpdateQAAgent(input.ID, &a); err != nil {
+		return nil, mapAgentQAErr(err)
+	}
+	updated, err := qa.svc.Store().GetQAAgent(input.ID)
+	if err != nil {
+		return nil, mapAgentQAErr(err)
+	}
+	return &QAAgentOutput{Body: *updated}, nil
+}
+
 type ListQAAgentsInput struct {
 	ProjectID string `query:"project_id" required:"true" doc:"Project to list agents for"`
 }
