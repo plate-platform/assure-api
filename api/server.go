@@ -1369,6 +1369,92 @@ func (s *Server) setupRoutes() {
 		Tags:        []string{"Agent QA"},
 	}, s.MarkGroupBaseline)
 
+	// === Policy Hub (Track B, Increment 1) ===
+	huma.Register(s.api, huma.Operation{
+		OperationID: "create-policy-source",
+		Method:      "POST",
+		Path:        "/api/v1/policy/sources",
+		Summary:     "Create Policy Source",
+		Description: "Register an authoritative policy document (file today; connector later).",
+		Tags:        []string{"Policy Hub"},
+	}, s.CreatePolicySource)
+	huma.Register(s.api, huma.Operation{
+		OperationID: "list-policy-sources",
+		Method:      "GET",
+		Path:        "/api/v1/policy/sources",
+		Summary:     "List Policy Sources",
+		Tags:        []string{"Policy Hub"},
+	}, s.ListPolicySources)
+	huma.Register(s.api, huma.Operation{
+		OperationID: "upload-policy-snapshot",
+		Method:      "POST",
+		Path:        "/api/v1/policy/sources/{id}/snapshots",
+		Summary:     "Upload Policy Snapshot",
+		Description: "Ingest document text as an immutable, content-hashed snapshot; split into clauses. Idempotent by content hash.",
+		Tags:        []string{"Policy Hub"},
+	}, s.UploadPolicySnapshot)
+	huma.Register(s.api, huma.Operation{
+		OperationID: "sync-policy-source",
+		Method:      "POST",
+		Path:        "/api/v1/policy/sources/{id}/sync",
+		Summary:     "Sync Policy Source from a Connector",
+		Description: "Pull the policy text from a URL (HTTP connector MVP) and ingest it as a snapshot. Idempotent — reports changed=false when content is unchanged.",
+		Tags:        []string{"Policy Hub"},
+	}, s.SyncPolicySource)
+	huma.Register(s.api, huma.Operation{
+		OperationID: "list-policy-snapshots",
+		Method:      "GET",
+		Path:        "/api/v1/policy/sources/{id}/snapshots",
+		Summary:     "List Policy Snapshots",
+		Tags:        []string{"Policy Hub"},
+	}, s.ListPolicySnapshots)
+	huma.Register(s.api, huma.Operation{
+		OperationID: "list-policy-clauses",
+		Method:      "GET",
+		Path:        "/api/v1/policy/snapshots/{id}/clauses",
+		Summary:     "List Policy Clauses",
+		Tags:        []string{"Policy Hub"},
+	}, s.ListPolicyClauses)
+	huma.Register(s.api, huma.Operation{
+		OperationID: "compile-policy-snapshot",
+		Method:      "POST",
+		Path:        "/api/v1/policy/snapshots/{id}/compile",
+		Summary:     "Compile Snapshot into Draft Rules (AI)",
+		Description: "AI-assisted rule authoring: proposes draft rules + Assure checks from a snapshot's clauses. Always draft/needs_clarification — never active. Blocks rather than guessing on ambiguity.",
+		Tags:        []string{"Policy Hub"},
+	}, s.CompilePolicySnapshot)
+	huma.Register(s.api, huma.Operation{
+		OperationID: "create-policy-rule",
+		Method:      "POST",
+		Path:        "/api/v1/policy/rules",
+		Summary:     "Create Policy Rule (draft)",
+		Description: "Create a draft rule from clauses. Always draft — never client-activated.",
+		Tags:        []string{"Policy Hub"},
+	}, s.CreatePolicyRule)
+	huma.Register(s.api, huma.Operation{
+		OperationID: "list-policy-rules",
+		Method:      "GET",
+		Path:        "/api/v1/policy/rules",
+		Summary:     "List Policy Rules",
+		Tags:        []string{"Policy Hub"},
+	}, s.ListPolicyRules)
+	huma.Register(s.api, huma.Operation{
+		OperationID: "policy-impact",
+		Method:      "POST",
+		Path:        "/api/v1/policy/sources/{id}/impact",
+		Summary:     "Policy-Change Impact",
+		Description: "Diff two snapshots → changed clauses (material vs editorial) → affected rules → affected tests. Names exactly what to retest.",
+		Tags:        []string{"Policy Hub"},
+	}, s.PolicyImpact)
+	huma.Register(s.api, huma.Operation{
+		OperationID: "set-policy-rule-status",
+		Method:      "POST",
+		Path:        "/api/v1/policy/rules/{id}/status",
+		Summary:     "Advance Policy Rule Status",
+		Description: "Move a rule through its lifecycle (draft → … → approved → active). Approval is a human action.",
+		Tags:        []string{"Policy Hub"},
+	}, s.SetPolicyRuleStatus)
+
 	// === Cost proxy (Phase 4, plan §17.2) ===
 	// Forwards to cost-api with S2S auth. assure-enterprise-mfe's
 	// CostDashboardTab calls this; cost-api never sees a user JWT.
