@@ -11,6 +11,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"regexp"
@@ -346,6 +347,7 @@ type CompileSnapshotInput struct {
 	ID   string `path:"id" doc:"Policy snapshot id to compile into draft rules"`
 	Body struct {
 		AgentIDs []string `json:"agent_ids,omitempty" doc:"Agents this policy governs. Empty = all agents (cross-cutting guardrails only)."`
+		Replace  bool     `json:"replace,omitempty" doc:"Retire this snapshot's existing DRAFT rules before compiling. Approved/active rules are always kept."`
 	}
 }
 type CompileSnapshotOutput struct {
@@ -354,6 +356,8 @@ type CompileSnapshotOutput struct {
 		Conflicts    []string            `json:"conflicts,omitempty"`
 		Notes        string              `json:"notes,omitempty"`
 		BlockedCount int                 `json:"blocked_count"`
+		Superseded   int                 `json:"superseded"`
+		KeptApproved int                 `json:"kept_approved"`
 	}
 }
 
@@ -378,6 +382,40 @@ func (s *Server) CompilePolicySnapshot(ctx context.Context, input *CompileSnapsh
 	clauses, err := ps.ListPolicyClauses(snap.ID)
 	if err != nil {
 		return nil, mapPolicyErr(err)
+	}
+
+	// Compiling is not idempotent — each run drafts a fresh set. Without a
+	// guard, repeated clicks silently stack duplicate rules. Refuse unless the
+	// caller says what to do with the existing ones.
+	existingRules, _ := ps.ListPolicyRules(src.ProjectID)
+	var supersedable []models.PolicyRule
+	keptApproved := 0
+	for _, r := range existingRules {
+		if r.SnapshotID != snap.ID || r.Status == models.PolicyRuleRetired {
+			continue
+		}
+		// Never silently stop enforcing: an approved/active rule survives a
+		// recompile and is reported, so the operator retires it deliberately.
+		if r.Status == models.PolicyRuleApproved || r.Status == models.PolicyRuleActive {
+			keptApproved++
+			continue
+		}
+		supersedable = append(supersedable, r)
+	}
+	if (len(supersedable) > 0 || keptApproved > 0) && !input.Body.Replace {
+		return nil, huma.Error409Conflict(fmt.Sprintf(
+			"this snapshot already has %d compiled rule(s) (%d draft, %d approved/active). "+
+				"Recompiling drafts a fresh set — pass replace=true to retire the drafts first "+
+				"(approved/active rules are always kept).",
+			len(supersedable)+keptApproved, len(supersedable), keptApproved))
+	}
+	superseded := 0
+	if input.Body.Replace {
+		for _, r := range supersedable {
+			if err := ps.SetPolicyRuleStatus(r.ID, models.PolicyRuleRetired, "recompile"); err == nil {
+				superseded++
+			}
+		}
 	}
 
 	// The agents' declared tools — a compiled tool check may only use these
@@ -413,6 +451,8 @@ func (s *Server) CompilePolicySnapshot(ctx context.Context, input *CompileSnapsh
 	}
 
 	out := &CompileSnapshotOutput{}
+	out.Body.Superseded = superseded
+	out.Body.KeptApproved = keptApproved
 	out.Body.Conflicts = result.Conflicts
 	out.Body.Notes = result.Notes
 	for _, pr := range result.Rules {
