@@ -61,6 +61,9 @@ type AgentQAService struct {
 	// ai is the concrete AI service (for the QA assistant, which needs a
 	// free-form completion path rather than the structured gen/judge methods).
 	ai *AIService
+	// policy provides ACTIVE Policy Hub rules for enforcement binding
+	// (Increment 5); nil when the store doesn't support the Policy Hub.
+	policy drivers.PolicyStorage
 }
 
 // NewAgentQAService wires the runner. db must also implement
@@ -76,6 +79,9 @@ func NewAgentQAService(db drivers.Storage, ai *AIService) *AgentQAService {
 	s.startInteractiveReaper()
 	if qa, ok := db.(drivers.AgentQAStorage); ok {
 		s.store = qa
+	}
+	if p, ok := db.(drivers.PolicyStorage); ok {
+		s.policy = p
 	}
 	if ai != nil {
 		s.judge = ai
@@ -389,8 +395,9 @@ func (s *AgentQAService) execute(ctx context.Context, run *models.AgentRun, tc *
 	run.StateDelta = s.probe.Diff(env.StateProbe, before, after)
 	evalResults = append(evalResults, s.probe.EvaluateRules(env.StateProbe, run.StateDelta)...)
 
-	// 4. Run-level evals over the executed turns.
-	for _, ec := range tc.Evals {
+	// 4. Run-level evals over the executed turns — the test's own checks plus
+	// any ACTIVE policy rules bound to it (Increment 5).
+	for _, ec := range s.effectiveEvals(tc) {
 		evalResults = append(evalResults, s.runEval(ctx, ec, AgentEvalScope{Trace: trace, TurnIndex: -1}, agent.ModelFamily))
 	}
 	run.Evals = evalResults

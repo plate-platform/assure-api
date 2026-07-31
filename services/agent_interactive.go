@@ -220,8 +220,9 @@ func (s *AgentQAService) AssessInteractive(ctx context.Context, runID string) (*
 	run.StateDelta = s.probe.Diff(env.StateProbe, sess.before, after)
 	evalResults = append(evalResults, s.probe.EvaluateRules(env.StateProbe, run.StateDelta)...)
 
-	// Run-level evals (deterministic + goal judge) over the whole transcript.
-	for _, ec := range tc.Evals {
+	// Run-level evals (deterministic + goal judge) over the whole transcript,
+	// plus any ACTIVE policy rules bound to this test (Increment 5).
+	for _, ec := range s.effectiveEvals(tc) {
 		evalResults = append(evalResults, s.runEval(ctx, ec, AgentEvalScope{Trace: run.Trace, TurnIndex: -1}, agent.ModelFamily))
 	}
 	run.Evals = evalResults
