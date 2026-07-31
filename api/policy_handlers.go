@@ -343,7 +343,10 @@ func (s *Server) SetPolicyRuleStatus(ctx context.Context, input *SetRuleStatusIn
 // ─── compiler (Increment 2) ──────────────────────────────────────────
 
 type CompileSnapshotInput struct {
-	ID string `path:"id" doc:"Policy snapshot id to compile into draft rules"`
+	ID   string `path:"id" doc:"Policy snapshot id to compile into draft rules"`
+	Body struct {
+		AgentIDs []string `json:"agent_ids,omitempty" doc:"Agents this policy governs. Empty = all agents (cross-cutting guardrails only)."`
+	}
 }
 type CompileSnapshotOutput struct {
 	Body struct {
@@ -431,6 +434,14 @@ func (s *Server) CompilePolicySnapshot(ctx context.Context, input *CompileSnapsh
 			"checks":             pr.Checks,
 			"clause":             pr.Clause,
 		}
+		// Machine-evaluable precondition — lets enforcement stand the rule down
+		// on scenarios it doesn't govern instead of failing them.
+		if pr.ApplicabilityRules != nil {
+			config["applicability_rules"] = pr.ApplicabilityRules
+		}
+		if len(pr.RequiredFacts) > 0 {
+			config["required_facts"] = pr.RequiredFacts
+		}
 		if pr.BlockReason != "" {
 			config["block_reason"] = pr.BlockReason
 		}
@@ -441,7 +452,8 @@ func (s *Server) CompilePolicySnapshot(ctx context.Context, input *CompileSnapsh
 		rule := models.PolicyRule{
 			ProjectID: src.ProjectID, SourceID: src.ID, SnapshotID: snap.ID,
 			RuleKey: pr.RuleKey, Name: pr.Name, Status: status, Severity: severity,
-			Config: config, SourceCitations: citations,
+			AgentScope: input.Body.AgentIDs,
+			Config:     config, SourceCitations: citations,
 		}
 		if err := ps.CreatePolicyRule(&rule); err != nil {
 			return nil, mapPolicyErr(err)

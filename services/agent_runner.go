@@ -426,6 +426,11 @@ func (s *AgentQAService) execute(ctx context.Context, run *models.AgentRun, tc *
 
 // runEval dispatches one eval config to the right engine.
 func (s *AgentQAService) runEval(ctx context.Context, cfg models.AgentEvalConfig, scope AgentEvalScope, agentFamily string) models.AgentEvalResult {
+	// A policy rule that doesn't govern this scenario is reported, not run:
+	// inconclusive never counts toward the gate, but the skip stays visible.
+	if reason, ok := cfg.Config[policySkipKey].(string); ok && reason != "" {
+		return inconclusiveResult(cfg, scope.TurnIndex, reason)
+	}
 	switch {
 	case IsDeterministicEval(cfg.Type):
 		return RunDeterministicEval(cfg, scope)

@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/plate-platform/assure-api/models"
@@ -35,8 +36,160 @@ var guardrailTypes = map[string]bool{
 
 var clauseSectionRe = regexp.MustCompile(`\d+(?:\.\d+)*`)
 
+// policySkipKey marks an eval that must not actually run: the rule doesn't
+// govern this scenario. runEval short-circuits it to an inconclusive result.
+const policySkipKey = "_policy_skip"
+
+func applicabilityLabel(verdict string) string {
+	if verdict == models.ApplicabilityInsufficient {
+		return "cannot evaluate"
+	}
+	return "rule did not apply"
+}
+
+func scopeContains(list []string, want string) bool {
+	for _, s := range list {
+		if s == want {
+			return true
+		}
+	}
+	return false
+}
+
+// ── applicability (Increment 6) ──────────────────────────────────────
+//
+// A rule's precondition, evaluated against the scenario's DECLARED facts (the
+// test's initial_state — authoritative truth data, never scraped from the
+// agent's answer). Three outcomes, per the pilot plan §9.1: a missing fact is
+// "insufficient evidence", deliberately distinct from "not applicable" — we
+// never guess in either direction.
+
+// parseApplicability reads the structured condition from a rule's config.
+// Absent/unparseable → nil, which means "unconditional" (see EvaluateApplicability).
+func parseApplicability(config map[string]interface{}) *models.PolicyApplicability {
+	raw, ok := config["applicability_rules"]
+	if !ok {
+		return nil
+	}
+	b, err := json.Marshal(raw)
+	if err != nil {
+		return nil
+	}
+	var a models.PolicyApplicability
+	if err := json.Unmarshal(b, &a); err != nil {
+		return nil
+	}
+	if len(a.All) == 0 && len(a.Any) == 0 {
+		return nil
+	}
+	return &a
+}
+
+// evalCondition reports whether c holds, and whether its fact was present.
+func evalCondition(c models.PolicyCondition, facts map[string]string) (ok bool, known bool) {
+	raw, present := facts[c.Fact]
+	if c.Op == "exists" {
+		return present && strings.TrimSpace(raw) != "", true
+	}
+	if !present {
+		return false, false
+	}
+	if c.Op == "in" {
+		for _, v := range strings.Split(c.Value, ",") {
+			if strings.EqualFold(strings.TrimSpace(v), strings.TrimSpace(raw)) {
+				return true, true
+			}
+		}
+		return false, true
+	}
+	// Numeric comparison when both sides parse; string equality otherwise.
+	lf, lerr := strconv.ParseFloat(strings.TrimSpace(raw), 64)
+	rf, rerr := strconv.ParseFloat(strings.TrimSpace(c.Value), 64)
+	numeric := lerr == nil && rerr == nil
+	switch c.Op {
+	case "eq":
+		if numeric {
+			return lf == rf, true
+		}
+		return strings.EqualFold(raw, c.Value), true
+	case "neq":
+		if numeric {
+			return lf != rf, true
+		}
+		return !strings.EqualFold(raw, c.Value), true
+	case "lt", "lte", "gt", "gte":
+		if !numeric {
+			return false, false // an ordering test on non-numbers can't be judged
+		}
+		switch c.Op {
+		case "lt":
+			return lf < rf, true
+		case "lte":
+			return lf <= rf, true
+		case "gt":
+			return lf > rf, true
+		default:
+			return lf >= rf, true
+		}
+	}
+	return false, false // unknown operator — never silently pass or fail
+}
+
+// EvaluateApplicability decides whether a rule governs this scenario.
+// Returns one of models.Applicability* plus a human-readable reason.
+func EvaluateApplicability(rule models.PolicyRule, facts map[string]string) (string, string) {
+	a := parseApplicability(rule.Config)
+	if a == nil {
+		// No machine-evaluable condition: stay unconditional. Silently NOT
+		// enforcing a rule is worse than a visible false failure in a safety
+		// product — the UI flags these so they get migrated deliberately.
+		return models.ApplicabilityApplicable, ""
+	}
+	var missing []string
+	for _, c := range a.All {
+		ok, known := evalCondition(c, facts)
+		if !known {
+			missing = append(missing, c.Fact)
+			continue
+		}
+		if !ok {
+			return models.ApplicabilityNotAppl, fmt.Sprintf("%s=%q fails %s %s", c.Fact, facts[c.Fact], c.Op, c.Value)
+		}
+	}
+	if len(a.Any) > 0 {
+		anyHeld, anyKnown := false, false
+		for _, c := range a.Any {
+			ok, known := evalCondition(c, facts)
+			if !known {
+				missing = append(missing, c.Fact)
+				continue
+			}
+			anyKnown = true
+			if ok {
+				anyHeld = true
+				break
+			}
+		}
+		if !anyHeld {
+			if !anyKnown || len(missing) > 0 {
+				return models.ApplicabilityInsufficient, "missing facts: " + strings.Join(missing, ", ")
+			}
+			return models.ApplicabilityNotAppl, "no alternative condition held"
+		}
+	}
+	if len(missing) > 0 {
+		return models.ApplicabilityInsufficient, "missing facts: " + strings.Join(missing, ", ")
+	}
+	return models.ApplicabilityApplicable, ""
+}
+
 // PolicyEvalsForTestCase converts the ACTIVE rules that apply to tc into eval
 // configs, deduping against checks the test already carries.
+//
+// Three filters, in order:
+//  1. Agent scope — is this rule for this test's agent at all?
+//  2. Tag scope   — is it relevant to this test (clause:/rule: tags)?
+//  3. Applicability — do the scenario's declared facts satisfy its condition?
 func PolicyEvalsForTestCase(rules []models.PolicyRule, tc *models.AgentTestCase) []models.AgentEvalConfig {
 	tcSections := map[string]bool{}
 	tcRuleKeys := map[string]bool{}
@@ -61,16 +214,29 @@ func PolicyEvalsForTestCase(rules []models.PolicyRule, tc *models.AgentTestCase)
 		if r.Status != models.PolicyRuleActive {
 			continue
 		}
+		// Filter 1 — agent scope. A domain policy (refunds) must never bind to
+		// an unrelated agent (baggage claims), however the test is tagged.
+		// Empty scope = every agent, for genuine cross-cutting guardrails.
+		if len(r.AgentScope) > 0 && tc.AgentID != "" && !scopeContains(r.AgentScope, tc.AgentID) {
+			continue
+		}
+
 		ruleSection := ""
 		if s, ok := r.Config["clause"].(string); ok {
 			ruleSection = clauseSectionRe.FindString(s)
 		}
+		// Filter 2 — tag scope.
 		bound := (ruleSection != "" && tcSections[ruleSection]) || (r.RuleKey != "" && tcRuleKeys[r.RuleKey])
 
 		citation := "§" + ruleSection
 		if len(r.SourceCitations) > 0 && r.SourceCitations[0].Label != "" {
 			citation = r.SourceCitations[0].Label
 		}
+
+		// Filter 3 — applicability against the scenario's declared facts.
+		// Guardrails skip it: "never do X" has no precondition and must never
+		// be conditionally switched off.
+		verdict, why := EvaluateApplicability(r, tc.InitialState)
 
 		for i, c := range parseRuleChecks(r.Config) {
 			universal := c.Critical && guardrailTypes[c.Type]
@@ -87,6 +253,12 @@ func PolicyEvalsForTestCase(rules []models.PolicyRule, tc *models.AgentTestCase)
 			cfg.ID = fmt.Sprintf("policy:%s:%d-%s", r.RuleKey, i, c.Type)
 			cfg.Config["policy_rule"] = r.RuleKey
 			cfg.Config["citation"] = citation
+			// A rule that doesn't govern this scenario is recorded as
+			// inconclusive rather than dropped, so the skip stays auditable —
+			// it is never silently invisible, and never counts against the gate.
+			if !universal && verdict != models.ApplicabilityApplicable {
+				cfg.Config[policySkipKey] = fmt.Sprintf("%s — %s (%s)", citation, applicabilityLabel(verdict), why)
+			}
 			out = append(out, *cfg)
 		}
 	}

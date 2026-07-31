@@ -54,20 +54,51 @@ type PolicyCitation struct {
 // config carries applicability / expected outcome / required evidence. Never
 // activated autonomously — a policy owner advances the status.
 type PolicyRule struct {
-	ID              string                 `json:"id,omitempty"`
-	ProjectID       string                 `json:"project_id"`
-	SourceID        string                 `json:"source_id"`
-	SnapshotID      string                 `json:"snapshot_id"`
-	RuleKey         string                 `json:"rule_key,omitempty"` // e.g. AC-REFUND-001
-	Name            string                 `json:"name,omitempty"`
-	Status          string                 `json:"status,omitempty"`
-	Severity        string                 `json:"severity,omitempty"`
+	ID         string `json:"id,omitempty"`
+	ProjectID  string `json:"project_id"`
+	SourceID   string `json:"source_id"`
+	SnapshotID string `json:"snapshot_id"`
+	RuleKey    string `json:"rule_key,omitempty"` // e.g. AC-REFUND-001
+	Name       string `json:"name,omitempty"`
+	Status     string `json:"status,omitempty"`
+	Severity   string `json:"severity,omitempty"`
+	// AgentScope lists the agent IDs this rule governs. Empty = every agent,
+	// which is what a genuine cross-cutting safety guardrail wants; a
+	// domain policy (refunds) should name its agent so it can never bind to
+	// an unrelated one (baggage claims).
+	AgentScope      []string               `json:"agent_scope,omitempty"`
 	Config          map[string]interface{} `json:"config,omitempty"`
 	SourceCitations []PolicyCitation       `json:"source_citations,omitempty"`
 	CreatedAt       time.Time              `json:"created_at,omitempty"`
 	ApprovedBy      string                 `json:"approved_by,omitempty"`
 	ApprovedAt      *time.Time             `json:"approved_at,omitempty"`
 }
+
+// PolicyCondition is one structured applicability test: does `fact` (from the
+// scenario's declared facts) satisfy `op` against `value`?
+//
+// Operators: eq, neq, lt, lte, gt, gte, in (comma-separated), exists.
+type PolicyCondition struct {
+	Fact  string `json:"fact"`
+	Op    string `json:"op"`
+	Value string `json:"value,omitempty"`
+}
+
+// PolicyApplicability is the machine-evaluable form of a rule's precondition.
+// All of `All` must hold and at least one of `Any` (when present).
+type PolicyApplicability struct {
+	All []PolicyCondition `json:"all,omitempty"`
+	Any []PolicyCondition `json:"any,omitempty"`
+}
+
+// Applicability outcomes — mirrors the pilot plan §9.1. "Insufficient evidence"
+// is deliberately distinct from "not applicable": we never guess in either
+// direction when a required fact is missing.
+const (
+	ApplicabilityApplicable   = "applicable"
+	ApplicabilityNotAppl      = "not_applicable"
+	ApplicabilityInsufficient = "insufficient_evidence"
+)
 
 // Policy rule lifecycle (§8.4 of the pilot plan). A rule only gates once active.
 const (

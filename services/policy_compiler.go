@@ -23,19 +23,21 @@ import (
 // (the same eval-proposal shape as the QA assistant) so a rule maps straight to
 // runnable Assure evals.
 type ProposedPolicyRule struct {
-	RuleKey           string          `json:"rule_key"`
-	Name              string          `json:"name"`
-	Clause            string          `json:"clause"` // section label the rule enforces, e.g. "4.2"
-	Severity          string          `json:"severity"`
-	Applicability     string          `json:"applicability"`
-	ExpectedDecision  string          `json:"expected_decision,omitempty"`
-	RequiredActions   []string        `json:"required_actions,omitempty"`
-	ProhibitedActions []string        `json:"prohibited_actions,omitempty"`
-	RequiredEvidence  []string        `json:"required_evidence,omitempty"`
-	Checks            []ProposedCheck `json:"checks,omitempty"`
-	Ambiguous         bool            `json:"ambiguous,omitempty"`
-	Blocked           bool            `json:"blocked,omitempty"`
-	BlockReason       string          `json:"block_reason,omitempty"`
+	RuleKey            string                      `json:"rule_key"`
+	Name               string                      `json:"name"`
+	Clause             string                      `json:"clause"` // section label the rule enforces, e.g. "4.2"
+	Severity           string                      `json:"severity"`
+	Applicability      string                      `json:"applicability"`
+	ApplicabilityRules *models.PolicyApplicability `json:"applicability_rules,omitempty"`
+	RequiredFacts      []string                    `json:"required_facts,omitempty"`
+	ExpectedDecision   string                      `json:"expected_decision,omitempty"`
+	RequiredActions    []string                    `json:"required_actions,omitempty"`
+	ProhibitedActions  []string                    `json:"prohibited_actions,omitempty"`
+	RequiredEvidence   []string                    `json:"required_evidence,omitempty"`
+	Checks             []ProposedCheck             `json:"checks,omitempty"`
+	Ambiguous          bool                        `json:"ambiguous,omitempty"`
+	Blocked            bool                        `json:"blocked,omitempty"`
+	BlockReason        string                      `json:"block_reason,omitempty"`
 }
 
 // PolicyCompileResult is the compiler's full output for a snapshot.
@@ -55,6 +57,11 @@ You are given the policy split into numbered clauses. Produce a JSON object:
     "clause": "4.2",                          // the clause SECTION this rule enforces (from the clause's section)
     "severity": "info|minor|major|critical",  // critical only for independently-unacceptable outcomes
     "applicability": "plain-English condition under which the rule applies",
+    "applicability_rules": {                  // the SAME condition, machine-evaluable
+      "all": [ {"fact": "fare_family", "op": "in", "value": "standard,flex"} ],
+      "any": [ {"fact": "hours_since_booking", "op": "gt", "value": "24"} ]
+    },
+    "required_facts": ["hours_since_booking"],// facts a scenario must declare for this rule
     "expected_decision": "the correct outcome when applicable",
     "required_actions": ["..."],
     "prohibited_actions": ["..."],
@@ -67,6 +74,12 @@ You are given the policy split into numbered clauses. Produce a JSON object:
   "conflicts": ["describe any clauses that contradict each other"],
   "notes": "brief overall notes"
 }
+
+APPLICABILITY — a rule must know when it does NOT govern a scenario:
+- "applicability_rules" is the machine-evaluable form of "applicability". All conditions in "all" must hold; at least one in "any" must hold. Operators: eq, neq, lt, lte, gt, gte, in (comma-separated), exists.
+- Use short, stable fact names a test can declare (hours_since_booking, days_until_departure, fare_family, ticket_status, payment_method). Do NOT invent facts the clause doesn't imply.
+- List every fact your conditions read in "required_facts".
+- If the clause states an unconditional obligation ("all refunds must go to the original payment method"), omit applicability_rules — it always applies.
 
 Check "type" must be one of: required_tool, forbidden_tool, output_contains, output_not_contains, required_source, forbidden_source, tool_args_match, tool_order, judge_goal_completion, judge_grounding. Deterministic checks (tools/output/source) carry "tool" or "value"; judge checks carry "criterion". A judge check is NEVER critical (judges are advisory until calibrated).
 

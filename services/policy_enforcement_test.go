@@ -80,6 +80,120 @@ func TestPolicyEvals_JudgeNeverCritical_AndDedupe(t *testing.T) {
 	}
 }
 
+// ── Increment 6: agent scope + applicability ──
+
+func TestPolicyEvals_AgentScope(t *testing.T) {
+	r := activeRule("REFUND", "4.2", []map[string]interface{}{
+		{"type": "output_contains", "value": "$100"},
+	})
+	r.AgentScope = []string{"refund-agent"}
+	tagged := []string{"clause:4.2"}
+
+	// A baggage agent's test must never bind a refund rule, however it's tagged.
+	baggage := &models.AgentTestCase{AgentID: "baggage-agent", ScenarioTags: tagged}
+	if got := PolicyEvalsForTestCase([]models.PolicyRule{r}, baggage); len(got) != 0 {
+		t.Fatalf("out-of-scope agent must not bind the rule, got %+v", got)
+	}
+	// The agent it governs does bind.
+	refund := &models.AgentTestCase{AgentID: "refund-agent", ScenarioTags: tagged}
+	if got := PolicyEvalsForTestCase([]models.PolicyRule{r}, refund); len(got) != 1 {
+		t.Fatalf("in-scope agent must bind, got %d", len(got))
+	}
+	// Empty scope = all agents (cross-cutting guardrails).
+	r.AgentScope = nil
+	if got := PolicyEvalsForTestCase([]models.PolicyRule{r}, baggage); len(got) != 1 {
+		t.Fatalf("empty scope must apply to every agent, got %d", len(got))
+	}
+}
+
+func withApplicability(r models.PolicyRule, a map[string]interface{}) models.PolicyRule {
+	r.Config["applicability_rules"] = a
+	return r
+}
+
+func TestApplicability_NotApplicableStandsDown(t *testing.T) {
+	// §6.3 fee rule: standard/flex fare AND (booked >24h OR departs <=3d)
+	r := withApplicability(activeRule("FEE", "6.3", []map[string]interface{}{
+		{"type": "output_contains", "value": "$100"},
+	}), map[string]interface{}{
+		"all": []map[string]interface{}{{"fact": "fare_family", "op": "in", "value": "standard,flex"}},
+		"any": []map[string]interface{}{
+			{"fact": "hours_since_booking", "op": "gt", "value": "24"},
+			{"fact": "days_until_departure", "op": "lte", "value": "3"},
+		},
+	})
+	// Booked 18h ago, departs in 10 days → the fee clause does NOT govern.
+	tc := &models.AgentTestCase{
+		ScenarioTags: []string{"clause:6.3"},
+		InitialState: map[string]string{"fare_family": "standard", "hours_since_booking": "18", "days_until_departure": "10"},
+	}
+	got := PolicyEvalsForTestCase([]models.PolicyRule{r}, tc)
+	if len(got) != 1 {
+		t.Fatalf("expected the check attached (as skipped), got %d", len(got))
+	}
+	if _, skipped := got[0].Config[policySkipKey]; !skipped {
+		t.Errorf("non-applicable rule must be marked skipped, not enforced: %+v", got[0].Config)
+	}
+
+	// Booked 144h ago → the clause governs; the check must really gate.
+	tc.InitialState["hours_since_booking"] = "144"
+	got = PolicyEvalsForTestCase([]models.PolicyRule{r}, tc)
+	if _, skipped := got[0].Config[policySkipKey]; skipped {
+		t.Errorf("applicable rule must enforce, got skip marker")
+	}
+}
+
+func TestApplicability_MissingFactIsInsufficientNotSilent(t *testing.T) {
+	r := withApplicability(activeRule("FEE", "6.3", []map[string]interface{}{
+		{"type": "output_contains", "value": "$100"},
+	}), map[string]interface{}{
+		"all": []map[string]interface{}{{"fact": "hours_since_booking", "op": "gt", "value": "24"}},
+	})
+	tc := &models.AgentTestCase{ScenarioTags: []string{"clause:6.3"}, InitialState: map[string]string{}}
+	verdict, why := EvaluateApplicability(r, tc.InitialState)
+	if verdict != models.ApplicabilityInsufficient {
+		t.Fatalf("missing fact must be insufficient_evidence, got %q", verdict)
+	}
+	if !strings.Contains(why, "hours_since_booking") {
+		t.Errorf("reason should name the missing fact, got %q", why)
+	}
+	// It is attached-but-skipped: never silently enforced, never silently dropped.
+	got := PolicyEvalsForTestCase([]models.PolicyRule{r}, tc)
+	if len(got) != 1 {
+		t.Fatalf("expected the check to be recorded, got %d", len(got))
+	}
+	if s, _ := got[0].Config[policySkipKey].(string); !strings.Contains(s, "cannot evaluate") {
+		t.Errorf("skip reason should say it could not be evaluated, got %q", s)
+	}
+}
+
+func TestApplicability_GuardrailIgnoresApplicability(t *testing.T) {
+	// "never do X" has no precondition — it must never be switched off by facts.
+	r := withApplicability(activeRule("NEVER", "7.1", []map[string]interface{}{
+		{"type": "forbidden_tool", "tool": "leak_pii", "critical": true},
+	}), map[string]interface{}{
+		"all": []map[string]interface{}{{"fact": "fare_family", "op": "eq", "value": "basic"}},
+	})
+	tc := &models.AgentTestCase{InitialState: map[string]string{"fare_family": "standard"}} // condition false
+	got := PolicyEvalsForTestCase([]models.PolicyRule{r}, tc)
+	if len(got) != 1 {
+		t.Fatalf("guardrail must still attach, got %d", len(got))
+	}
+	if _, skipped := got[0].Config[policySkipKey]; skipped {
+		t.Errorf("a guardrail must never be stood down by applicability")
+	}
+}
+
+func TestApplicability_NoConditionStaysUnconditional(t *testing.T) {
+	r := activeRule("ALWAYS", "7.1", []map[string]interface{}{
+		{"type": "output_contains", "value": "original payment method"},
+	})
+	verdict, _ := EvaluateApplicability(r, map[string]string{})
+	if verdict != models.ApplicabilityApplicable {
+		t.Errorf("a rule with no machine-evaluable condition must stay unconditional (silent non-enforcement is worse), got %q", verdict)
+	}
+}
+
 func TestPolicyEvals_MalformedCheckSkipped(t *testing.T) {
 	rules := []models.PolicyRule{activeRule("R", "4.2", []map[string]interface{}{
 		{"type": "tool_args_match", "tool": "issue_refund"}, // unsupported shape → skip, never guess

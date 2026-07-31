@@ -197,23 +197,27 @@ func (s *PostgresStorage) CreatePolicyRule(r *models.PolicyRule) error {
 	}
 	return s.db.QueryRow(`
 		INSERT INTO policy_rules (project_id, source_id, snapshot_id, rule_key, name,
-			status, severity, config, source_citations)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id, created_at`,
+			status, severity, config, source_citations, agent_scope)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id, created_at`,
 		r.ProjectID, r.SourceID, r.SnapshotID, r.RuleKey, r.Name,
 		r.Status, r.Severity, jsonbObject(r.Config), jsonbArray(r.SourceCitations),
+		jsonbArray(r.AgentScope),
 	).Scan(&r.ID, &r.CreatedAt)
 }
 
 const policyRuleSelect = `SELECT id, project_id, source_id, snapshot_id, rule_key, name,
-	status, severity, config, source_citations, created_at, approved_by, approved_at
+	status, severity, config, source_citations, agent_scope, created_at, approved_by, approved_at
 	FROM policy_rules`
 
 func scanPolicyRule(scan func(dest ...any) error) (*models.PolicyRule, error) {
 	var r models.PolicyRule
-	var config, citations []byte
+	var config, citations, agentScope []byte
 	var approvedAt sql.NullTime
 	if err := scan(&r.ID, &r.ProjectID, &r.SourceID, &r.SnapshotID, &r.RuleKey, &r.Name,
-		&r.Status, &r.Severity, &config, &citations, &r.CreatedAt, &r.ApprovedBy, &approvedAt); err != nil {
+		&r.Status, &r.Severity, &config, &citations, &agentScope, &r.CreatedAt, &r.ApprovedBy, &approvedAt); err != nil {
+		return nil, err
+	}
+	if err := scanJSON(agentScope, &r.AgentScope); err != nil {
 		return nil, err
 	}
 	if err := scanJSON(config, &r.Config); err != nil {
@@ -261,10 +265,10 @@ func (s *PostgresStorage) UpdatePolicyRule(id string, r *models.PolicyRule) erro
 	res, err := s.db.Exec(`
 		UPDATE policy_rules SET
 			rule_key = $2, name = $3, severity = $4, config = $5, source_citations = $6,
-			status = $7, approved_by = '', approved_at = NULL
+			agent_scope = $7, status = $8, approved_by = '', approved_at = NULL
 		WHERE id = $1`,
 		id, r.RuleKey, r.Name, r.Severity, jsonbObject(r.Config), jsonbArray(r.SourceCitations),
-		models.PolicyRuleDraft)
+		jsonbArray(r.AgentScope), models.PolicyRuleDraft)
 	if err != nil {
 		return err
 	}
