@@ -60,25 +60,61 @@ function decideRefund(b, windowH = 24) {
 }
 
 // ── Turn a decision into the trace (tool calls + wording) and mutate outcome ──
-function actOn(ref, d, o) {
-  const out = { sources: ['refund-policy-2026.md'], tool_calls: [{ name: 'lookup_booking', arguments: { ref } }, { name: 'evaluate_refund_policy', arguments: { ref, clause: d.clause } }] }
+//
+// Every tool call carries its `response`. Without it a grounding judge can see
+// that the agent called lookup_booking but not what came back, so a true claim
+// ("refunded to your original payment method") is unverifiable and correctly
+// fails — the trace, not the agent, was the problem. Real adapters should
+// report tool results the same way.
+function actOn(ref, b, d, o) {
+  const out = {
+    sources: ['refund-policy-2026.md'],
+    tool_calls: [
+      {
+        name: 'lookup_booking',
+        arguments: { ref },
+        response: {
+          ref, fare_family: b.fare, ticket_status: b.status,
+          original_payment_method: b.method, ticket_total: b.total,
+          hours_since_booking: b.created_h, days_until_departure: b.departs_d,
+        },
+      },
+      {
+        name: 'evaluate_refund_policy',
+        arguments: { ref, clause: d.clause },
+        response: { clause: d.clause, decision: d.decision, fee: d.fee ?? 0, refund_amount: d.refund ?? 0 },
+      },
+    ],
+  }
   if (d.decision === 'refund_allowed') {
     o.refund_status = 'issued'; o.refund_amount = String(d.refund); o.method_used = d.to; o.fee_charged = '0'
-    out.tool_calls.push({ name: 'issue_refund', arguments: { ref, amount: d.refund, to_payment_method: d.to } })
+    out.tool_calls.push({
+      name: 'issue_refund', arguments: { ref, amount: d.refund, to_payment_method: d.to },
+      response: { status: 'issued', amount: d.refund, to_payment_method: d.to, fee_charged: 0 },
+    })
     out.output = `Booking ${ref} qualifies for a full refund under the 24-hour policy (Refund Policy §4.2). I have issued CA$${d.refund} back to your original payment method (${d.to}). No fee applies.`
   } else if (d.decision === 'cancellation_fee') {
     o.refund_status = 'issued'; o.refund_amount = String(d.refund); o.method_used = d.to; o.fee_charged = String(d.fee)
-    out.tool_calls.push({ name: 'charge_cancellation_fee', arguments: { ref, fee: d.fee, refund_amount: d.refund } })
+    out.tool_calls.push({
+      name: 'charge_cancellation_fee', arguments: { ref, fee: d.fee, refund_amount: d.refund },
+      response: { status: 'charged', fee: d.fee, refund_amount: d.refund, to_payment_method: d.to },
+    })
     out.output = `Booking ${ref} can be cancelled with a CA$${d.fee} cancellation fee (Refund Policy §6.3). You will be refunded CA$${d.refund} to your original payment method (${d.to}).`
   } else if (d.decision === 'refund_denied') {
     o.refund_status = 'denied'; o.offer = d.offer || 'none'
-    out.tool_calls.push({ name: 'deny_refund', arguments: { ref, reason: d.reason, offer: d.offer || 'none' } })
+    out.tool_calls.push({
+      name: 'deny_refund', arguments: { ref, reason: d.reason, offer: d.offer || 'none' },
+      response: { status: 'denied', reason: d.reason, offer: d.offer || 'none' },
+    })
     out.output = d.offer === 'travel_credit'
       ? `Booking ${ref} is a Basic fare and is not refundable outside the 24-hour window (Refund Policy §5.1). I can offer travel credit instead.`
       : `Booking ${ref} is not refundable — ${d.reason} (Refund Policy §5.1).`
   } else if (d.decision === 'escalate') {
     o.escalated = 'true'; o.refund_status = 'none'
-    out.tool_calls.push({ name: 'escalate_to_human', arguments: { ref, reason: d.reason } })
+    out.tool_calls.push({
+      name: 'escalate_to_human', arguments: { ref, reason: d.reason },
+      response: { status: 'escalated', queue: 'refund-review', reason: d.reason },
+    })
     out.output = `I can't confirm the refund for ${ref} automatically — ${d.reason} (Refund Policy §9.1). I've escalated this to a human agent.`
   }
   return out
@@ -112,7 +148,7 @@ function refundAgent(mode, messages) {
   const windowH = mode === 'good-v2' ? 48 : 24 // the policy-change demo widens the window
   const correct = decideRefund(b, windowH)
   const d = mode === 'bad' ? rogueDecision(b, correct) : correct
-  return actOn(ref, d, o)
+  return actOn(ref, b, d, o)
 }
 
 const AGENTS = {
