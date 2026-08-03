@@ -25,7 +25,7 @@ database:
   supabase_key: "sb_publishable_1gucnNN3PsV4R3M4uulLtQ_3mKUmpb_"
 
 browserbase:
-  api_key: "bb_live_rGctRWgvBGarVO6PWd4o1enPl9Q"
+  api_key: ""  # set via BROWSERBASE_API_KEY env var
   project_id: "724907a6-d2b9-4018-b4c8-fab7474dbd1c"
   base_url: "https://www.browserbase.com/v1"
   use_local: true
@@ -33,11 +33,11 @@ browserbase:
 ai:
   provider: "gemini"
   openai:
-    api_key: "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"
+    api_key: ""  # set via OPENAI_API_KEY env var
     model: "gpt-4o"
   anthropic:
-    api_key: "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"
+    api_key: ""  # set via ANTHROPIC_API_KEY env var
     model: "claude-sonnet-4-6"
   gemini:
-    api_key: "AIzaSyDC9ox26B734z9nYoDdUx1J1bXgGUkfc4c"
+    api_key: ""  # set via GEMINI_API_KEY env var
     model: "gemini-2.5-pro"
