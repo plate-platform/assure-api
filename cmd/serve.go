@@ -27,16 +27,16 @@ var serveCmd = &cobra.Command{
 	Short: "Start the Assure API server",
 	Long:  `Start the Assure API server with AI-powered test generation and execution.`,
 	Run: func(cmd *cobra.Command, args []string) {
-		runServer()
+		runServer(cmd)
 	},
 }
 
 func init() {
 	serveCmd.Flags().StringVarP(&configFile, "config", "c", "config.yaml", "Config file path")
-	serveCmd.Flags().IntVarP(&port, "port", "p", 8081, "Server port")
+	serveCmd.Flags().IntVarP(&port, "port", "p", 0, "Server port (overrides config.yaml)")
 }
 
-func runServer() {
+func runServer(cmd *cobra.Command) {
 	// Plan §5.4 / §7.5 startup validation. Fails fast on bad/missing
 	// PLATE_ENV, BYOK + PLATE_CUSTOMER_ID mismatch, and customer-facing envs
 	// without an explicit customer or PLATE_INTERNAL_DEPLOYMENT flag.
@@ -49,8 +49,8 @@ func runServer() {
 		cfg = config.DefaultConfig()
 	}
 
-	// Override port from flag if provided
-	if port != 8081 {
+	// Override port only when -p was explicitly passed; otherwise config wins.
+	if cmd.Flags().Changed("port") {
 		cfg.Server.Port = port
 	}
 
